@@ -323,3 +323,56 @@ ever repeats.
   audit's informational item remains; F1–F5 are all fixed.
 - **Phone**: 0.1.2 is on GitHub (`main`); the phone still runs 0.1.1
   until `git pull` + `./scripts/build-termux.sh` there.
+
+## 10. Audit follow-up, round 3 — v0.1.3 (9 Dec 2026, evening)
+
+I1, the last audit item, fixed the same evening as F3/F5.
+
+### I1 fixed — arguments that were silently ignored (INFO)
+
+Two cases, one rule: a command-line tool must never silently
+ignore input it was given.
+
+- `grass version` ignored extra arguments and exited 0. Now
+  `cmdVersion` takes the extra args and rejects them (`'version'
+  takes no arguments`, exit 2). `run`/`build`/`check` already
+  validated their arg counts, so version was the only command with
+  this hole.
+- `grassc --version`/`--help` short-circuited anywhere in the
+  argument list, so `grassc compile --version <file> -o <out>`
+  exited 0 having compiled nothing. The arg parsing was extracted
+  into a pure `parse_args` function: `--help`/`--version` are only
+  special in first position, and only when alone (`grassc --version
+  compile` is now also an error); anywhere else they are unknown
+  options, like any other stray flag. The rest of the parsing —
+  `compile`, `-o`, `--diagnostics-json`, positional input — is
+  unchanged, including the exact stderr text for pre-existing
+  errors.
+
+Regression tests: `TestVersionRejectsExtraArgs` (Go, real built CLI)
+plus 7 Rust unit tests on `parse_args` (`version_alone_is_a_
+version_action`, `version_with_other_args_is_an_error`,
+`version_after_compile_is_an_unknown_option`,
+`help_after_compile_is_an_unknown_option`,
+`compile_args_still_parse`, `no_args_is_an_error`, and the help
+counterparts).
+
+### Verification after the fix (VM, 9 Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| `./scripts/test.sh` | **PASS** — 44 tests: 33 Rust + 11 Go, `go vet` clean |
+| `cargo clippy --all-targets`, `gofmt` | **PASS** — no warnings |
+| `grass version extra` | **PASS** — exit 2, `'version' takes no arguments` |
+| `grassc compile --version hello.grass -o out` | **PASS** — exit 2, `unknown option '--version'`, no output file |
+| `grassc --version`, `grassc --help` | **PASS** — version printed / usage printed, exit 0 |
+| `grassc compile`, `grass run`, `grass check` on hello | **PASS** — `Hello, Grass`, `OK: hello.grass compiles` |
+| Versions | `grass 0.1.3` / `grassc 0.1.3` |
+
+### Open items (after round 3)
+
+- **None from the audit.** F1, F2, F3, F5, and I1 are all fixed;
+  I3 was environment-only and needed no code change. The audit is
+  closed. The next work is language features, not audit fixes.
+- **Phone**: 0.1.3 is on GitHub (`main`); the phone runs 0.1.2
+  until `git pull` + `./scripts/build-termux.sh` there.

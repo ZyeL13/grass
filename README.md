@@ -1,4 +1,4 @@
-# Grass v0.1.2 — Hello World
+# Grass v0.1.3 — Hello World
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -196,22 +196,25 @@ grass/
 ./scripts/test.sh
 ```
 
-36 automated tests (26 Rust + 10 Go), run by that script:
+44 automated tests (33 Rust + 11 Go), run by that script:
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests, error paths
   (unterminated string, `print(42)`, wrong function, empty `main`,
   missing file, code after `main`, `fn print()` / `fn 42()` naming
-  the actual token, empty `main` pointing at the closing brace), and
-  end-to-end compile tests — including `-o hello.o` producing a
-  runnable executable and no intermediate object file left behind.
+  the actual token, empty `main` pointing at the closing brace),
+  argument parsing (`--version`/`--help` only as the sole first
+  argument, never after `compile`), and end-to-end compile tests —
+  including `-o hello.o` producing a runnable executable and no
+  intermediate object file left behind.
 - **Go** (`cmd/grass/main_test.go`): `grass run` / `grass check`
   leave no temp dir behind on compile failure, on success, and when
   the built program exits non-zero (fake `grassc`); `grass build -o
   hello.o` works; a failed link never deletes a pre-existing `.o` file;
-  and the `grassc` lookup order (PATH beats a stale checkout, no
-  debug fallback, `$GRASS_GRASSC` wins over all).
+  the `grassc` lookup order (PATH beats a stale checkout, no
+  debug fallback, `$GRASS_GRASSC` wins over all); and `grass version`
+  rejecting extra arguments.
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
-F5) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§9 for the audit
+F5, I1) by reading code — each now has regression tests, so they cannot
+come back silently. See `BUILD-REPORT.md` §8–§10 for the audit
 follow-up.

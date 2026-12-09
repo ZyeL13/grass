@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.1.2";
+const VERSION: &str = "0.1.3";
 
 fn usage() -> String {
     format!(
@@ -144,9 +144,56 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1usize;
+/// What the command line asked for.
+#[derive(Debug)]
+enum Action {
+    /// Print usage and exit 0.
+    Help,
+    /// Print the version and exit 0.
+    Version,
+    /// Compile this input to this output.
+    Compile {
+        input: PathBuf,
+        output: PathBuf,
+        as_json: bool,
+    },
+}
+
+/// Parse the command line (excluding argv[0]). The error string is
+/// already the full message to print to stderr, usage included where
+/// the old code printed it.
+///
+/// `--help` and `--version` are standalone invocations: they must be
+/// the only argument. The old code short-circuited on them anywhere in
+/// the list, so `grassc compile --version <file> -o <out>` exited 0
+/// having compiled nothing (audit I1). Now they are only special in
+/// first position, and only alone; anywhere else they fall into the
+/// unknown-option arm like any other stray flag.
+fn parse_args(args: &[String]) -> Result<Action, String> {
+    if let Some(first) = args.first() {
+        if first == "--help" || first == "-h" {
+            if args.len() == 1 {
+                return Ok(Action::Help);
+            }
+            return Err(format!(
+                "grassc: error: '{}' takes no other arguments\n{}\n",
+                first,
+                usage()
+            ));
+        }
+        if first == "--version" || first == "-V" {
+            if args.len() == 1 {
+                return Ok(Action::Version);
+            }
+            return Err(format!(
+                "grassc: error: '{}' takes no other arguments\n{}\n",
+                first,
+                usage()
+            ));
+        }
+    }
+
+    let mut i = 0usize;
     let mut as_json = false;
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -154,72 +201,94 @@ fn main() -> ExitCode {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--help" | "-h" => {
-                print!("{}", usage());
-                return ExitCode::from(0);
-            }
-            "--version" | "-V" => {
-                println!("grassc {}", VERSION);
-                return ExitCode::from(0);
-            }
             "--diagnostics-json" => as_json = true,
             "compile" if command.is_none() => command = Some("compile".to_string()),
             "-o" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("grassc: error: -o needs an output path");
-                    return ExitCode::from(2);
+                    return Err("grassc: error: -o needs an output path\n".to_string());
                 }
                 output = Some(PathBuf::from(&args[i]));
             }
             other if other.starts_with('-') => {
-                eprintln!("grassc: error: unknown option '{}'\n{}", other, usage());
-                return ExitCode::from(2);
+                return Err(format!(
+                    "grassc: error: unknown option '{}'\n{}\n",
+                    other,
+                    usage()
+                ));
             }
             other if command.as_deref() == Some("compile") && input.is_none() => {
                 input = Some(PathBuf::from(other));
             }
             other => {
-                eprintln!(
-                    "grassc: error: unexpected argument '{}'\n{}",
+                return Err(format!(
+                    "grassc: error: unexpected argument '{}'\n{}\n",
                     other,
                     usage()
-                );
-                return ExitCode::from(2);
+                ));
             }
         }
         i += 1;
     }
 
     if command.as_deref() != Some("compile") {
-        eprint!("{}", usage());
-        return ExitCode::from(2);
+        return Err(usage());
     }
     let input = match input {
         Some(p) => p,
         None => {
-            eprintln!("grassc: error: 'compile' needs an input file\n{}", usage());
-            return ExitCode::from(2);
+            return Err(format!(
+                "grassc: error: 'compile' needs an input file\n{}\n",
+                usage()
+            ));
         }
     };
     let output = match output {
         Some(p) => p,
         None => {
-            eprintln!("grassc: error: 'compile' needs '-o <output>'\n{}", usage());
-            return ExitCode::from(2);
+            return Err(format!(
+                "grassc: error: 'compile' needs '-o <output>'\n{}\n",
+                usage()
+            ));
         }
     };
+    Ok(Action::Compile {
+        input,
+        output,
+        as_json,
+    })
+}
 
-    match compile_file(&input, &output, as_json) {
-        Ok(()) => {
-            if as_json {
-                println!("{{\"diagnostics\":[]}}");
-            }
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        Ok(Action::Help) => {
+            print!("{}", usage());
             ExitCode::from(0)
         }
-        Err(diags) => {
-            emit(&diags, as_json);
-            ExitCode::from(1)
+        Ok(Action::Version) => {
+            println!("grassc {}", VERSION);
+            ExitCode::from(0)
+        }
+        Ok(Action::Compile {
+            input,
+            output,
+            as_json,
+        }) => match compile_file(&input, &output, as_json) {
+            Ok(()) => {
+                if as_json {
+                    println!("{{\"diagnostics\":[]}}");
+                }
+                ExitCode::from(0)
+            }
+            Err(diags) => {
+                emit(&diags, as_json);
+                ExitCode::from(1)
+            }
+        },
+        Err(msg) => {
+            eprint!("{msg}");
+            ExitCode::from(2)
         }
     }
 }
@@ -402,5 +471,72 @@ mod tests {
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("code after main must fail");
         assert!(diags[0].message.contains("after the end of 'main'"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- argument parsing (audit I1) ---
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn version_alone_is_a_version_action() {
+        assert!(matches!(
+            parse_args(&args(&["--version"])),
+            Ok(Action::Version)
+        ));
+        assert!(matches!(parse_args(&args(&["-V"])), Ok(Action::Version)));
+    }
+
+    #[test]
+    fn help_alone_is_a_help_action() {
+        assert!(matches!(parse_args(&args(&["--help"])), Ok(Action::Help)));
+        assert!(matches!(parse_args(&args(&["-h"])), Ok(Action::Help)));
+    }
+
+    #[test]
+    fn version_with_other_args_is_an_error() {
+        // `grassc --version compile` must not silently ignore the rest.
+        let err = parse_args(&args(&["--version", "compile"]))
+            .expect_err("--version with extra args must fail");
+        assert!(err.contains("takes no other arguments"), "{err}");
+    }
+
+    #[test]
+    fn version_after_compile_is_an_unknown_option() {
+        // The audit's exact case: this used to exit 0 having compiled
+        // nothing. Now it is an error, like any stray flag.
+        let err = parse_args(&args(&["compile", "--version", "x.grass", "-o", "x"]))
+            .expect_err("--version after compile must fail");
+        assert!(err.contains("unknown option '--version'"), "{err}");
+    }
+
+    #[test]
+    fn help_after_compile_is_an_unknown_option() {
+        let err = parse_args(&args(&["compile", "--help"]))
+            .expect_err("--help after compile must fail");
+        assert!(err.contains("unknown option '--help'"), "{err}");
+    }
+
+    #[test]
+    fn compile_args_still_parse() {
+        match parse_args(&args(&["compile", "x.grass", "-o", "out"])) {
+            Ok(Action::Compile {
+                input,
+                output,
+                as_json,
+            }) => {
+                assert_eq!(input, PathBuf::from("x.grass"));
+                assert_eq!(output, PathBuf::from("out"));
+                assert!(!as_json);
+            }
+            other => panic!("expected Compile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_args_is_an_error() {
+        let err = parse_args(&args(&[])).expect_err("no args must fail");
+        assert!(err.contains("grassc"), "{err}");
     }
 }
