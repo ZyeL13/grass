@@ -1,0 +1,15 @@
+# Rust build output (Cargo.lock is deliberately NOT ignored: it pins the
+# exact Cranelift versions, so a build on the phone uses the same ones
+# as the build on this machine).
+/target/
+compiler/target/
+# Go build output, and the copied grassc next to it (build artifacts,
+# rebuilt by scripts/build-termux.sh; not source)
+grass
+cmd/grass/grass
+cmd/grass/grassc
+# Compiled Grass programs and object files
+*.o
+hello
+# Grass per-project cache (incremental compilation, later versions)
+.grass/cache/

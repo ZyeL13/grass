@@ -1,0 +1,259 @@
+# Grass v0.1 — Build Report
+
+Built 9 Dec 2026 in this VM (x86_64 Linux). **Termux (phone) run is NOT
+claimed here** — only VM success plus the cross-checks in §4. The phone
+run is zyel's next step (§5).
+
+## 1. Environment (VM)
+
+| Tool | Version | Where |
+| --- | --- | --- |
+| rustc / cargo | 1.100.1 (20ddd0171 / 3acc79c0c) | `~/.cargo/bin` |
+| C compiler (`cc`) | gcc 13.3.0 (Ubuntu) | system |
+| Go | **1.27.4 linux/amd64, installed for this build** | `~/workspace/.local/go` |
+| clang / LLVM | not present on the VM (not needed — Cranelift backend) | — |
+
+Go was downloaded from go.dev (`go1.27.4.linux-amd64.tar.gz`, 68 MB)
+and its SHA-256 verified against the official checksum file before
+extracting:
+
+```text
+7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+```
+
+Note: go.dev's "latest" at build time was already 1.27.5; 1.27.4 was
+kept deliberately to match the phone's `go1.27.4 android/arm64`.
+
+## 2. Exact commands run (VM)
+
+```bash
+# 1. Rust compiler
+export PATH="$HOME/.cargo/bin:$PATH"
+cd ~/workspace/grass/compiler
+CARGO_BUILD_JOBS=2 cargo build --release
+
+# 2. Go CLI
+export PATH="$HOME/workspace/.local/go/bin:$PATH"
+cd ~/workspace/grass/cmd/grass
+go vet ./...
+go build -o grass .
+
+# 3. Put grassc where grass finds it (next to the binary)
+cp ../compiler/target/release/grassc ./grassc
+```
+
+## 3. Test results (VM, all PASS)
+
+| # | Check | Command | Result |
+| --- | --- | --- | --- |
+| 1 | `cargo build --release` | see §2 | **PASS** — `grassc 0.1.0`, 6.0 MB, zero warnings after cleanup |
+| 2 | `go build` + `go vet` | see §2 | **PASS** — `grass 0.1.0`, 4.2 MB, `go vet` clean, `gofmt` clean |
+| 3 | `grassc` direct | `grassc compile examples/hello.grass -o /tmp/hello-direct --diagnostics-json` | **PASS** — prints `{"diagnostics":[]}`, exit 0; binary prints `Hello, Grass`, exit 0 |
+| 4 | `grass run` | `grass run examples/hello.grass` | **PASS** — prints exactly `Hello, Grass`, exit 0 |
+| 5 | `grass build` | `grass build examples/hello.grass -o /tmp/hello-grass` then run it | **PASS** — `Built /tmp/hello-grass`; file is `ELF 64-bit LSB pie executable, x86-64`; prints `Hello, Grass`, exit 0 |
+| 6 | `grass check` | `grass check examples/hello.grass` | **PASS** — `OK: examples/hello.grass compiles`, exit 0 |
+| 7 | `grass version` | `grass version` | **PASS** — `grass 0.1.0` + `grassc 0.1.0` |
+| 8 | `grass run` from another cwd | `cd /tmp && grass run ~/workspace/grass/examples/hello.grass` | **PASS** — `Hello, Grass`, exit 0 |
+| 9 | `grass build` default `-o` | `grass build hello-default.grass` | **PASS** — `Built hello-default`, runs, prints `Hello, Grass` |
+| 10 | Negative: unterminated string | `print("Hello, Grass)` | **PASS** — `/tmp/bad-quote.grass:2:11: error: unterminated string literal: missing closing quote (")`, exit 1, no panic |
+| 11 | Negative: missing `}` | file ends after the print line | **PASS** — `...:2:25: error: expected '}' to close 'main' but found end of file`, exit 1 |
+| 12 | Negative: `print(42)` | number instead of string | **PASS** — `...:2:11: error: print() in v0 takes exactly one string literal, e.g. print("Hello, Grass")`, exit 1 |
+| 13 | Negative: `fn other()` | wrong function name | **PASS** — `...:1:4: error: v0 only supports 'fn main' (found 'fn other')`, exit 1 |
+| 14 | Negative: code after `main` | extra `print` after closing brace | **PASS** — `...:4:1: error: unexpected 'print' after the end of 'main'`, exit 1 |
+| 15 | Negative: missing file | `grass run /tmp/does-not-exist.grass` | **PASS** — `...: error: could not read file: No such file or directory (os error 2)`, exit 1 |
+| 16 | Human (non-JSON) diagnostics | `grassc compile bad-quote.grass -o x.out` (no flag) | **PASS** — same message as one `file:line:col: error: ...` line on stderr, exit 1 |
+
+All negative tests were also run through `grass run` (not just
+`grassc` directly): the Go CLI renders the JSON diagnostics as
+human-readable lines on stderr and exits 1 in every case.
+
+## 4. Portability cross-checks (VM only — NOT a phone run)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Rust → Android target | `rustup target add aarch64-linux-android` then `CARGO_BUILD_JOBS=2 cargo check --target aarch64-linux-android` | **PASS** — `Finished dev profile`, exit 0. `grassc` (and all Cranelift crates) compile for `aarch64-linux-android`. This is a *check*, not a linked binary: the VM has no Android linker, so a full `--target` *build* was not attempted here. |
+| Go → Android/arm64 | `GOOS=android GOARCH=arm64 go build -o /tmp/grass-android-arm64 .` | **PASS** — exit 0. Output is `ELF 64-bit LSB pie executable, ARM aarch64, dynamically linked, interpreter /system/bin/linker64` (Android's linker — correct for Bionic). |
+
+What these checks do **not** prove: that the binaries run on the
+phone. That needs the Termux run in §5.
+
+## 5. Exact Termux commands for zyel
+
+On the phone, in Termux, from the repo directory:
+
+```bash
+cd grass
+./scripts/build-termux.sh
+```
+
+Expected last lines:
+
+```text
+Hello, Grass
+== Done: Grass v0 works on this phone ==
+```
+
+If it fails, paste the **full** output back plus:
+
+```bash
+go version; rustc --version; cargo --version; free -h; nproc
+```
+
+Prerequisites are already installed on the phone (verified 9 Dec
+2026): `go1.27.4 android/arm64`, `rustc/cargo 1.100.1`,
+`clang/lld/llvm 21.1.8`, `make 4.4.1`, `git 2.56.1`.
+
+## 6. Dependency / API surprises
+
+Cranelift **0.138.1** (latest stable on crates.io at build time;
+0.139.0-rc.1 was skipped as a pre-release). All five crates are
+pinned by `compiler/Cargo.lock` (15 packages at 0.138.1). The
+Cranelift API in 0.138 differs from older blog posts / examples in
+four places — the code was fixed to match the installed crates, and
+these are recorded here so nobody "fixes" them back:
+
+1. `cranelift_native::builder()` returns an **ISA builder**, not an
+   ISA: `Result<isa::Builder, &'static str>`. The ISA comes from
+   `isa_builder.finish(flags)`, and `finish` itself returns
+   `Result<Arc<dyn TargetIsa>, CodegenError>` (it is fallible).
+   `builder_with_options(bool)` takes a bool, not flags.
+2. `FunctionBuilder::ins().global_value(...)` no longer exists; the
+   data-address instruction is now `symbol_value(...)`.
+3. `FunctionBuilder::finalize()` now takes one argument:
+   `builder.finalize(module.target_config())`.
+4. `ObjectProduct::emit()` returns `Vec<u8>` (not a boxed slice).
+
+Two small fixes made during verification, both in the compiler:
+
+- `print(42)` first produced a misleading lexer error ("unexpected
+  character '4'" while the message claimed digits were understood).
+  Numbers are now a real token kind, so the parser reports the honest
+  error: `print() in v0 takes exactly one string literal`.
+- The first build had 3 dead-code warnings for fields kept for later
+  versions (`FnDef.line`, `Stmt::Print.line`, `IrFunction.name`).
+  They are now `#[allow(dead_code)]` with a comment saying why the
+  field exists. Final release build has **zero warnings**.
+
+## 7. Known limitations (v0, by design)
+
+- Only the program in `examples/hello.grass` compiles. Everything
+  else is a clean diagnostic, not a crash — see tests 10–15.
+- `opt-level = none` and `codegen-units = 1` in the release profile:
+  fast, low-RAM builds; generated code is unoptimised (irrelevant for
+  one `puts` call).
+- `compiler/target/` is 417 MB on this VM and is gitignored; it is
+  not part of the deliverable. The phone will build its own.
+- No git repo was created (plain directory, as instructed). If zyel
+  wants it in git, `git init` + the included `.gitignore` covers
+  `target/`, built binaries and `*.o`; `Cargo.lock` is deliberately
+  **not** ignored.
+
+## 8. Audit follow-up — v0.1.1 (9 Dec 2026, evening)
+
+Independent audit of the v0.1 zip (`grass-v0.1-audit-2026-12-09_0_hlsc.md`,
+verdict INCOMPLETE — no CRITICAL/HIGH findings, but the core R1–R4
+checks could not be reproduced in the audit environment because it had
+no Go/Rust toolchain). This section answers it. The phone run that the
+audit could not observe had already succeeded by then (18:51 WIB,
+10m 41s first build; baseline re-run 18:58 WIB finished in 0.38s —
+incremental builds are fast, as predicted).
+
+### F4 decision — the superset is intended, the docs were wrong
+
+F4: the parser accepts any string literal, several `print` statements
+and a trailing `;`, while the docs said "only hello.grass compiles".
+**Decision: keep the parser, fix the docs.** A compiler that only
+accepts one fixed string is a party trick, not a compiler; the general
+shape costs nothing and is what the codegen loop already implements.
+The precise v0 grammar is now documented in README, `grass --help`,
+`grassc --help` and `compiler/src/ast.rs`:
+
+```text
+program   := "fn" "main" "(" ")" "{" statement+ "}"
+statement := "print" "(" string ")" [";"]
+```
+
+### F1 fixed — temp dir leaked on failure / non-zero-exit paths (LOW)
+
+`cmd/grass/main.go`: `compileOrDie` called `os.Exit(1)`, which skips
+deferred calls, so the `defer os.RemoveAll(dir)` in `cmdRun`/`cmdCheck`
+never ran on compile failure or when the built program exited
+non-zero. Fix: no `os.Exit` anywhere except `main()` — commands return
+an exit code, `compile` returns a bool, and every `defer` runs before
+the process exits. Regression tests: `TestRunCleansTempDirOnCompile-
+Failure`, `TestCheckCleansTempDirOnCompileFailure`,
+`TestRunCleansTempDirOnNonZeroProgramExit` (fake `grassc` that builds
+a program exiting 3), `TestRunCleansTempDirOnSuccess`.
+
+### F2 fixed — `grass build -o <name>.o` deleted the executable (LOW)
+
+`compiler/src/main.rs`: the object path was `<stem>.o` derived from the
+output, then unconditionally deleted after linking — so `-o hello.o`
+deleted the program it had just built, and a failed link deleted a
+pre-existing user `<stem>.o`. Fix: the object file is now a unique
+hidden temp file in the output directory (`.<stem>.grassc-<pid>-<nanos>-<n>.o`,
+`object_path_for()`), never equal to the output, plus a defensive
+guard that refuses to proceed if the paths ever collided. Verified
+end-to-end: `-o hello.o` builds a runnable executable, and with
+`CC=false` a pre-existing sentinel `hello.o` survives a failed link.
+Regression tests: `build_to_dot_o_output_produces_runnable_executable`,
+`build_leaves_no_intermediate_object`,
+`object_path_never_equals_output` (Rust) and `TestBuildToDotO`,
+`TestBuildPreservesPreexistingObjectOnLinkFailure` (Go).
+
+Note for the record: on this VM's gcc the old code failed even
+earlier — `cc` refuses `input file 'hello.o' is the same as output
+file` — so the old `-o hello.o` never produced a working binary here
+at all. The new code does.
+
+### Automated test suite (new in 0.1.1)
+
+```bash
+./scripts/test.sh   # cargo test + go vet + go test
+```
+
+29 tests, all passing in this VM on 9 Dec 2026 (verified after the
+fixes above): **23 Rust** (7 parser, 6 lexer, 10 compile/end-to-end
+in `compiler/src/main.rs`) + **6 Go** (`cmd/grass/main_test.go`).
+`gofmt` clean, `go vet` clean, `cargo clippy --all-targets`: no
+warnings. Versions are now 0.1.1 in `grass --version`, `grassc
+--version` and `compiler/Cargo.toml`.
+
+### Verification after the fixes (VM, 9 Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| `./scripts/test.sh` | **PASS** — 23 Rust + 6 Go, `go vet` clean |
+| `grass run examples/hello.grass` | **PASS** — `Hello, Grass`, exit 0 |
+| `grass build -o /tmp/hello-grass-011`, run it | **PASS** — `Hello, Grass` |
+| `grass build -o hello.o`, run `hello.o` | **PASS** — `Built hello.o`, prints `Hello, Grass` |
+| Multi-print `print("Hi")` + `print("Bye");` | **PASS** — prints both lines (F4) |
+| `CC=false` build with sentinel `hello.o` | **PASS** — exit 1, sentinel intact, no litter |
+| `grass check`, `grass version` | **PASS** — `grass 0.1.1` / `grassc 0.1.1` |
+
+### Open items (NOT fixed in 0.1.1 — deferred, not forgotten)
+
+- **F3** (LOW): `grassc` lookup order in code differs from README
+  (code checks `../compiler/target/debug/grassc` before `PATH`, which
+  the README does not document). Harmless — installed pair still
+  wins — but docs and code should be reconciled in a later pass.
+- **F5** (LOW): misleading diagnostic when the function name is a
+  keyword or number (`fn print()` reports the following token, not
+  the name token); empty-`main` error points at 1:1 instead of the
+  closing brace.
+- **I1** (INFO): `grass version` ignores extra args; `grassc
+  --version`/`--help` short-circuit even after `compile`.
+- **I3** (INFO, audit-environment only): the audit VM had no toolchain
+  and none of `~/workspace/.local/go`, `~/.cargo/bin`,
+  `~/workspace/grass` existed there — the audit ran in a fresh VM
+  instance, not the builder's. Nothing to fix in the repo; the phone
+  run (18:51 WIB) and this VM's re-verification above are the
+  evidence for R1–R4.
+
+### What the phone still needs
+
+0.1.1 is a new zip — the phone still runs 0.1.0 until the new zip is
+installed and `./scripts/build-termux.sh` is run again. That rebuild
+should take seconds (incremental; the 0.38s baseline re-run proves
+it), then `grass run examples/hello.grass` must print `Hello, Grass`
+and `grass version` must show 0.1.1 for both binaries.

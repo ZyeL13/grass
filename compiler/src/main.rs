@@ -1,0 +1,406 @@
+//! `grassc` — the Grass compiler core.
+//!
+//! Usage:
+//!   grassc compile <input.grass> -o <output> [--diagnostics-json]
+//!   grassc --version
+//!   grassc --help
+//!
+//! The compiler does one job: source file in, native executable out.
+//! It never talks to the network, never spawns a server, and never
+//! asks the user anything — the Go CLI (`grass`) owns all interaction.
+//! Errors are reported as diagnostics (file, line, message) and the
+//! process exits non-zero; on success it exits 0 and stays quiet
+//! (or prints an empty diagnostics list in JSON mode).
+
+mod ast;
+mod codegen;
+mod diag;
+mod ir;
+mod lexer;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use diag::{emit, Diagnostic};
+
+const VERSION: &str = "0.1.1";
+
+fn usage() -> String {
+    format!(
+        "grassc {VERSION} — Grass compiler core (v0)\n\
+         \n\
+         Usage:\n\
+         \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
+         \x20 grassc --version\n\
+         \x20 grassc --help\n\
+         \n\
+         v0 grammar (one function, one or more print statements):\n\
+         \x20 fn main() {{\n\
+         \x20     print(\"Hello, Grass\")\n\
+         \x20     print(\"...\")  // any string literal; repeat as needed\n\
+         \x20 }}\n"
+    )
+}
+
+/// Where the intermediate object file goes for a given output.
+///
+/// The object file is a hidden, uniquely-named temp file in the same
+/// directory as the output — NEVER `<stem>.o` derived from the output
+/// name. The old code did exactly that (`set_extension("o")`), which
+/// meant `grass build -o hello.o` linked the executable and then
+/// deleted it again, and a failed link deleted a pre-existing user
+/// `<stem>.o` (audit F2). With a unique temp name neither can happen:
+/// the object path can never equal the output path, and no file the
+/// user owns is ever overwritten or removed by the compiler.
+fn object_path_for(output: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stem = output
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "grass".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{}.grassc-{}-{}-{}.o",
+        stem,
+        std::process::id(),
+        nanos,
+        n
+    ))
+}
+
+/// Compile one file. Returns the diagnostics on failure, or () on
+/// success. The object file lives in a unique temp file next to the
+/// output (see `object_path_for`) and is removed afterwards — the user
+/// asked for an executable, not litter.
+fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Diagnostic>> {
+    let display = input.display().to_string();
+    let source = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(vec![Diagnostic::new(
+                &display,
+                0,
+                0,
+                format!("could not read file: {}", e),
+            )]);
+        }
+    };
+
+    // 1. Lex.
+    let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
+    // 2. Parse.
+    let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
+    // 3. Typecheck (stub in v0) + lower to Grass IR.
+    let ir_module = ir::typecheck_and_lower(&program)
+        .map_err(|msg| vec![Diagnostic::new(&display, 0, 0, msg)])?;
+    // 4. Cranelift: IR -> object file.
+    // 5. Link: object file -> executable.
+    let obj_path = object_path_for(output);
+    // Defensive guard: the object path must never be the output path.
+    // `object_path_for` makes this unreachable by construction; if it
+    // ever happened, deleting the intermediate would delete the
+    // program itself (audit F2), so refuse instead of proceeding.
+    if obj_path == *output {
+        return Err(vec![Diagnostic::new(
+            &display,
+            0,
+            0,
+            "internal error: intermediate object path collides with the output path",
+        )]);
+    }
+    let codegen_result = (|| -> Result<(), String> {
+        codegen::emit_object(&ir_module, &obj_path)?;
+        codegen::link(&obj_path, output)?;
+        Ok(())
+    })();
+    // The object file is an intermediate; never leave it behind, even
+    // when linking failed. It is our own temp file (see
+    // `object_path_for`), so removing it can never delete the output
+    // or a file the user owns.
+    let _ = std::fs::remove_file(&obj_path);
+    codegen_result.map_err(|msg| vec![Diagnostic::new(&display, 0, 0, msg)])?;
+
+    // Make the output executable (the linker normally does this, but
+    // be explicit so a strange umask cannot produce a non-runnable file).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(output) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            let _ = std::fs::set_permissions(output, perms);
+        }
+    }
+    let _ = as_json; // JSON success output is handled by the caller.
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1usize;
+    let mut as_json = false;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut command: Option<String> = None;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print!("{}", usage());
+                return ExitCode::from(0);
+            }
+            "--version" | "-V" => {
+                println!("grassc {}", VERSION);
+                return ExitCode::from(0);
+            }
+            "--diagnostics-json" => as_json = true,
+            "compile" if command.is_none() => command = Some("compile".to_string()),
+            "-o" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("grassc: error: -o needs an output path");
+                    return ExitCode::from(2);
+                }
+                output = Some(PathBuf::from(&args[i]));
+            }
+            other if other.starts_with('-') => {
+                eprintln!("grassc: error: unknown option '{}'\n{}", other, usage());
+                return ExitCode::from(2);
+            }
+            other if command.as_deref() == Some("compile") && input.is_none() => {
+                input = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!(
+                    "grassc: error: unexpected argument '{}'\n{}",
+                    other,
+                    usage()
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    if command.as_deref() != Some("compile") {
+        eprint!("{}", usage());
+        return ExitCode::from(2);
+    }
+    let input = match input {
+        Some(p) => p,
+        None => {
+            eprintln!("grassc: error: 'compile' needs an input file\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+    let output = match output {
+        Some(p) => p,
+        None => {
+            eprintln!("grassc: error: 'compile' needs '-o <output>'\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    match compile_file(&input, &output, as_json) {
+        Ok(()) => {
+            if as_json {
+                println!("{{\"diagnostics\":[]}}");
+            }
+            ExitCode::from(0)
+        }
+        Err(diags) => {
+            emit(&diags, as_json);
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A fresh temp directory per test, removed afterwards. Names carry
+    /// pid + nanos + test name so parallel tests never share a dir.
+    fn test_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "grassc-test-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            name
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    fn write_source(dir: &Path, name: &str, source: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, source).expect("write test source");
+        p
+    }
+
+    fn run_binary(path: &Path) -> (String, i32) {
+        let out = Command::new(path).output().expect("run built program");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code().unwrap_or(-1),
+        )
+    }
+
+    const HELLO: &str = "fn main() {\n    print(\"Hello, Grass\")\n}\n";
+
+    #[test]
+    fn object_path_never_equals_output() {
+        // Audit F2: the intermediate must never be the output, for any
+        // output name — including one that already ends in `.o`.
+        for out in [
+            "hello",
+            "hello.o",
+            "hello.grassc-1.o",
+            "a/b/program",
+            "a/b/program.o",
+            ".hidden",
+        ] {
+            let output = PathBuf::from(out);
+            let obj = object_path_for(&output);
+            assert_ne!(obj, output, "object path collided with output {out}");
+            assert_ne!(
+                obj.file_name().unwrap(),
+                output.file_name().unwrap(),
+                "object file name must differ from the output name for {out}"
+            );
+        }
+        // Two calls must not return the same path (parallel/sequential
+        // builds in one process must not share an object file).
+        let a = object_path_for(Path::new("hello"));
+        let b = object_path_for(Path::new("hello"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn build_to_dot_o_output_produces_runnable_executable() {
+        // Audit F2, the headline case: `-o hello.o` must leave a
+        // working executable called `hello.o` behind.
+        let dir = test_dir("dot-o");
+        let input = write_source(&dir, "hello.grass", HELLO);
+        let output = dir.join("hello.o");
+        let r = compile_file(&input, &output, false);
+        assert!(r.is_ok(), "compile to hello.o failed: {r:?}");
+        assert!(output.exists(), "hello.o does not exist after build");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "Hello, Grass\n");
+        // No intermediate litter: no `.o` or hidden `.grassc-` file left.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".o") && n != "hello.o" || n.contains("grassc-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover intermediates: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_leaves_no_intermediate_object() {
+        let dir = test_dir("no-intermediate");
+        let input = write_source(&dir, "hello.grass", HELLO);
+        let output = dir.join("hello");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("Hello, Grass\n", 0));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("grassc-")),
+            "intermediate object left behind: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_string_and_multiple_prints_compile() {
+        // Audit F4 (decision): the superset is intended. Any string
+        // literal compiles, and so do several print statements.
+        let dir = test_dir("multi-print");
+        let src = "fn main() {\n    print(\"Hi\")\n    print(\"Bye\");\n}\n";
+        let input = write_source(&dir, "multi.grass", src);
+        let output = dir.join("multi");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("Hi\nBye\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_unterminated_string() {
+        let dir = test_dir("bad-quote");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(\"Hello)\n}\n");
+        let r = compile_file(&input, &dir.join("out"), false);
+        let diags = r.expect_err("unterminated string must fail");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("unterminated string"));
+        assert_eq!(diags[0].line, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_print_number() {
+        let dir = test_dir("print-number");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(42)\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("print(42) must fail");
+        assert!(diags[0].message.contains("exactly one string literal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_wrong_function_name() {
+        let dir = test_dir("wrong-fn");
+        let input = write_source(&dir, "bad.grass", "fn other() {\n    print(\"x\")\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("fn other must fail");
+        assert!(diags[0].message.contains("only supports 'fn main'"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_empty_main() {
+        let dir = test_dir("empty-main");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("empty main must fail");
+        assert!(diags[0].message.contains("empty"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_missing_file() {
+        let dir = test_dir("missing-file");
+        let r = compile_file(&dir.join("nope.grass"), &dir.join("out"), false);
+        let diags = r.expect_err("missing file must fail");
+        assert!(diags[0].message.contains("could not read file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_code_after_main() {
+        let dir = test_dir("after-main");
+        let src = "fn main() {\n    print(\"x\")\n}\nprint(\"y\")\n";
+        let input = write_source(&dir, "bad.grass", src);
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("code after main must fail");
+        assert!(diags[0].message.contains("after the end of 'main'"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "grassc"
+version = "0.1.1"
+edition = "2021"
+# Lowest Rust this crate is written for. The phone (Termux) and this VM
+# both run rustc 1.100.1, so we pin to that: if a future toolchain is
+# older, cargo will say so instead of failing with a confusing error.
+rust-version = "1.100.1"
+description = "grassc — the Grass compiler core (lexer, parser, typecheck stub, Grass IR, Cranelift codegen)"
+license = "MIT"
+
+[[bin]]
+name = "grassc"
+path = "src/main.rs"
+
+[dependencies]
+# Cranelift is the native-code backend for v0. It is pure Rust, so there
+# is no LLVM / system library to install on the phone. All five crates
+# must stay on the same version line; Cargo.lock pins the exact versions.
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-module = "0.138"
+cranelift-object = "0.138"
+cranelift-native = "0.138"
+
+[profile.release]
+# A small, fast-to-build release profile. `opt-level = 2` keeps the
+# compiler itself quick to build on a phone; `codegen-units = 1` keeps
+# peak RAM down (one rustc job at a time per crate) at the cost of a
+# slightly slower build. Do NOT raise codegen-units on Termux.
+opt-level = 2
+codegen-units = 1
