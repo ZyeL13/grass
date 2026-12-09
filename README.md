@@ -6,6 +6,9 @@ Grass is a new programming language: Rust-level safety with Go-level
 simplicity, Python-inspired syntax. Its identity is the **Interactive
 Compiler** — *"a language that asks before it assumes."*
 
+Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
+`./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
+
 **v0 is not that language yet.** v0 is the smallest possible proof that
 the pipeline works end to end: one program, `Hello, Grass`, written in
 `.grass`, compiled to a native executable, run on the machine. No

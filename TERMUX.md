@@ -26,12 +26,18 @@ host triple; `pkg install rust` is the working route.
 
 ## 2. Get the repo on the phone
 
-Copy the `grass/` directory to the phone (any method: `git clone` if
-it is in a repo, or copy the folder). Then:
+Clone it from GitHub (public repo) — this is the normal way now; a
+zip transfer is only the fallback:
 
 ```bash
+pkg install git   # if git is not installed yet
+git clone https://github.com/ZyeL13/grass.git
 cd grass
 ```
+
+Update later with `git pull` (from inside `~/grass`), then re-run the
+build script in §3. Incremental builds are fast (0.13s–17s on this
+phone once the crates are cached, vs 10m 41s for the very first build).
 
 ## 3. Build + install + run (one script)
 
