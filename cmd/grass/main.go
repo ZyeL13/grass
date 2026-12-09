@@ -1,0 +1,307 @@
+// Command grass is the Grass toolchain CLI.
+//
+// It owns everything the programmer touches: parsing the command line,
+// finding the compiler, rendering diagnostics in plain language, and
+// running the program that was built. It owns NO language intelligence —
+// there is no parser here. All of that lives in `grassc` (Rust), which
+// this CLI invokes as a subprocess. If you are looking for how Grass
+// code is understood, look in compiler/, not here.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const version = "0.1.3"
+
+// diagnostic is one error as grassc reports it in JSON.
+type diagnostic struct {
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column"`
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+}
+
+type diagnosticsDoc struct {
+	Diagnostics []diagnostic `json:"diagnostics"`
+}
+
+func usage() string {
+	return `grass ` + version + ` — Grass toolchain (v0)
+
+Usage:
+  grass run <file.grass>            compile and run the program
+  grass build <file.grass> [-o out] compile to a native executable
+  grass check <file.grass>          check only, do not leave a binary behind
+  grass version                      show versions of grass and grassc
+
+v0 grammar (one function, one or more print statements):
+  fn main() {
+      print("Hello, Grass")
+      print("...")  // any string literal; repeat as needed
+  }
+`
+}
+
+// findGrassc locates the Rust compiler binary. Lookup order (first hit wins):
+//
+//  1. $GRASS_GRASSC, if set — the escape hatch for a custom build.
+//  2. Next to the grass binary itself (the installed layout: both live
+//     in $PREFIX/bin on Termux, or side by side in a build directory).
+//  3. Anywhere on PATH.
+//  4. ../compiler/target/release/grassc relative to the grass binary —
+//     the layout of a fresh checkout after `cargo build --release`.
+//  5. ./grassc in the current directory.
+//
+// The order matters: an installed pair must win over a stale checkout.
+func findGrassc() (string, error) {
+	if p := os.Getenv("GRASS_GRASSC"); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+		return "", fmt.Errorf("GRASS_GRASSC is set to %q but that file does not exist", p)
+	}
+	// Steps 2–5, in the documented order. The code used to check the
+	// checkout's release (and debug) build before PATH, so a stale
+	// checkout grassc shadowed the installed one — the exact thing the
+	// documented order exists to prevent (audit F3). The undocumented
+	// debug fallback is gone with it: a debug build is a dev artifact
+	// and must never silently shadow an installed compiler; anyone who
+	// really wants it can point $GRASS_GRASSC at it.
+	exe, err := os.Executable()
+	var exeDir string
+	if err == nil {
+		exeDir = filepath.Dir(exe)
+		if abs, err := filepath.Abs(filepath.Join(exeDir, "grassc")); err == nil {
+			if _, err := os.Stat(abs); err == nil {
+				return abs, nil
+			}
+		}
+	}
+	if p, err := exec.LookPath("grassc"); err == nil {
+		return p, nil
+	}
+	if exeDir != "" {
+		if abs, err := filepath.Abs(filepath.Join(exeDir, "..", "compiler", "target", "release", "grassc")); err == nil {
+			if _, err := os.Stat(abs); err == nil {
+				return abs, nil
+			}
+		}
+	}
+	if _, err := os.Stat("grassc"); err == nil {
+		if abs, err := filepath.Abs("grassc"); err == nil {
+			return abs, nil
+		}
+	}
+	return "", fmt.Errorf("could not find 'grassc' (the Grass compiler).\n" +
+		"Build it first: cd compiler && cargo build --release\n" +
+		"Then put grassc next to the grass binary, or on your PATH.")
+}
+
+// runGrassc runs `grassc compile <input> -o <output> --diagnostics-json`
+// and returns the parsed diagnostics on failure. On success it returns nil.
+func runGrassc(input, output string) []diagnostic {
+	grassc, err := findGrassc()
+	if err != nil {
+		return []diagnostic{{File: input, Message: err.Error()}}
+	}
+	cmd := exec.Command(grassc, "compile", input, "-o", output, "--diagnostics-json")
+	// JSON diagnostics come on stdout; anything else (linker chatter,
+	// crashes) comes on stderr. Keep them apart so JSON stays parseable.
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		// Non-zero exit: try the JSON first — that is the designed path.
+		var doc diagnosticsDoc
+		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
+			return doc.Diagnostics
+		}
+		// Fallback: the compiler printed something we could not parse.
+		// Show it raw rather than hiding it behind a generic message.
+		msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+		if msg == "" {
+			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
+		}
+		return []diagnostic{{File: input, Message: msg}}
+	}
+	return nil
+}
+
+// printDiagnostics renders diagnostics the way a human reads them.
+func printDiagnostics(diags []diagnostic) {
+	for _, d := range diags {
+		if d.Line > 0 {
+			fmt.Fprintf(os.Stderr, "%s:%d:%d: error: %s\n", d.File, d.Line, d.Column, d.Message)
+		} else {
+			fmt.Fprintf(os.Stderr, "%s: error: %s\n", d.File, d.Message)
+		}
+	}
+}
+
+// compile compiles and, on failure, prints diagnostics and reports false.
+//
+// It deliberately does NOT call os.Exit: os.Exit skips deferred calls,
+// and the callers that own a temp dir (cmdRun, cmdCheck) register
+// `defer os.RemoveAll(dir)` to honour the promise that `grass run` /
+// `grass check` leave no binary behind. Exiting here used to leak that
+// temp dir on every compile failure (audit F1). Callers decide the exit
+// code after their defers have run.
+func compile(input, output string) bool {
+	if diags := runGrassc(input, output); diags != nil {
+		printDiagnostics(diags)
+		return false
+	}
+	return true
+}
+
+func defaultOutput(input string) string {
+	base := filepath.Base(input)
+	name := strings.TrimSuffix(base, filepath.Ext(base))
+	if name == "" {
+		name = "a.out"
+	}
+	return name
+}
+
+// cmdRun returns the process exit code; main() is the only place that
+// calls os.Exit, so every `defer` in this function runs first —
+// including the temp-dir cleanup below (audit F1).
+func cmdRun(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: grass run <file.grass>\n")
+		return 2
+	}
+	input := args[0]
+	// Compile into a temp directory so `grass run` never leaves a
+	// binary behind in the user's project — on success, on compile
+	// failure, and when the built program itself exits non-zero.
+	dir, err := os.MkdirTemp("", "grass-run-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: could not create temp dir: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "program")
+	if !compile(input, out) {
+		return 1
+	}
+
+	// Run the built program with stdio wired straight through, so the
+	// programmer sees its output exactly as the program produced it,
+	// and the exit code is the program's exit code.
+	cmd := exec.Command(out)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "grass: could not run the built program: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdBuild(args []string) int {
+	if len(args) == 0 || len(args) > 3 {
+		fmt.Fprint(os.Stderr, "usage: grass build <file.grass> [-o out]\n")
+		return 2
+	}
+	input := args[0]
+	output := defaultOutput(input)
+	for i := 1; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			output = args[i+1]
+			i++
+		} else {
+			fmt.Fprintf(os.Stderr, "grass: unknown argument %q\nusage: grass build <file.grass> [-o out]\n", args[i])
+			return 2
+		}
+	}
+	if !compile(input, output) {
+		return 1
+	}
+	fmt.Printf("Built %s\n", output)
+	return 0
+}
+
+func cmdCheck(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: grass check <file.grass>\n")
+		return 2
+	}
+	input := args[0]
+	dir, err := os.MkdirTemp("", "grass-check-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: could not create temp dir: %v\n", err)
+		return 1
+	}
+	// Same rule as cmdRun: return, never os.Exit, so this defer runs
+	// on the compile-failure path too (audit F1).
+	defer os.RemoveAll(dir)
+	if !compile(input, filepath.Join(dir, "program")) {
+		return 1
+	}
+	fmt.Printf("OK: %s compiles\n", input)
+	return 0
+}
+
+func cmdVersion(extra []string) int {
+	// `version` takes no arguments. It used to silently ignore them,
+	// so `grass version --typo` printed versions and exited 0 as if
+	// everything were fine (audit I1). run/build/check already reject
+	// wrong arg counts; version was the only command that didn't.
+	if len(extra) > 0 {
+		fmt.Fprintf(os.Stderr, "grass: 'version' takes no arguments (got %q)\n\n%s", extra[0], usage())
+		return 2
+	}
+	fmt.Printf("grass %s\n", version)
+	if grassc, err := findGrassc(); err == nil {
+		out, err := exec.Command(grassc, "--version").Output()
+		if err == nil {
+			fmt.Printf("%s", out)
+			return 0
+		}
+		fmt.Printf("grassc: found at %s but --version failed: %v\n", grassc, err)
+		return 0
+	}
+	fmt.Println("grassc: not found (run `cargo build --release` in compiler/)")
+	return 0
+}
+
+// main is the ONLY place that calls os.Exit. Every command returns its
+// exit code instead, so deferred cleanup in the commands always runs.
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) < 1 {
+		fmt.Fprint(os.Stderr, usage())
+		return 2
+	}
+	switch args[0] {
+	case "run":
+		return cmdRun(args[1:])
+	case "build":
+		return cmdBuild(args[1:])
+	case "check":
+		return cmdCheck(args[1:])
+	case "version":
+		return cmdVersion(args[1:])
+	case "-h", "--help", "help":
+		fmt.Print(usage())
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "grass: unknown command %q\n\n%s", args[0], usage())
+		return 2
+	}
+}

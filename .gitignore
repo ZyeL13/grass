@@ -4,8 +4,12 @@
 /target/
 compiler/target/
 # Go build output, and the copied grassc next to it (build artifacts,
-# rebuilt by scripts/build-termux.sh; not source)
-grass
+# rebuilt by scripts/build-termux.sh; not source). These paths are
+# deliberately exact: a bare `grass` pattern used to sit here, and it
+# matched the cmd/grass/ DIRECTORY too, silently ignoring the entire
+# Go CLI source (main.go, go.mod, main_test.go) — so the repo shipped
+# without its CLI for v0.1.1–v0.1.3 (round-2 audit N1, REJECT).
+# Never re-add a bare pattern that matches a source directory.
 cmd/grass/grass
 cmd/grass/grassc
 # Compiled Grass programs and object files
