@@ -257,3 +257,69 @@ installed and `./scripts/build-termux.sh` is run again. That rebuild
 should take seconds (incremental; the 0.38s baseline re-run proves
 it), then `grass run examples/hello.grass` must print `Hello, Grass`
 and `grass version` must show 0.1.1 for both binaries.
+
+## 9. Audit follow-up, round 2 — v0.1.2 (9 Dec 2026, evening)
+
+F3 and F5 from the same audit, fixed after v0.1.1.
+
+### F3 fixed — `grassc` lookup order: code now matches the docs (LOW)
+
+The README already documented the order — `$GRASS_GRASSC` → next to
+the `grass` binary → `PATH` → `../compiler/target/release/grassc` →
+`./grassc` — with the rationale that an installed pair must win over
+a stale checkout. The code did the opposite: it checked the checkout
+release (and an undocumented debug build) *before* `PATH`.
+**Decision: the docs were right, the code was wrong.** `findGrassc`
+now implements the documented order exactly, and the debug fallback
+is removed rather than documented: a debug build is a dev artifact
+that must never silently shadow an installed compiler, and anyone who
+really wants one can point `$GRASS_GRASSC` at it.
+Regression tests: `TestFindGrasscPathBeatsCheckout`,
+`TestFindGrasscDebugFallbackRemoved`,
+`TestFindGrasscReleaseFallbackStillWorks`,
+`TestFindGrasscEnvWinsOverAll` (fake `grassc` scripts with version
+markers, run against the real built CLI).
+
+### F5 fixed — misleading diagnostic for a bad function name (LOW)
+
+`fn print()` used to report `expected a function name after 'fn' but
+found '('`, and `fn 42()` the same — the message was built from the
+token *after* the name token, which had already been consumed. The
+parser now describes the name token itself (`describe_token`): `fn
+print()` reports `found 'print'`, `fn 42()` reports `found number
+'42'`, both at the name's position (1:4). The INFO part is fixed too:
+the empty-`main` error used to point at 1:1; it now points at the
+closing brace (2:1 for a two-line empty `main`), because the parser
+remembers where the body was closed.
+Regression tests: `rejects_keyword_as_function_name`,
+`rejects_number_as_function_name`,
+`empty_main_points_at_closing_brace` (parser unit tests).
+
+### Verification after the fixes (VM, 9 Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| `./scripts/test.sh` | **PASS** — 36 tests: 26 Rust + 10 Go, `go vet` clean |
+| `cargo clippy --all-targets`, `gofmt` | **PASS** — no warnings |
+| `grass version` with PATH grassc + checkout grassc present | **PASS** — PATH marker shown (PATH wins) |
+| `grass version` with only a debug grassc present | **PASS** — `grassc: not found` |
+| `grass version` with only a release checkout grassc | **PASS** — found, version shown |
+| `grass run` on `fn print()` / `fn 42()` / empty `main` | **PASS** — messages name `'print'` / `number '42'`; empty `main` at 2:1 |
+| `grass run examples/hello.grass` | **PASS** — `Hello, Grass` |
+| Versions | `grass 0.1.2` / `grassc 0.1.2` |
+
+One flaky-looking data point, recorded honestly: in one full `go
+test` run, `TestFindGrasscDebugFallbackRemoved` took 19.27s while
+every other test took under a second; re-running it alone took
+0.77s. No code path in that test can take 19s (it runs one `grass
+version` against a fake layout), so this was environment slowness
+(VM CPU throttling), not a test bug — but it is worth watching if it
+ever repeats.
+
+### Open items (after round 2)
+
+- **I1** (INFO): `grass version` ignores extra args; `grassc
+  --version`/`--help` short-circuit even after `compile`. Only the
+  audit's informational item remains; F1–F5 are all fixed.
+- **Phone**: 0.1.2 is on GitHub (`main`); the phone still runs 0.1.1
+  until `git pull` + `./scripts/build-termux.sh` there.

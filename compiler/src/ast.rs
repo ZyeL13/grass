@@ -47,6 +47,27 @@ pub enum Stmt {
     Print { text: String, line: usize },
 }
 
+/// How one token is described in an error message, e.g. `'print'` or
+/// `number '42'`. A free function (not a peek-based method) on purpose:
+/// some errors are about a token already consumed — the name token in
+/// `fn print()`, for example — and describing the *next* token instead
+/// produced a misleading message (audit F5). Callers must pass the
+/// token the error is actually about.
+fn describe_token(t: &Token) -> String {
+    match &t.kind {
+        TokenKind::Fn => "'fn'".to_string(),
+        TokenKind::Print => "'print'".to_string(),
+        TokenKind::Ident(s) => format!("identifier '{}'", s),
+        TokenKind::Number(s) => format!("number '{}'", s),
+        TokenKind::Str(_) => "a string".to_string(),
+        TokenKind::LParen => "'('".to_string(),
+        TokenKind::RParen => "')'".to_string(),
+        TokenKind::LBrace => "'{'".to_string(),
+        TokenKind::RBrace => "'}'".to_string(),
+        TokenKind::Semi => "';'".to_string(),
+    }
+}
+
 /// A tiny recursive-descent parser over a token slice.
 pub struct Parser<'a> {
     file: &'a str,
@@ -80,18 +101,7 @@ impl<'a> Parser<'a> {
     fn found_desc(&self) -> String {
         match self.peek() {
             None => "end of file".to_string(),
-            Some(t) => match &t.kind {
-                TokenKind::Fn => "'fn'".to_string(),
-                TokenKind::Print => "'print'".to_string(),
-                TokenKind::Ident(s) => format!("identifier '{}'", s),
-                TokenKind::Number(s) => format!("number '{}'", s),
-                TokenKind::Str(_) => "a string".to_string(),
-                TokenKind::LParen => "'('".to_string(),
-                TokenKind::RParen => "')'".to_string(),
-                TokenKind::LBrace => "'{'".to_string(),
-                TokenKind::RBrace => "'}'".to_string(),
-                TokenKind::Semi => "';'".to_string(),
-            },
+            Some(t) => describe_token(t),
         }
     }
 
@@ -136,13 +146,18 @@ impl<'a> Parser<'a> {
         let name = match &name_tok.kind {
             TokenKind::Ident(s) => s.clone(),
             _ => {
+                // Describe the name token itself, not the token after
+                // it: `fn print()` must say it found 'print', and
+                // `fn 42()` must say it found number '42' (audit F5).
+                // The old code called `found_desc()` here, which peeks
+                // at the *following* token and reported '(' for both.
                 return Err(Diagnostic::new(
                     self.file,
                     name_tok.line,
                     name_tok.column,
                     format!(
                         "expected a function name after 'fn' but found {}",
-                        self.found_desc()
+                        describe_token(&name_tok)
                     ),
                 ))
             }
@@ -163,9 +178,15 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
 
         let mut body = Vec::new();
+        // Where the body was closed, so the empty-main error can point
+        // at the closing brace instead of at 1:1 (audit F5). No
+        // initializer: the only way out of the loop below is through
+        // the closing brace, so it is definitely assigned by then.
+        let close_brace: Option<Token>;
         loop {
             match self.peek() {
                 Some(t) if t.kind == TokenKind::RBrace => {
+                    close_brace = Some(t.clone());
                     self.next();
                     break;
                 }
@@ -184,10 +205,14 @@ impl<'a> Parser<'a> {
             }
         }
         if body.is_empty() {
+            let (line, column) = match &close_brace {
+                Some(t) => (t.line, t.column),
+                None => (1, 1),
+            };
             return Err(Diagnostic::new(
                 self.file,
-                1,
-                1,
+                line,
+                column,
                 "'main' is empty: v0 expects at least one print statement",
             ));
         }
@@ -308,5 +333,31 @@ mod tests {
         let tokens = lex("test.grass", "").expect("lex empty must succeed");
         let d = parse("test.grass", &tokens).expect_err("empty file must fail");
         assert!(d.message.contains("empty file"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_keyword_as_function_name() {
+        // Audit F5: the error must name the token found in the name
+        // position ('print'), not the token after it ('(').
+        let d = parse_err("fn print() { print(\"x\") }");
+        assert!(d.message.contains("but found 'print'"), "{d:?}");
+        assert_eq!((d.line, d.column), (1, 4));
+    }
+
+    #[test]
+    fn rejects_number_as_function_name() {
+        // Audit F5: same, for a number in the name position.
+        let d = parse_err("fn 42() { print(\"x\") }");
+        assert!(d.message.contains("but found number '42'"), "{d:?}");
+        assert_eq!((d.line, d.column), (1, 4));
+    }
+
+    #[test]
+    fn empty_main_points_at_closing_brace() {
+        // Audit F5 (INFO part): the empty-main error used to point at
+        // 1:1; it must point at the closing brace instead.
+        let d = parse_err("fn main() {\n}");
+        assert!(d.message.contains("empty"), "{d:?}");
+        assert_eq!((d.line, d.column), (2, 1));
     }
 }
