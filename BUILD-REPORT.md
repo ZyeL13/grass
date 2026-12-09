@@ -376,3 +376,59 @@ counterparts).
   closed. The next work is language features, not audit fixes.
 - **Phone**: 0.1.3 is on GitHub (`main`); the phone runs 0.1.2
   until `git pull` + `./scripts/build-termux.sh` there.
+
+## 11. Round-2 audit — verdict REJECT, N1 fixed (9 Dec 2026, evening)
+
+A second independent audit of v0.1.2 (target `cac545d`) returned
+**REJECT** on one blocking finding; everything else verified well.
+
+### N1 (CRITICAL) — the Go CLI was never in the repo
+
+The audit cloned fresh and found no `cmd/` at all: 15 files,
+`git log --all -- cmd/grass` empty, `./scripts/test.sh` failing at
+`cd cmd/grass` (exit 2), and the documented Termux build path
+broken. F2/F5/F4 verified FIXED by execution (26/26 Rust tests,
+clippy clean, no `unsafe`); F1/F3 NOT VERIFIED (their code is the
+missing Go file); I1 noted as still present — that part was stale,
+since I1 was already fixed in 0.1.3 after the audited commit.
+
+**Root cause (builder's bug, not the audit's):** `.gitignore`
+contained a bare `grass` line, meant to ignore the built binary.
+A bare gitignore pattern matches any file *or directory* of that
+name at any depth — so it matched the `cmd/grass/` directory
+itself and silently ignored `main.go`, `go.mod`, and
+`main_test.go` through every commit and snapshot push
+(v0.1.1–v0.1.3). `git ls-files` listed 15 files; nobody checked
+that `cmd/` was among them.
+
+**Why the phone kept working:** the phone's `~/grass` came from
+the v0.1.1 zip, so its `cmd/grass/` was an untracked, ignored
+copy that `git pull` never touched. The phone was effectively
+running a stale v0.1.1 Go CLI while `grassc` updated normally —
+which also means the earlier "phone runs 0.1.2 / 0.1.3" notes were
+wrong for the `grass` side. Honest correction, recorded here.
+
+**Fix (no source changes — the Go code is the already-verified
+v0.1.3):** `.gitignore` now ignores only the two exact binary
+paths (`cmd/grass/grass`, `cmd/grass/grassc`), with a comment
+explaining why a bare pattern must never come back; `cmd/grass/`
+committed (local `7d56cc0`, remote snapshot `58fb2d3`, exec-bit fix
+`10dc917`).
+
+### Verification after the fix (VM, 9 Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| Fresh `git clone` from GitHub, `./scripts/test.sh` | **PASS** — 44 tests: 33 Rust + 11 Go, `go vet` clean (run from `~/workspace/grass-fresh`, not `/tmp` — `/tmp` is a 512M tmpfs and the debug Cranelift build exhausts it; the audit hit the same wall) |
+| Fresh clone, release build, `grass version` | **PASS** — `grass 0.1.3` / `grassc 0.1.3` |
+| Fresh clone, `grass run` / `grass check` | **PASS** — `Hello, Grass`, `OK: examples/hello.grass compiles` |
+| Phone-state simulation (v0.1.1 zip + `git init` + reset to `2bf5d93`, then `git pull`) | **PASS** — pull succeeds with no extra steps: the stale `cmd/grass/` was ignored, so git overwrites it with the tracked files; afterwards `main.go` says 0.1.3 and `git status` is clean. No `rm -rf` needed on the phone. |
+
+### Open items (after round 2)
+
+- **None from either audit.** Round 1: F1, F2, F3, F5, I1 fixed.
+  Round 2: N1 fixed, N2 resolved by the same fix (the claims are
+  now reproducible from the repo). Both audits are closed.
+- **Phone**: runs 0.1.2 `grassc` + stale 0.1.1 `grass` until the
+  next `git pull` + `./scripts/build-termux.sh`, which brings both
+  to 0.1.3 with no extra steps.
