@@ -1,13 +1,13 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! v0.3 grammar (the whole language, for now):
+//! v0.4 grammar (the whole language, for now):
 //!
 //! ```text
 //! program     := fn_def+
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
 //!              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
 //! statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
-//! declaration := ident ":=" expr
+//! declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 //! assignment  := ident "=" expr
 //! if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 //! while_stmt  := "while" expr "{" statement* "}"
@@ -24,16 +24,25 @@
 //!
 //! Values are 64-bit integers, strings, and booleans. `if` is both a
 //! statement and an expression; `else if` chains work in both forms.
-//! Functions are untyped in v0.3: no annotations on parameters or
-//! return values — the typechecker infers them (see ir.rs). A
+//! Functions are untyped in v0.4: no annotations on parameters or
+//! return values — the typechecker infers them (see types.rs). A
 //! function's body is one expression after `=>`; only `main` has a
 //! block body. Functions may be defined before or after `main`, and
-//! may call each other, including recursively. What v0.3 deliberately
-//! does NOT have: `&&`/`||`, `break`, string comparison, type
-//! annotations, block-bodied functions, or `main:` as an entry point
-//! (`fn main()` stays). Every construct not in this grammar is
-//! rejected with a diagnostic that says what was expected, so the
-//! compiler never silently accepts a program it cannot compile
+//! may call each other, including recursively.
+//!
+//! Variables are immutable by default (v0.4): `let x = ...` declares
+//! a variable that cannot be assigned to afterwards. `let mut x = ...`
+//! declares a mutable one, and `x := ...` is the shorthand for it
+//! (option A, decided 10 Dec 2026 — `:=` stays, and keeps its meaning
+//! as one of Grass's three visual keepers). Assigning to an immutable
+//! variable is a compile error. Every AST node carries `line` and
+//! `column`, so diagnostics point at the exact token (v0.4 fixes the
+//! v0.2/v0.3 limitation of type errors always pointing at column 1).
+//! What v0.4 deliberately does NOT have: `&&`/`||`, `break`, string
+//! comparison, type annotations, block-bodied functions, or `main:` as
+//! an entry point (`fn main()` stays). Every construct not in this
+//! grammar is rejected with a diagnostic that says what was expected,
+//! so the compiler never silently accepts a program it cannot compile
 //! correctly.
 
 use crate::diag::Diagnostic;
@@ -55,9 +64,9 @@ pub enum FnBody {
     Expr(Expr),
 }
 
-/// One function definition.
-// `line` is kept for diagnostics in later versions; v0.3 does not read it yet.
-#[allow(dead_code)]
+/// One function definition. `line`/`column` point at the function
+/// name, for diagnostics (the typechecker uses them for its internal
+/// errors about a function's body).
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub name: String,
@@ -65,6 +74,7 @@ pub struct FnDef {
     pub params: Vec<String>,
     pub body: FnBody,
     pub line: usize,
+    pub column: usize,
 }
 
 /// A binary operator.
@@ -89,11 +99,11 @@ pub enum UnaryOp {
     Neg,
 }
 
-/// One expression. Every variant carries its line so the typechecker
-/// can point errors at the exact place the value came from.
+/// One expression. Every variant carries its line and column so the
+/// typechecker can point errors at the exact place the value came from.
 #[derive(Debug, Clone)]
 pub enum Expr {
-    // The `line` on literals is never read by the v0.2 typechecker (a
+    // The `line`/`column` on literals is never read by the typechecker (a
     // literal cannot be ill-typed); it is kept so later diagnostics
     // can point at the exact literal, matching the codebase's
     // convention of keeping `line` on AST nodes.
@@ -101,32 +111,38 @@ pub enum Expr {
     IntLit {
         value: i64,
         line: usize,
+        column: usize,
     },
     #[allow(dead_code)]
     StrLit {
         value: String,
         line: usize,
+        column: usize,
     },
     #[allow(dead_code)]
     BoolLit {
         value: bool,
         line: usize,
+        column: usize,
     },
     /// A variable use. The typechecker proves it was declared.
     Var {
         name: String,
         line: usize,
+        column: usize,
     },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
         line: usize,
+        column: usize,
     },
     Binary {
         op: BinOp,
         left: Box<Expr>,
         right: Box<Expr>,
         line: usize,
+        column: usize,
     },
     /// `if cond { a } else { b }` as a value. Both branches must have
     /// the same type; `else` is required, `else if` chains work.
@@ -135,6 +151,7 @@ pub enum Expr {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
         line: usize,
+        column: usize,
     },
     /// A function call: `name(arg, ...)`. The typechecker proves the
     /// function exists and the argument count matches.
@@ -142,24 +159,30 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
         line: usize,
+        column: usize,
     },
 }
 
 /// One statement.
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    /// `x := <expr>` — declares a new variable. Redeclaring the same
-    /// name in the same function is an error (the typechecker says so).
+    /// Declares a new variable. `mutable` is true for `x := ...` and
+    /// `let mut x = ...`, false for `let x = ...`. Redeclaring the
+    /// same name in the same function is an error (the typechecker
+    /// says so); assigning to an immutable variable is an error too.
     Decl {
         name: String,
         value: Expr,
+        mutable: bool,
         line: usize,
+        column: usize,
     },
     /// `x = <expr>` — assigns to a variable declared earlier.
     Assign {
         name: String,
         value: Expr,
         line: usize,
+        column: usize,
     },
     /// `if cond { ... } else { ... }`. An empty `else_body` means
     /// there was no `else` at all; `else if` is stored as a nested
@@ -169,18 +192,20 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
         line: usize,
+        column: usize,
     },
     /// `while cond { ... }`.
     While {
         cond: Expr,
         body: Vec<Stmt>,
         line: usize,
+        column: usize,
     },
     /// `print(<expr>)` — any value: a string, a number, or true/false.
-    /// `line` is kept for later diagnostics; the v0.2 typechecker
+    /// `line`/`column` is kept for later diagnostics; the typechecker
     /// never rejects a print, so it does not read it yet.
     #[allow(dead_code)]
-    Print { expr: Expr, line: usize },
+    Print { expr: Expr, line: usize, column: usize },
 }
 
 /// How one token is described in an error message, e.g. `'print'` or
@@ -198,6 +223,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::While => "'while'".to_string(),
         TokenKind::True => "'true'".to_string(),
         TokenKind::False => "'false'".to_string(),
+        TokenKind::Let => "'let'".to_string(),
+        TokenKind::Mut => "'mut'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -303,7 +330,7 @@ impl<'a> Parser<'a> {
                 self.file,
                 1,
                 1,
-                "empty file: v0.3 expects 'fn main() { ... }'",
+                "empty file: v0.4 expects 'fn main() { ... }'",
             ));
         }
         let mut functions = Vec::new();
@@ -324,7 +351,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     1,
                     1,
-                    "no 'fn main' found: v0.3 needs exactly one 'fn main() { ... }' as the entry point",
+                    "no 'fn main' found: v0.4 needs exactly one 'fn main() { ... }' as the entry point",
                 ));
             }
         };
@@ -417,7 +444,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     name_tok.line,
                     name_tok.column,
-                    "'main' takes no parameters in v0.3 (write 'fn main() { ... }')",
+                    "'main' takes no parameters in v0.4 (write 'fn main() { ... }')",
                 ));
             }
             self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
@@ -429,14 +456,14 @@ impl<'a> Parser<'a> {
                     self.file,
                     close_brace.line,
                     close_brace.column,
-                    "'main' is empty: v0.3 expects at least one statement",
+                    "'main' is empty: v0.4 expects at least one statement",
                 ));
             }
             Ok(FnDef {
                 name,
                 params,
                 body: FnBody::Block(body),
-                line: name_tok.line,
+                line: name_tok.line, column: name_tok.column,
             })
         } else {
             self.expect(&TokenKind::FatArrow, "'=>' after the parameter list")?;
@@ -447,7 +474,7 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Expr(expr),
-                line: name_tok.line,
+                line: name_tok.line, column: name_tok.column,
             })
         }
     }
@@ -480,12 +507,55 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Print) => self.parse_print(),
             Some(TokenKind::If) => self.parse_if_stmt(),
             Some(TokenKind::While) => self.parse_while_stmt(),
+            Some(TokenKind::Let) => self.parse_let(),
             Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
             _ => Err(self.err_here(format!(
-                "expected a statement but found {} (v0.2 statements: 'x := ...', 'x = ...', 'if ...', 'while ...', 'print(...)')",
+                "expected a statement but found {} (v0.4 statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'if ...', 'while ...', 'print(...)')",
                 self.found_desc()
             ))),
         }
+    }
+
+    /// `let [mut] x = <expr>` — declares a variable. Without `mut`
+    /// it is immutable; with `mut` (or `:=`) it may be assigned to.
+    fn parse_let(&mut self) -> Result<Stmt, Diagnostic> {
+        let let_tok = self.next().unwrap().clone(); // 'let', checked by caller
+        let mutable = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Mut));
+        if mutable {
+            self.next(); // 'mut'
+        }
+        let name_tok = match self.next() {
+            Some(t) => t.clone(),
+            None => {
+                return Err(self.err_here(
+                    "expected a variable name after 'let' (or 'let mut')",
+                ))
+            }
+        };
+        let name = match &name_tok.kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    self.file,
+                    name_tok.line,
+                    name_tok.column,
+                    format!(
+                        "expected a variable name after 'let' but found {}",
+                        describe_token(&name_tok)
+                    ),
+                ))
+            }
+        };
+        self.expect(&TokenKind::Assign, "'=' after the variable name")?;
+        let value = self.parse_expr()?;
+        self.optional_semi();
+        Ok(Stmt::Decl {
+            name,
+            value,
+            mutable,
+            line: let_tok.line,
+            column: let_tok.column,
+        })
     }
 
     fn parse_decl_or_assign(&mut self) -> Result<Stmt, Diagnostic> {
@@ -502,7 +572,10 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Decl {
                     name,
                     value,
-                    line: name_tok.line,
+                    // `:=` is the mutable shorthand (option A, v0.4):
+                    // the same as `let mut x = ...`.
+                    mutable: true,
+                    line: name_tok.line, column: name_tok.column,
                 })
             }
             Some(TokenKind::Assign) => {
@@ -512,7 +585,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Assign {
                     name,
                     value,
-                    line: name_tok.line,
+                    line: name_tok.line, column: name_tok.column,
                 })
             }
             _ => Err(self.err_here(format!(
@@ -546,7 +619,7 @@ impl<'a> Parser<'a> {
             cond,
             then_body,
             else_body,
-            line: if_tok.line,
+            line: if_tok.line, column: if_tok.column,
         })
     }
 
@@ -559,7 +632,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While {
             cond,
             body,
-            line: while_tok.line,
+            line: while_tok.line, column: while_tok.column,
         })
     }
 
@@ -571,7 +644,7 @@ impl<'a> Parser<'a> {
         self.optional_semi();
         Ok(Stmt::Print {
             expr,
-            line: print_tok.line,
+            line: print_tok.line, column: print_tok.column,
         })
     }
 
@@ -606,7 +679,7 @@ impl<'a> Parser<'a> {
             cond: Box::new(cond),
             then_expr: Box::new(then_expr),
             else_expr: Box::new(else_expr),
-            line: if_tok.line,
+            line: if_tok.line, column: if_tok.column,
         })
     }
 
@@ -622,7 +695,7 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line,
+                line: op_tok.line, column: op_tok.column,
             };
             if self.peek_comparison_op().is_some() {
                 return Err(self.err_here(
@@ -659,7 +732,7 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line,
+                line: op_tok.line, column: op_tok.column,
             };
         }
         Ok(left)
@@ -680,7 +753,7 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line,
+                line: op_tok.line, column: op_tok.column,
             };
         }
         Ok(left)
@@ -693,7 +766,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
-                line: minus_tok.line,
+                line: minus_tok.line, column: minus_tok.column,
             });
         }
         self.parse_primary()
@@ -708,7 +781,7 @@ impl<'a> Parser<'a> {
             TokenKind::Number(s) => match s.parse::<i64>() {
                 Ok(value) => Ok(Expr::IntLit {
                     value,
-                    line: tok.line,
+                    line: tok.line, column: tok.column,
                 }),
                 Err(_) => Err(Diagnostic::new(
                     self.file,
@@ -722,15 +795,15 @@ impl<'a> Parser<'a> {
             },
             TokenKind::Str(s) => Ok(Expr::StrLit {
                 value: s.clone(),
-                line: tok.line,
+                line: tok.line, column: tok.column,
             }),
             TokenKind::True => Ok(Expr::BoolLit {
                 value: true,
-                line: tok.line,
+                line: tok.line, column: tok.column,
             }),
             TokenKind::False => Ok(Expr::BoolLit {
                 value: false,
-                line: tok.line,
+                line: tok.line, column: tok.column,
             }),
             TokenKind::Ident(name) => {
                 // `name(` is a call; a bare `name` is a variable.
@@ -751,12 +824,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Call {
                         name: name.clone(),
                         args,
-                        line: tok.line,
+                        line: tok.line, column: tok.column,
                     })
                 } else {
                     Ok(Expr::Var {
                         name: name.clone(),
-                        line: tok.line,
+                        line: tok.line, column: tok.column,
                     })
                 }
             }
@@ -950,6 +1023,54 @@ mod tests {
                     other => panic!("expected + at the top, got {other:?}"),
                 }
             }
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_let_immutable_and_mut() {
+        // v0.4: `let x = ...` is immutable, `let mut x = ...` is not.
+        let prog = parse_ok("fn main() { let x = 1 let mut y = 2 }");
+        match &main_block(&prog)[..] {
+            [Stmt::Decl { name: n1, mutable: m1, .. }, Stmt::Decl { name: n2, mutable: m2, .. }] => {
+                assert_eq!(n1, "x");
+                assert!(!m1, "let must be immutable");
+                assert_eq!(n2, "y");
+                assert!(*m2, "let mut must be mutable");
+            }
+            other => panic!("expected two declarations, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn colon_eq_decl_is_mutable() {
+        // v0.4 option A: `:=` is the mutable shorthand, same as `let mut`.
+        let prog = parse_ok("fn main() { x := 1 }");
+        match &main_block(&prog)[0] {
+            Stmt::Decl { mutable, .. } => assert!(*mutable, ":= must be mutable"),
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_let_without_equals() {
+        let d = parse_err("fn main() { let x 1 }");
+        assert!(d.message.contains("'='"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_let_without_name() {
+        let d = parse_err("fn main() { let = 1 }");
+        assert!(d.message.contains("variable name"), "{d:?}");
+    }
+
+    #[test]
+    fn decl_column_is_accurate() {
+        // v0.4: AST nodes carry columns, so a declaration on line 2
+        // starting at column 5 reports (2, 5), not (2, 1).
+        let prog = parse_ok("fn main() {\n    x := 1\n}");
+        match &main_block(&prog)[0] {
+            Stmt::Decl { line, column, .. } => assert_eq!((*line, *column), (2, 5)),
             other => panic!("expected declaration, got {other:?}"),
         }
     }

@@ -667,14 +667,131 @@ expressions; recursion is allowed.
 
 ### Open items
 
-- Fresh-clone verification from GitHub (in progress at time of
-  writing — see the commit/push record for the result).
+- Fresh-clone verification from GitHub: **PASS** — cloned
+  `https://github.com/ZyeL13/grass` at `7ec1fd4` into a fresh
+  directory, `./scripts/test.sh` printed `== All tests passed ==`
+  (72 Rust + 11 Go). The release build, `grass version`, fib /
+  functions / fizzbuzz runs, and the `square("a")` type-error check
+  in the table above were verified in the main repo (same tree, same
+  commit content); they were not re-run inside the fresh clone.
 - Phone run: zyel is on his way home from a night shift; the phone
   pull/build/test will happen when he is home and rested, not
   tonight.
-- v0.4 scope is undecided: type annotations (the natural next step
-  now that inference exists) or the `main:` / indent identity
-  questions.
+- v0.4 scope: DECIDED 10 Dec 2026 (zyel) — types: split `types.rs`
+  (HIR) + immutable-by-default `let`/`mut` + accurate error columns.
+  See §14.
 - `Unknown`-typed print is currently unreachable from `main` (see
   above); if functions ever gain statements (e.g. block bodies),
   that path becomes reachable and needs an end-to-end test.
+
+## 14. v0.4 — Types: types.rs split, let/mut, accurate columns (10 Dec 2026)
+
+### Scope decision
+
+- v0.4 decided 10 Dec 2026 13:03 WIB (zyel, tapped option): type
+  annotations — "Parkir dulu, v0.4 tetap types". The JSON/HTTP fetch
+  + contract/tx verifier idea was parked the same day (dependency
+  chain: collections → HTTP → JSON → verifier; signing stays behind
+  preview + explicit yes).
+- The one open question blocking the build, from ROADMAP.md: once
+  `let` / `let mut` arrive, what happens to `:=`? Decided 10 Dec
+  2026 18:31 WIB (zyel, tapped option): **OPTION A — `:=` stays and
+  means `let mut`; `let x = ...` is immutable.** Zero breakage:
+  `fizzbuzz.grass` uses `i := 1` then `i = i + 1`, and fib/functions
+  only use fn params, so they are unaffected either way. Keeps `:=`
+  as one of zyel's three keepers (`:=`, `=>`, `|>`).
+- Ruled out: `:=` as immutable-`let` shorthand (breaks fizzbuzz,
+  makes `:=` redundant). Also proposed and rejected the same evening:
+  replacing `:=` with an emoticon (`:)` or `:(`) — technically
+  doable, lexer-clean, but reads like a typo and tooling would not
+  understand it; zyel tapped "Nggak jadi, := tetap".
+- ROADMAP.md was written the same day (local commit 264e11b) and
+  pushes with v0.4 (see the push record below).
+
+### What was built
+
+- **types.rs (new module, ~700 lines): the type system.** The
+  Checker + unification inference moved out of `ir.rs` into
+  `compiler/src/types.rs`, producing a HIR (Typed AST) — `HirExpr`,
+  `HirStmt`, `HirBody`, `HirFunction`, `HirModule` — where every
+  expression already carries its static type (`IrType`, also moved
+  here and re-exported by `ir.rs`). `ir.rs` now only lowers HIR to
+  the flat instruction IR (names → stack slots, `if`-value temp
+  slots). `main.rs` pipeline is now lex → parse → `types::typecheck`
+  → `ir::lower` → codegen.
+- **let/mut, immutable by default.** Lexer: `let` and `mut` are now
+  keywords. Parser: `let x = ...` (immutable), `let mut x = ...`
+  (mutable), `x := ...` (mutable shorthand, option A). The checker
+  tracks mutability per variable; assigning to an immutable variable
+  is a compile error naming the declaration form and the mutable
+  alternatives. Redeclaring an immutable variable says it is
+  immutable; redeclaring a mutable one keeps the old message.
+  Function parameters are recorded as immutable (fn bodies are
+  single expressions, so nothing can assign to them anyway).
+- **Accurate error columns.** Every AST node (`Expr`, `Stmt`,
+  `FnDef`) now carries `line` and `column` (mechanical change:
+  13 struct fields + 18 construction sites, verified by `git diff`
+  + the test suite). The checker's `err()` takes both; type errors
+  now point at the exact token — `square("a")` in
+  `print(square("a"))` reports line 3, column 11 (was column 1 in
+  v0.2/v0.3). Parser errors already used token columns; only the
+  checker hardcoded column 1.
+- **Example:** `examples/letmut.grass` — `:=`, `let mut`, and `let`
+  in one program, printing `2`, `20`, `42`.
+
+### Micro-decisions (implementer's calls, within the chosen scope)
+
+- The HIR deliberately mirrors `IrExpr`'s shape (typed Int/Str/
+  Bool/Var/Neg/Bin/If/Call). Some duplication is the price of a real
+  phase boundary: HIR variables are still *named*, IR variables are
+  *slotted*. This is normal compiler architecture (rustc's HIR vs
+  MIR), not accidental duplication.
+- `HirStmt::Decl.mutable` is kept even though lowering does not read
+  it (slots do not care) — marked `#[allow(dead_code)]` with the
+  reason: v0.5's borrow analysis will need to know which locals may
+  change. `HirExpr::ty()` is kept honest by using it in lowering
+  (the declared type comes from the HIR, not the lowered value).
+- Lowering uses `expect("typechecker proved the variable exists")`
+  for slot lookups: after a successful typecheck, a missing slot is
+  an internal error by construction, not a user error. The old
+  checker returned diagnostics for those paths; the new split cannot
+  produce them.
+- Assignment checks in order: existence → value's own errors →
+  immutability → type unification. So `let x = 1; x = "hi"` reports
+  immutability (the assignment itself is illegal), while a broken
+  value still reports its own error first.
+- No `&&`/`||`, no `break`, no string comparison, no chained
+  comparisons — same as v0.3. No type annotations yet (v0.4 is
+  `let`/`mut`, not `x: int`).
+
+### Verification (VM, 10 Dec 2026)
+
+| Check | Result |
+|---|---|
+| `cargo test` (Rust) | **82 passed** (was 72; +10 new) |
+| `go vet` / `gofmt` | clean |
+| `go test` (Go CLI) | **11 passed** |
+| `./scripts/test.sh` | **PASS — 93 tests: 82 Rust + 11 Go** |
+| `cargo clippy --all-targets` | **0 warnings** (2 fixed during build: unused `HirExpr::ty`, unread `HirStmt::Decl.mutable`) |
+| Release build (`cargo build --release`) | `grassc v0.4.0` |
+| `grass version` | `grass 0.4.0` / `grassc 0.4.0` (verified below) |
+| `grass run examples/letmut.grass` | `2`, `20`, `42` |
+| `grass run examples/fib.grass` | `55`, `610`, unchanged |
+| `grass run examples/fizzbuzz.grass` | FizzBuzz 1..15, unchanged |
+| Immutable error via CLI | `let x = 1; x = 2` → `cannot assign to 'x': it is immutable ...` at **3:5**, exit 1 |
+| Accurate column via CLI | `square("a")` → `argument to 'square' is a string ...` at **3:11**, exit 1 |
+| `cargo check --target aarch64-linux-android` | PASS |
+| `GOOS=android GOARCH=arm64 go build` | PASS, ARM aarch64 PIE, `/system/bin/linker64` |
+
+### Open items
+
+- Fresh-clone verification from GitHub (pending push — see the
+  commit/push record for the result).
+- Phone run: zyel is on his night shift (22:00–10:00 WIB); the phone
+  pull/build/test will happen when he is home, not tonight.
+- v0.5 scope is decided (ROADMAP.md): heap/collections + `borrow.rs`
+  (auto stack/drop, interactive trade-off decisions, reject unsafe)
+  + drop insertion in IR. `|>` + `?` + `match` sit after v0.5.
+- `Unknown`-typed print is still unreachable from `main` (see §13);
+  if functions ever gain statements, that path becomes reachable and
+  needs an end-to-end test.

@@ -1,0 +1,12 @@
+# let vs let mut vs := in Grass v0.4 — variables are immutable by default.
+# Run it: grass run examples/letmut.grass
+fn main() {
+    a := 1
+    a = a + 1
+    print(a)
+    let mut b = 10
+    b = b * 2
+    print(b)
+    let c = 42
+    print(c)
+}

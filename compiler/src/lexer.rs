@@ -25,6 +25,11 @@ pub enum TokenKind {
     True,
     /// The keyword `false`.
     False,
+    /// The keyword `let` (v0.4: immutable declaration, `let x = ...`).
+    Let,
+    /// The keyword `mut` (v0.4: `let mut x = ...` declares a mutable
+    /// variable — the same as `x := ...`).
+    Mut,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -328,6 +333,8 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "while" => TokenKind::While,
                     "true" => TokenKind::True,
                     "false" => TokenKind::False,
+                    "let" => TokenKind::Let,
+                    "mut" => TokenKind::Mut,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -482,6 +489,27 @@ mod tests {
         // `>=` stays one token too, and is different from `=>`.
         let toks = lex("test.grass", "a >= b").unwrap();
         assert!(matches!(toks[1].kind, TokenKind::GtEq));
+    }
+
+    #[test]
+    fn lexes_let_and_mut_as_keywords() {
+        // v0.4: `let` and `mut` are keywords, not identifiers.
+        let toks = lex("test.grass", "let x = 1\nlet mut y = 2").unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Assign,
+                TokenKind::Number("1".to_string()),
+                TokenKind::Let,
+                TokenKind::Mut,
+                TokenKind::Ident("y".to_string()),
+                TokenKind::Assign,
+                TokenKind::Number("2".to_string()),
+            ]
+        );
     }
 
     #[test]

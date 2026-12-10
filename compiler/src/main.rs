@@ -17,27 +17,29 @@ mod codegen;
 mod diag;
 mod ir;
 mod lexer;
+mod types;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0.3)\n\
+        "grassc {VERSION} — Grass compiler core (v0.4)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         v0.3 grammar (untyped functions, variables, arithmetic, if/while):\n\
+         v0.4 grammar (untyped functions, let/mut, arithmetic, if/while):\n\
          \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
          \x20 fn main() {{\n\
-         \x20     x := 40 + 2            // declare (64-bit integer)\n\
+         \x20     x := 40 + 2            // declare mutable (64-bit integer)\n\
+         \x20     let y = 7              // declare immutable\n\
          \x20     print(square(x))       // call a function, print its result\n\
          \x20     if x >= 42 {{\n\
          \x20         print(\"yes\")\n\
@@ -45,7 +47,7 @@ fn usage() -> String {
          \x20         print(\"no\")\n\
          \x20     }}\n\
          \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  // if as a value\n\
-         \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a declared variable\n\
+         \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a mutable variable\n\
          \x20 }}\n"
     )
 }
@@ -107,8 +109,10 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
     let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
     // 2. Parse.
     let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
-    // 3. Typecheck + lower to Grass IR.
-    let ir_module = ir::typecheck_and_lower(&display, &program)?;
+    // 3. Typecheck to HIR (types.rs: inference + mutability).
+    let hir_module = types::typecheck(&display, &program)?;
+    // 4. Lower HIR to Grass IR (ir.rs: names -> stack slots).
+    let ir_module = ir::lower(&hir_module);
     // 4. Cranelift: IR -> object file.
     // 5. Link: object file -> executable.
     let obj_path = object_path_for(output);
@@ -508,6 +512,69 @@ mod tests {
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("redeclare must fail");
         assert!(diags[0].message.contains("already declared"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_assign_immutable() {
+        // v0.4: `let` is immutable — assigning to it is a compile
+        // error, reported at the assignment's exact line and column
+        // (line 3, `x` at column 5), not at column 1.
+        let dir = test_dir("assign-immutable");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    let x = 1\n    x = 2\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("assign to let must fail");
+        assert!(diags[0].message.contains("immutable"), "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (3, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn let_mut_and_colon_eq_assign() {
+        // v0.4 option A: `let mut` and `:=` are both mutable.
+        let dir = test_dir("let-mut");
+        let src = "fn main() {\n    let mut x = 1\n    x = 2\n    print(x)\n    y := 10\n    y = y + 5\n    print(y)\n    let c = 42\n    print(c)\n}\n";
+        let input = write_source(&dir, "lm.grass", src);
+        let output = dir.join("lm");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("2\n15\n42\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_column_is_accurate() {
+        // v0.4: type errors point at the exact token — `square` in
+        // `    print(square("a"))` starts at column 11 on line 3.
+        let dir = test_dir("accurate-col");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn square(x) => x * x\nfn main() {\n    print(square(\"a\"))\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("square(\"a\") must fail");
+        assert!(diags[0].message.contains("argument to 'square'"), "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (3, 11));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_redeclare_immutable_names_it() {
+        // v0.4: redeclaring an immutable variable says so.
+        let dir = test_dir("redeclare-immut");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    let x = 1\n    let x = 2\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("redeclare let must fail");
+        assert!(diags[0].message.contains("immutable"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
