@@ -561,6 +561,120 @@ Two design tensions from the proposal, decided for v0.2:
   work the same way as the 0.1.3 pull (plain fast-forward), with the
   first Rust build taking ~15–20s (only the changed crates recompile)
   and the second run near-instant.
-- **Next scope**: v0.3 is undecided. The candidates are functions +
-  `=>` (the natural next step from the proposal) or the `main:` /
-  indent questions if zyel wants the syntax identity settled first.
+- **Next scope**: v0.3 is now DECIDED (see §13): functions first,
+  untyped. The `main:` / indent questions stay open for a later
+  version.
+
+## 13. v0.3 — Functions: untyped, inferred, `=>` bodies (10 Dec 2026)
+
+### Scope decision
+
+Zyel chose on 10 Dec 2026, on his way home from work: **functions
+first, untyped** (tapped option 11:31 WIB). The fork was typed vs
+untyped vs block-bodied + `return`; he picked untyped. That makes
+v0.3 the direct next step from his "Grass Native Expression v0"
+proposal, minus the type annotations (`fn square(x: int) -> int`
+becomes `fn square(x) => x * x`).
+
+Syntax (implementer's call, stated to zyel for veto): `fn
+name(params) => expr` — no colon, no type annotations, no block
+body. The `:` in his proposal opened a block; with a one-line `=>`
+body there is no block to open, so the colon is dropped and `=>`
+itself separates signature from body. `main` stays block-bodied.
+Functions may be defined before or after `main`; calls are
+expressions; recursion is allowed.
+
+### What was built
+
+- **Lexer** (`lexer.rs`): `=>` is one token (`FatArrow`, not `=`
+  then `>`), plus `,` for parameter/argument lists. A lone `:` and
+  a lone `!` keep their v0.2 hints.
+- **Parser/AST** (`ast.rs`): `Program` is now `main` plus zero or
+  more functions; `FnDef` carries parameters and a body that is
+  either a block (`main` only) or one expression (`=>`); `Expr::Call`
+  for calls. Duplicate function names and duplicate parameters are
+  parser errors; a block-bodied non-`main` function and a `=>`-bodied
+  `main` are parser errors with the token named.
+- **Typechecker** (`ir.rs`): the v0.2 direct checker became
+  **unification inference**. Each parameter and return value starts
+  as a fresh type variable; the body and the call sites constrain it
+  (`x * x` forces `x` to be a number; `f(42)` forces `f`'s parameter
+  to be a number). Checking order: signatures first, then each
+  function body in definition order, then `main` — so by the time
+  `main` is checked, every function's types are as pinned down as
+  the program allows.
+- **The `id` problem, found by a test, fixed by design** (not by
+  weakening the test): the first inference pass made `fn id(x) =>
+  x` monomorphic — `id(42)` pinned `x` to a number, so `id("hi")`
+  failed. That is the opposite of what "untyped" means. The fix is
+  per-call-site substitution: a parameter the body left unconstrained
+  is NEVER bound at a call site; instead the call's result type is
+  computed from that call's arguments (`id(42)` is a number,
+  `id("hi")` is a string, same function). A parameter the body DID
+  pin down still refuses the wrong type (`square("a")` is a compile
+  error). Two parameters the body forced equal (e.g. `x == y`) still
+  need matching arguments. `Unknown` never binds a variable, so an
+  unknown value cannot erase information a later unification would
+  provide. Where a type genuinely cannot be determined, the compiler
+  says so: printing an unknown-typed value is an error (currently
+  unreachable from `main`, because every value there is anchored by
+  a literal through the call graph — noted honestly here, not
+  claimed as a tested path).
+- **IR** (`ir.rs`): `IrType::Unknown` added; `IrFunction` now carries
+  its parameter slots and an optional return expression (`None` for
+  `main`); `IrExpr::Call` added.
+- **Codegen** (`codegen.rs`): every Grass function is one Cranelift
+  function — all declared before any is defined (so recursion,
+  mutual recursion, and forward references work), parameters stored
+  into their slots at entry, calls are direct `call`s, `main` is the
+  exported entry point returning 0. String collection now also
+  covers return expressions.
+
+### Micro-decisions (implementer's calls, within the chosen scope)
+
+- `=` reassignment is unchanged from v0.2 (still needed for loops).
+- No `&&`/`||`, no `break`, no string comparison, no chained
+  comparisons — same as v0.2.
+- No type annotations, no block-bodied functions, no `return`
+  statement — the `=>` expression IS the body.
+- A variable and a function may share a name (separate namespaces);
+  `square := 1` then `square(2)` calls the function, `square` alone
+  reads the variable. Documented, not hidden.
+- `main` cannot be called (`'main' cannot be called`).
+- Calling an undefined function names it and suggests the `fn`
+  definition shape.
+- Type errors still point at the line, column 1 (AST carries lines,
+  not columns — same v0.2 limitation).
+
+### Verification (VM, 10 Dec 2026)
+
+| Check | Result |
+|---|---|
+| `cargo test` (Rust) | **72 passed** |
+| `go vet` / `gofmt` | clean |
+| `go test` (Go CLI) | **11 passed** |
+| `./scripts/test.sh` | **PASS — 83 tests: 72 Rust + 11 Go** |
+| `cargo clippy --all-targets` | **0 warnings** |
+| Release build (`cargo build --release`) | `grassc v0.3.0` |
+| `grass version` | `grass 0.3.0` / `grassc 0.3.0` |
+| `grass run examples/fib.grass` | `55`, `610` (fib(10), fib(15)) |
+| `grass run examples/functions.grass` | `49`, `42`, `true`, `false` |
+| `grass run examples/fizzbuzz.grass` | FizzBuzz 1..15, unchanged |
+| `grass check examples/fib.grass` | `OK: examples/fib.grass compiles` |
+| Type error via CLI | `square("a")` → `argument to 'square' is a string but the function expects a number`, exit 1 |
+| `cargo check --target aarch64-linux-android` | PASS |
+| `GOOS=android GOARCH=arm64 go build` | PASS, ARM aarch64 PIE, `/system/bin/linker64` |
+
+### Open items
+
+- Fresh-clone verification from GitHub (in progress at time of
+  writing — see the commit/push record for the result).
+- Phone run: zyel is on his way home from a night shift; the phone
+  pull/build/test will happen when he is home and rested, not
+  tonight.
+- v0.4 scope is undecided: type annotations (the natural next step
+  now that inference exists) or the `main:` / indent identity
+  questions.
+- `Unknown`-typed print is currently unreachable from `main` (see
+  above); if functions ever gain statements (e.g. block bodies),
+  that path becomes reachable and needs an end-to-end test.

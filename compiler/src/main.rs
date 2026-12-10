@@ -23,21 +23,22 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0.2)\n\
+        "grassc {VERSION} — Grass compiler core (v0.3)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         v0.2 grammar (one function, variables, arithmetic, if/while):\n\
+         v0.3 grammar (untyped functions, variables, arithmetic, if/while):\n\
+         \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
          \x20 fn main() {{\n\
          \x20     x := 40 + 2            // declare (64-bit integer)\n\
-         \x20     print(x)               // print a number, a string, or true/false\n\
+         \x20     print(square(x))       // call a function, print its result\n\
          \x20     if x >= 42 {{\n\
          \x20         print(\"yes\")\n\
          \x20     }} else {{\n\
@@ -578,10 +579,12 @@ mod tests {
 
     #[test]
     fn error_wrong_function_name() {
+        // v0.3: other functions are legal, but only with a `=>` body —
+        // a block body is still `main`'s alone.
         let dir = test_dir("wrong-fn");
         let input = write_source(&dir, "bad.grass", "fn other() {\n    print(\"x\")\n}\n");
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("fn other must fail");
-        assert!(diags[0].message.contains("only supports 'fn main'"));
+        assert!(diags[0].message.contains("'=>'"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -605,11 +608,134 @@ mod tests {
 
     #[test]
     fn error_code_after_main() {
+        // v0.3: functions may follow main, but a bare statement may not.
         let dir = test_dir("after-main");
         let src = "fn main() {\n    print(\"x\")\n}\nprint(\"y\")\n";
         let input = write_source(&dir, "bad.grass", src);
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("code after main must fail");
-        assert!(diags[0].message.contains("after the end of 'main'"));
+        assert!(diags[0].message.contains("expected 'fn'"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- v0.3 functions: end-to-end ---
+
+    #[test]
+    fn fib_output_is_correct() {
+        // The v0.3 proof: recursion, inference, and calls all working.
+        let dir = test_dir("fib");
+        let src = "fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\nfn main() {\n    print(fib(10))\n    print(fib(0))\n    print(fib(1))\n}\n";
+        let input = write_source(&dir, "fib.grass", src);
+        let out = dir.join("fib");
+        compile_file(&input, &out, false).expect("fib must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "55\n0\n1\n", "fib(10) must be 55");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn square_and_greet() {
+        // A number function and a string function in one program.
+        let dir = test_dir("square-greet");
+        let src = "fn square(x) => x * x\nfn greet(name) => \"hi\"\nfn main() {\n    print(square(7))\n    print(greet(\"anyone\"))\n}\n";
+        let input = write_source(&dir, "sg.grass", src);
+        let out = dir.join("sg");
+        compile_file(&input, &out, false).expect("square+greet must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "49\nhi\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forward_reference_and_mutual_recursion() {
+        // main calls a function defined after it; even/odd call each
+        // other — both directions of "defined later" must work.
+        let dir = test_dir("fwd-mutual");
+        let src = "fn main() {\n    print(double(21))\n    print(even(4))\n    print(odd(3))\n}\nfn double(x) => x * 2\nfn even(n) => if n == 0 { true } else { odd(n - 1) }\nfn odd(n) => if n == 0 { false } else { even(n - 1) }\n";
+        let input = write_source(&dir, "fm.grass", src);
+        let out = dir.join("fm");
+        compile_file(&input, &out, false).expect("forward refs must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "42\ntrue\ntrue\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn id_passthrough_prints() {
+        // `fn id(x) => x` returns its parameter's type: the call's
+        // type resolves from the argument, so printing works.
+        let dir = test_dir("id-pass");
+        let src = "fn id(x) => x\nfn main() {\n    print(id(42))\n    print(id(\"hello\"))\n    print(id(true))\n}\n";
+        let input = write_source(&dir, "id.grass", src);
+        let out = dir.join("id");
+        compile_file(&input, &out, false).expect("id passthrough must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "42\nhello\ntrue\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_call_with_wrong_type() {
+        // `square`'s body forces its parameter to be a number, so
+        // calling it with a string is a compile error, not a crash.
+        let dir = test_dir("wrong-arg-type");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn square(x) => x * x\nfn main() {\n    print(square(\"a\"))\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("square(\"a\") must fail");
+        assert!(diags[0].message.contains("argument to 'square'"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_call_wrong_arity() {
+        let dir = test_dir("wrong-arity");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn add(a, b) => a + b\nfn main() {\n    print(add(1))\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("add(1) must fail");
+        assert!(diags[0].message.contains("expects 2 arguments but got 1"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_call_undefined_function() {
+        let dir = test_dir("undefined-fn");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(nope(1))\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("nope(1) must fail");
+        assert!(diags[0].message.contains("not defined"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_call_main() {
+        let dir = test_dir("call-main");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(main())\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("main() must fail");
+        assert!(diags[0].message.contains("cannot be called"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_function_return_conflict() {
+        // `f`'s body returns its parameter, but one call site treats
+        // the result as a number while another passes a string: the
+        // two cannot both be true, so the compiler must refuse.
+        let dir = test_dir("return-conflict");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn id(x) => x\nfn main() {\n    y := id(\"a\") + 1\n    print(y)\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("conflicting uses must fail");
+        assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

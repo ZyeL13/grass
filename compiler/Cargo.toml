@@ -1,6 +1,6 @@
 [package]
 name = "grassc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 # Lowest Rust this crate is written for. The phone (Termux) and this VM
 # both run rustc 1.100.1, so we pin to that: if a future toolchain is

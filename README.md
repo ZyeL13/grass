@@ -1,4 +1,4 @@
-# Grass v0.2.0 — FizzBuzz
+# Grass v0.3.0 — Functions
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -9,37 +9,38 @@ Compiler** — *"a language that asks before it assumes."*
 Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
-**v0.2 is the first version that computes.** v0 proved the pipeline
-works end to end with one program, `Hello, Grass`. v0.2 adds
-variables (`:=`), 64-bit integer arithmetic, comparisons, `if`/`else`
-and `while`, and `if` as a value — enough for a real program:
-`examples/fizzbuzz.grass` prints the FizzBuzz lines for 1..15. No
-interactive dialog, no policy file, no ownership inference, no package
-manager, no LSP. Those come later — v0.2 is about the language being
-able to *compute*, not about it reasoning over memory yet.
+**v0.3 is the first version that can be organised.** v0.2 proved the
+language can compute (FizzBuzz). v0.3 adds functions — untyped, with
+`=>` expression bodies — so a program can be split into named pieces:
+`examples/fib.grass` computes Fibonacci recursively, and
+`examples/functions.grass` shows everyday helpers. No interactive
+dialog, no policy file, no ownership inference, no package manager,
+no LSP. Those come later — v0.3 is about the language being able to
+*compose*, not about it reasoning over memory yet.
 
 ```grass
+fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
 fn main() {
-    i := 1
-    while i <= 15 {
-        if i % 15 == 0 {
-            print("FizzBuzz")
-        } else if i % 3 == 0 {
-            print("Fizz")
-        } else if i % 5 == 0 {
-            print("Buzz")
-        } else {
-            print(i)
-        }
-        i = i + 1
-    }
+    print(fib(10))   // 55
 }
 ```
 
-The v0.2 grammar is exactly this shape:
+Functions have no type annotations: the compiler **infers** their
+types. A parameter's type is pinned down by the body and by the call
+sites — `x * x` forces `x` to be a number, `f(42)` forces `f`'s
+parameter to be a number. A parameter nothing constrains stays
+flexible: `fn id(x) => x` works with a number, a string, or
+true/false, and each call's type comes from its own argument. What
+the body pins down, every call must respect — `square("a")` is a
+compile error, not a crash at runtime.
+
+The v0.3 grammar is exactly this shape:
 
 ```text
-program     := "fn" "main" "(" ")" "{" statement+ "}"
+program     := fn_def+
+fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
+             | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
 statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
 declaration := ident ":=" expr
 assignment  := ident "=" expr
@@ -52,15 +53,17 @@ comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
 additive    := multiplicative (("+" | "-") multiplicative)*
 multiplicative := unary (("*" | "/" | "%") unary)*
 unary       := "-" unary | primary
-primary     := number | string | "true" | "false" | ident | "(" expr ")"
+primary     := number | string | "true" | "false" | ident | call | "(" expr ")"
+call        := ident "(" [expr ("," expr)*] ")"
 ```
 
 Values are 64-bit integers, strings, and booleans. Anything else is a
-clean diagnostic, not a crash. Deliberate v0.2 limits (each with a
+clean diagnostic, not a crash. Deliberate v0.3 limits (each with a
 diagnostic, never a silent miscompile): no `&&`/`||`, no `break`,
-no string comparison, no chained comparisons (`a < b < c`), division
-or remainder by zero traps at runtime, and type errors point at the
-line (column 1) because the AST carries lines, not columns.
+no string comparison, no chained comparisons (`a < b < c`), no type
+annotations, no block-bodied functions (only `main` has a block),
+division or remainder by zero traps at runtime, and type errors point
+at the line (column 1) because the AST carries lines, not columns.
 
 ## Architecture
 
@@ -165,23 +168,23 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.2
+## What is deliberately NOT in v0.3
 
 - Interactive compiler dialog / project policy file
 - Ownership inference, borrow checking, RC fallback
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
-- Functions other than `main`, custom types, `&&`/`||`, `break`,
-  string comparison, `main:` as an entry point (`fn main()` stays)
+- Type annotations, block-bodied functions, custom types, `&&`/`||`,
+  `break`, string comparison, `main:` as an entry point
+  (`fn main()` stays)
 - LLVM backend, optimisations (`opt-level = none` on purpose)
 
-Each of those is a later version. The v0.2 scope was chosen by zyel
-on 10 Dec 2026: scope B (variables, arithmetic, if/else, while) plus
-`:=` declarations and `if` as a value, with `fn main()` kept. The
-wider "Grass Native Expression v0" proposal (`=>` function bodies,
-`type` declarations, `|>` pipelines, `?` error propagation, `match`)
-is a roadmap for v0.3–v0.5, not one version — see `BUILD-REPORT.md`
-§12.
+Each of those is a later version. The v0.3 scope was chosen by zyel
+on 10 Dec 2026: functions first, **untyped** — `fn name(params) =>
+expr`, no annotations, types inferred. The wider "Grass Native
+Expression v0" proposal (`=>` function bodies, `type` declarations,
+`|>` pipelines, `?` error propagation, `match`) is a roadmap for
+v0.3–v0.5, not one version — see `BUILD-REPORT.md` §12–§13.
 
 ## Troubleshooting
 
@@ -190,7 +193,7 @@ is a roadmap for v0.3–v0.5, not one version — see `BUILD-REPORT.md`
   the `grass` binary or on `PATH`. `GRASS_GRASSC=/path/to/grassc`
   overrides the search.
 - **A diagnostic with file + line** — that is the compiler working as
-  designed. Fix the line it points at; v0.2 only accepts the grammar
+  designed. Fix the line it points at; v0.3 only accepts the grammar
   above. Type errors point at the line with column 1 (the AST carries
   lines, not columns); the message always names the variable or
   operator involved.
@@ -213,6 +216,8 @@ grass/
 ├── examples/hello.grass  the v0 program
 ├── examples/fizzbuzz.grass  the v0.2 proof program
 ├── examples/calc.grass   arithmetic + if-as-a-value demo
+├── examples/fib.grass    the v0.3 proof program (recursion + inference)
+├── examples/functions.grass  everyday untyped functions
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
 │   ├── main.go
@@ -238,23 +243,28 @@ grass/
 ./scripts/test.sh
 ```
 
-65 automated tests (54 Rust + 11 Go), run by that script:
+83 automated tests (72 Rust + 11 Go), run by that script:
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
-  expressions, chained-comparison rejection), error paths
-  (unterminated string, wrong function, empty `main`, missing file,
-  code after `main`, `fn print()` / `fn 42()` naming the actual
-  token, empty `main` pointing at the closing brace), argument
-  parsing (`--version`/`--help` only as the sole first argument,
-  never after `compile`), type errors (undeclared variable,
-  redeclaration, assignment type mismatch, string arithmetic,
-  non-boolean condition, mismatched `if` branches, string
-  equality), and end-to-end compile tests — FizzBuzz output for
-  1..15 exactly, arithmetic + if-expression output, a `while`
-  condition that is itself an `if` value (re-evaluated every
-  iteration), `-o hello.o` producing a runnable executable, and no
-  intermediate object file left behind.
+  expressions, chained-comparison rejection, `=>` lexing, function
+  definitions, forward references, recursion, duplicate functions
+  and parameters), error paths (unterminated string, wrong function,
+  empty `main`, missing file, code after `main`, `fn print()` /
+  `fn 42()` naming the actual token, empty `main` pointing at the
+  closing brace), argument parsing (`--version`/`--help` only as the
+  sole first argument, never after `compile`), type errors
+  (undeclared variable, redeclaration, assignment type mismatch,
+  string arithmetic, non-boolean condition, mismatched `if`
+  branches, string equality, wrong argument type, wrong argument
+  count, calling an undefined function, calling `main`), and
+  end-to-end compile tests — FizzBuzz output for 1..15 exactly,
+  arithmetic + if-expression output, Fibonacci (recursion, `fib(10)
+  = 55`), forward references and mutual recursion (`even`/`odd`),
+  `id` used with a number, a string, and true/false in one program,
+  a `while` condition that is itself an `if` value (re-evaluated
+  every iteration), `-o hello.o` producing a runnable executable,
+  and no intermediate object file left behind.
 - **Go** (`cmd/grass/main_test.go`): `grass run` / `grass check`
   leave no temp dir behind on compile failure, on success, and when
   the built program exits non-zero (fake `grassc`); `grass build -o
@@ -265,5 +275,5 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§12 for the audit
-follow-up and the v0.2 build record.
+come back silently. See `BUILD-REPORT.md` §8–§13 for the audit
+follow-up and the v0.2/v0.3 build records.

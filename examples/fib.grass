@@ -1,0 +1,8 @@
+# Fibonacci in Grass v0.3 — untyped functions, recursion, inference.
+# Run it: grass run examples/fib.grass
+fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+fn main() {
+    print(fib(10))
+    print(fib(15))
+}

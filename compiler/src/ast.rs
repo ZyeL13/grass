@@ -1,9 +1,11 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! v0.2 grammar (the whole language, for now):
+//! v0.3 grammar (the whole language, for now):
 //!
 //! ```text
-//! program     := "fn" "main" "(" ")" "{" statement+ "}"
+//! program     := fn_def+
+//! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
+//!              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
 //! statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
 //! declaration := ident ":=" expr
 //! assignment  := ident "=" expr
@@ -16,34 +18,52 @@
 //! additive    := multiplicative (("+" | "-") multiplicative)*
 //! multiplicative := unary (("*" | "/" | "%") unary)*
 //! unary       := "-" unary | primary
-//! primary     := number | string | "true" | "false" | ident | "(" expr ")"
+//! primary     := number | string | "true" | "false" | ident | call | "(" expr ")"
+//! call        := ident "(" [expr ("," expr)*] ")"
 //! ```
 //!
 //! Values are 64-bit integers, strings, and booleans. `if` is both a
 //! statement and an expression; `else if` chains work in both forms.
-//! What v0.2 deliberately does NOT have: `&&`/`||`, `break`,
-//! string comparison, functions beyond `main`, types, or `main:` as
-//! an entry point (`fn main()` stays — see the v0.2 proposal notes).
-//! Every construct not in this grammar is rejected with a diagnostic
-//! that says what was expected, so the compiler never silently
-//! accepts a program it cannot compile correctly.
+//! Functions are untyped in v0.3: no annotations on parameters or
+//! return values — the typechecker infers them (see ir.rs). A
+//! function's body is one expression after `=>`; only `main` has a
+//! block body. Functions may be defined before or after `main`, and
+//! may call each other, including recursively. What v0.3 deliberately
+//! does NOT have: `&&`/`||`, `break`, string comparison, type
+//! annotations, block-bodied functions, or `main:` as an entry point
+//! (`fn main()` stays). Every construct not in this grammar is
+//! rejected with a diagnostic that says what was expected, so the
+//! compiler never silently accepts a program it cannot compile
+//! correctly.
 
 use crate::diag::Diagnostic;
 use crate::lexer::{Token, TokenKind};
 
-/// The whole program: exactly one function, `main`.
+/// The whole program: `main` plus zero or more functions.
 #[derive(Debug, Clone)]
 pub struct Program {
+    /// Every function except `main`, in definition order.
+    pub functions: Vec<FnDef>,
     pub main_fn: FnDef,
 }
 
+/// A function body: a block of statements (`main` only) or one
+/// expression after `=>` (every other function).
+#[derive(Debug, Clone)]
+pub enum FnBody {
+    Block(Vec<Stmt>),
+    Expr(Expr),
+}
+
 /// One function definition.
-// `line` is kept for diagnostics in later versions; v0.2 does not read it yet.
+// `line` is kept for diagnostics in later versions; v0.3 does not read it yet.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub name: String,
-    pub body: Vec<Stmt>,
+    /// Parameter names, in order. Empty for `main`.
+    pub params: Vec<String>,
+    pub body: FnBody,
     pub line: usize,
 }
 
@@ -116,6 +136,13 @@ pub enum Expr {
         else_expr: Box<Expr>,
         line: usize,
     },
+    /// A function call: `name(arg, ...)`. The typechecker proves the
+    /// function exists and the argument count matches.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+        line: usize,
+    },
 }
 
 /// One statement.
@@ -179,6 +206,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::LBrace => "'{'".to_string(),
         TokenKind::RBrace => "'}'".to_string(),
         TokenKind::Semi => "';'".to_string(),
+        TokenKind::Comma => "','".to_string(),
         TokenKind::ColonEq => "':='".to_string(),
         TokenKind::Assign => "'='".to_string(),
         TokenKind::EqEq => "'=='".to_string(),
@@ -192,6 +220,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Star => "'*'".to_string(),
         TokenKind::Slash => "'/'".to_string(),
         TokenKind::Percent => "'%'".to_string(),
+        TokenKind::FatArrow => "'=>'".to_string(),
     }
 }
 
@@ -264,17 +293,51 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse the whole file. Extra tokens after the program are an error,
-    /// not ignored: silently dropping code would be a safety lie.
+    /// Parse the whole file: one or more `fn` definitions, in any
+    /// order, exactly one of which must be `main`. Nothing outside a
+    /// function is allowed: silently dropping code would be a safety
+    /// lie, so a stray token is an error, not ignored.
     pub fn parse_program(&mut self) -> Result<Program, Diagnostic> {
         if self.tokens.is_empty() {
             return Err(Diagnostic::new(
                 self.file,
                 1,
                 1,
-                "empty file: v0.2 expects 'fn main() { ... }'",
+                "empty file: v0.3 expects 'fn main() { ... }'",
             ));
         }
+        let mut functions = Vec::new();
+        let mut main_fn: Option<FnDef> = None;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while self.peek().is_some() {
+            let func = self.parse_fn_def(&mut seen)?;
+            if func.name == "main" {
+                main_fn = Some(func);
+            } else {
+                functions.push(func);
+            }
+        }
+        let main_fn = match main_fn {
+            Some(f) => f,
+            None => {
+                return Err(Diagnostic::new(
+                    self.file,
+                    1,
+                    1,
+                    "no 'fn main' found: v0.3 needs exactly one 'fn main() { ... }' as the entry point",
+                ));
+            }
+        };
+        Ok(Program { functions, main_fn })
+    }
+
+    /// Parse one `fn` definition. `main` takes no parameters and has
+    /// a block body; every other function takes parameters and has one
+    /// expression after `=>`.
+    fn parse_fn_def(
+        &mut self,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> Result<FnDef, Diagnostic> {
         self.expect(&TokenKind::Fn, "'fn'")?;
         let name_tok = match self.next() {
             Some(t) => t.clone(),
@@ -299,50 +362,94 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
-        if name != "main" {
+        if !seen.insert(name.clone()) {
             return Err(Diagnostic::new(
                 self.file,
                 name_tok.line,
                 name_tok.column,
-                format!(
-                    "v0.2 only supports 'fn main' (found 'fn {}'); other functions are not in v0.2",
-                    name
-                ),
+                format!("function '{}' is already defined", name),
             ));
         }
-        self.expect(&TokenKind::LParen, "'(' after 'main'")?;
-        self.expect(&TokenKind::RParen, "')' after 'main('")?;
-        self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
-
-        // Where the body was closed, so the empty-main error can point
-        // at the closing brace instead of at 1:1 (audit F5).
-        let (body, close_brace) = self.parse_block()?;
-        if body.is_empty() {
-            return Err(Diagnostic::new(
-                self.file,
-                close_brace.line,
-                close_brace.column,
-                "'main' is empty: v0.2 expects at least one statement",
-            ));
+        self.expect(&TokenKind::LParen, "'(' after the function name")?;
+        let mut params = Vec::new();
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+            loop {
+                let param_tok = match self.next() {
+                    Some(t) => t.clone(),
+                    None => {
+                        return Err(self.err_here("expected a parameter name but found end of file"))
+                    }
+                };
+                let param = match &param_tok.kind {
+                    TokenKind::Ident(s) => s.clone(),
+                    _ => {
+                        return Err(Diagnostic::new(
+                            self.file,
+                            param_tok.line,
+                            param_tok.column,
+                            format!(
+                                "expected a parameter name but found {}",
+                                describe_token(&param_tok)
+                            ),
+                        ))
+                    }
+                };
+                if params.contains(&param) {
+                    return Err(Diagnostic::new(
+                        self.file,
+                        param_tok.line,
+                        param_tok.column,
+                        format!("duplicate parameter '{}' in 'fn {}'", param, name),
+                    ));
+                }
+                params.push(param);
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
         }
-        if let Some(t) = self.peek() {
-            return Err(Diagnostic::new(
-                self.file,
-                t.line,
-                t.column,
-                format!(
-                    "unexpected {} after the end of 'main' (v0.2 supports exactly one function)",
-                    self.found_desc()
-                ),
-            ));
-        }
-        Ok(Program {
-            main_fn: FnDef {
+        self.expect(&TokenKind::RParen, "')' after the parameter list")?;
+        if name == "main" {
+            if !params.is_empty() {
+                return Err(Diagnostic::new(
+                    self.file,
+                    name_tok.line,
+                    name_tok.column,
+                    "'main' takes no parameters in v0.3 (write 'fn main() { ... }')",
+                ));
+            }
+            self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
+            // Where the body was closed, so the empty-main error can
+            // point at the closing brace instead of at 1:1 (audit F5).
+            let (body, close_brace) = self.parse_block()?;
+            if body.is_empty() {
+                return Err(Diagnostic::new(
+                    self.file,
+                    close_brace.line,
+                    close_brace.column,
+                    "'main' is empty: v0.3 expects at least one statement",
+                ));
+            }
+            Ok(FnDef {
                 name,
-                body,
+                params,
+                body: FnBody::Block(body),
                 line: name_tok.line,
-            },
-        })
+            })
+        } else {
+            self.expect(&TokenKind::FatArrow, "'=>' after the parameter list")?;
+            let expr = self.parse_expr()?;
+            // An optional trailing ';' — accepted, never required.
+            self.optional_semi();
+            Ok(FnDef {
+                name,
+                params,
+                body: FnBody::Expr(expr),
+                line: name_tok.line,
+            })
+        }
     }
 
     /// Parse statements until the matching `}`. Returns the statements
@@ -625,10 +732,34 @@ impl<'a> Parser<'a> {
                 value: false,
                 line: tok.line,
             }),
-            TokenKind::Ident(name) => Ok(Expr::Var {
-                name: name.clone(),
-                line: tok.line,
-            }),
+            TokenKind::Ident(name) => {
+                // `name(` is a call; a bare `name` is a variable.
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                    self.next(); // '('
+                    let mut args = Vec::new();
+                    if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                                self.next();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "')' to close the call arguments")?;
+                    Ok(Expr::Call {
+                        name: name.clone(),
+                        args,
+                        line: tok.line,
+                    })
+                } else {
+                    Ok(Expr::Var {
+                        name: name.clone(),
+                        line: tok.line,
+                    })
+                }
+            }
             TokenKind::LParen => {
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "')' to close the parenthesised value")?;
@@ -667,17 +798,31 @@ mod tests {
         parse("test.grass", &tokens).expect_err("parse must fail")
     }
 
+    /// `main`'s statement list (main always has a block body).
+    fn main_block(prog: &Program) -> &Vec<Stmt> {
+        match &prog.main_fn.body {
+            FnBody::Block(body) => body,
+            FnBody::Expr(_) => panic!("main must have a block body"),
+        }
+    }
+
     #[test]
     fn parses_hello_world() {
         let prog = parse_ok("fn main() {\n    print(\"Hello, Grass\")\n}\n");
         assert_eq!(prog.main_fn.name, "main");
-        assert_eq!(prog.main_fn.body.len(), 1);
-        match &prog.main_fn.body[0] {
-            Stmt::Print { expr, .. } => match expr {
-                Expr::StrLit { value, .. } => assert_eq!(value, "Hello, Grass"),
-                other => panic!("expected string literal, got {other:?}"),
-            },
-            other => panic!("expected print, got {other:?}"),
+        assert!(prog.functions.is_empty());
+        match &prog.main_fn.body {
+            FnBody::Block(body) => {
+                assert_eq!(body.len(), 1);
+                match &body[0] {
+                    Stmt::Print { expr, .. } => match expr {
+                        Expr::StrLit { value, .. } => assert_eq!(value, "Hello, Grass"),
+                        other => panic!("expected string literal, got {other:?}"),
+                    },
+                    other => panic!("expected print, got {other:?}"),
+                }
+            }
+            FnBody::Expr(_) => panic!("main must have a block body"),
         }
     }
 
@@ -685,14 +830,92 @@ mod tests {
     fn parses_any_string_and_multiple_prints() {
         // Audit F4: this superset is intended behaviour.
         let prog = parse_ok("fn main() { print(\"Hi\") print(\"Bye\"); }");
-        assert_eq!(prog.main_fn.body.len(), 2);
+        match &prog.main_fn.body {
+            FnBody::Block(body) => assert_eq!(body.len(), 2),
+            FnBody::Expr(_) => panic!("main must have a block body"),
+        }
+    }
+
+    #[test]
+    fn parses_function_definition_and_call() {
+        let prog = parse_ok("fn square(x) => x * x\nfn main() { print(square(7)) }");
+        assert_eq!(prog.functions.len(), 1);
+        assert_eq!(prog.functions[0].name, "square");
+        assert_eq!(prog.functions[0].params, vec!["x".to_string()]);
+        assert!(matches!(prog.functions[0].body, FnBody::Expr(_)));
+        match &prog.main_fn.body {
+            FnBody::Block(body) => match &body[0] {
+                Stmt::Print { expr, .. } => match expr {
+                    Expr::Call { name, args, .. } => {
+                        assert_eq!(name, "square");
+                        assert_eq!(args.len(), 1);
+                    }
+                    other => panic!("expected a call, got {other:?}"),
+                },
+                other => panic!("expected print, got {other:?}"),
+            },
+            FnBody::Expr(_) => panic!("main must have a block body"),
+        }
+    }
+
+    #[test]
+    fn parses_forward_reference() {
+        // main may call a function defined AFTER it in the file.
+        let prog = parse_ok("fn main() { print(double(21)) }\nfn double(x) => x * 2");
+        assert_eq!(prog.functions.len(), 1);
+        assert_eq!(prog.functions[0].name, "double");
+    }
+
+    #[test]
+    fn parses_recursive_function() {
+        let prog =
+            parse_ok("fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\nfn main() { print(fib(10)) }");
+        assert_eq!(prog.functions.len(), 1);
+        assert_eq!(prog.functions[0].params, vec!["n".to_string()]);
+    }
+
+    #[test]
+    fn rejects_block_bodied_function() {
+        // Only `main` has a block body; other functions need `=>`.
+        let d = parse_err("fn other() { print(\"x\") }");
+        assert!(d.message.contains("'=>'"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_duplicate_function() {
+        let d = parse_err("fn f(x) => x\nfn f(y) => y\nfn main() { print(1) }");
+        assert!(d.message.contains("already defined"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_duplicate_parameter() {
+        let d = parse_err("fn f(x, x) => x\nfn main() { print(1) }");
+        assert!(d.message.contains("duplicate parameter"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_main_with_parameters() {
+        let d = parse_err("fn main(x) { print(x) }");
+        assert!(d.message.contains("takes no parameters"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_main_with_arrow_body() {
+        let d = parse_err("fn main() => 1");
+        assert!(d.message.contains("'{'"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_missing_main() {
+        let d = parse_err("fn f(x) => x");
+        assert!(d.message.contains("no 'fn main'"), "{d:?}");
     }
 
     #[test]
     fn parses_print_of_number() {
         // v0.1 rejected print(42); v0.2 numbers are real values.
         let prog = parse_ok("fn main() { print(42) }");
-        match &prog.main_fn.body[0] {
+        match &main_block(&prog)[0] {
             Stmt::Print { expr, .. } => match expr {
                 Expr::IntLit { value, .. } => assert_eq!(*value, 42),
                 other => panic!("expected int literal, got {other:?}"),
@@ -705,7 +928,7 @@ mod tests {
     fn parses_declaration_and_precedence() {
         // * binds tighter than +: 1 + 2 * 3 is 1 + (2 * 3).
         let prog = parse_ok("fn main() { x := 1 + 2 * 3 }");
-        match &prog.main_fn.body[0] {
+        match &main_block(&prog)[0] {
             Stmt::Decl { name, value, .. } => {
                 assert_eq!(name, "x");
                 match value {
@@ -735,7 +958,7 @@ mod tests {
     fn parses_subtraction_left_associative() {
         // 10 - 2 - 3 is (10 - 2) - 3, not 10 - (2 - 3).
         let prog = parse_ok("fn main() { x := 10 - 2 - 3 }");
-        match &prog.main_fn.body[0] {
+        match &main_block(&prog)[0] {
             Stmt::Decl { value, .. } => match value {
                 Expr::Binary {
                     op: BinOp::Sub,
@@ -759,10 +982,11 @@ mod tests {
         let prog = parse_ok(
             "fn main() { i := 0 while i < 3 { i = i + 1 } if i == 3 { print(\"three\") } else { print(i) } }",
         );
-        assert_eq!(prog.main_fn.body.len(), 3);
-        assert!(matches!(prog.main_fn.body[0], Stmt::Decl { .. }));
-        assert!(matches!(prog.main_fn.body[1], Stmt::While { .. }));
-        match &prog.main_fn.body[2] {
+        let body = main_block(&prog);
+        assert_eq!(body.len(), 3);
+        assert!(matches!(body[0], Stmt::Decl { .. }));
+        assert!(matches!(body[1], Stmt::While { .. }));
+        match &body[2] {
             Stmt::If {
                 then_body,
                 else_body,
@@ -780,7 +1004,7 @@ mod tests {
         let prog = parse_ok(
             "fn main() { if x == 1 { print(\"one\") } else if x == 2 { print(\"two\") } else { print(\"other\") } }",
         );
-        match &prog.main_fn.body[0] {
+        match &main_block(&prog)[0] {
             Stmt::If { else_body, .. } => {
                 assert_eq!(else_body.len(), 1);
                 assert!(matches!(else_body[0], Stmt::If { .. }));
@@ -792,7 +1016,7 @@ mod tests {
     #[test]
     fn parses_if_expression() {
         let prog = parse_ok("fn main() { s := if x >= 18 { \"adult\" } else { \"minor\" } }");
-        match &prog.main_fn.body[0] {
+        match &main_block(&prog)[0] {
             Stmt::Decl { value, .. } => assert!(matches!(value, Expr::If { .. })),
             other => panic!("expected declaration, got {other:?}"),
         }
@@ -817,21 +1041,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_function_name() {
-        let d = parse_err("fn other() { print(\"x\") }");
-        assert!(d.message.contains("only supports 'fn main'"), "{d:?}");
+    fn rejects_code_after_main() {
+        // v0.3: functions may follow main, but a bare statement may not.
+        let d = parse_err("fn main() { print(\"x\") } print(\"y\")");
+        assert!(d.message.contains("expected 'fn'"), "{d:?}");
     }
 
     #[test]
     fn rejects_empty_main() {
         let d = parse_err("fn main() {}");
         assert!(d.message.contains("empty"), "{d:?}");
-    }
-
-    #[test]
-    fn rejects_code_after_main() {
-        let d = parse_err("fn main() { print(\"x\") } print(\"y\")");
-        assert!(d.message.contains("after the end of 'main'"), "{d:?}");
     }
 
     #[test]

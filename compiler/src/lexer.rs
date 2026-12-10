@@ -44,6 +44,8 @@ pub enum TokenKind {
     RBrace,
     /// `;` — optional after a statement, accepted for comfort.
     Semi,
+    /// `,` — separates parameters and call arguments.
+    Comma,
     /// `:=` — declares a variable (`x := 40 + 2`).
     ColonEq,
     /// `=` — assigns to an already-declared variable (`x = x + 1`).
@@ -70,6 +72,10 @@ pub enum TokenKind {
     Slash,
     /// `%` — remainder, as in `i % 3 == 0`.
     Percent,
+    /// `=>` — separates a function's signature from its body
+    /// (`fn square(x) => x * x`). Only valid there; anywhere else
+    /// it is a parser error, not a silent token.
+    FatArrow,
 }
 
 /// One token plus where it came from, so errors can point at it.
@@ -159,16 +165,25 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
                 advance!();
             }
+            ',' => {
+                tokens.push(Token {
+                    kind: TokenKind::Comma,
+                    line,
+                    column: col,
+                });
+                advance!();
+            }
             // Two-character operators share one shape: the first char
             // plus an optional `=`. A lone `:` or `!` is an error with
             // a hint, not a silent token.
             ':' | '=' | '!' | '<' | '>' => {
                 let start_col = col;
                 let next = chars.get(i + 1).copied();
-                // (token kind, does it consume the following `=`?)
+                // (token kind, does it consume the following char?)
                 let (kind, two_char) = match (c, next) {
                     (':', Some('=')) => (TokenKind::ColonEq, true),
                     ('=', Some('=')) => (TokenKind::EqEq, true),
+                    ('=', Some('>')) => (TokenKind::FatArrow, true),
                     ('=', _) => (TokenKind::Assign, false),
                     ('!', Some('=')) => (TokenKind::NotEq, true),
                     ('<', Some('=')) => (TokenKind::LtEq, true),
@@ -200,7 +215,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
                 advance!();
                 if two_char {
-                    advance!();
+                    advance!(); // consume the `=` or `>` of a two-character operator
                 }
             }
             '+' | '-' | '*' | '/' | '%' => {
@@ -326,7 +341,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (v0.2 understands identifiers, numbers, string literals, ( ) {{ }} ; # comments, and := = == != < <= > >= + - * / %)", c),
+                    format!("unexpected character '{}' (v0.3 understands identifiers, numbers, string literals, ( ) {{ }} ; , # comments, and := = == != < <= > >= + - * / % =>)", c),
                 ));
             }
         }
@@ -443,6 +458,30 @@ mod tests {
     fn rejects_lone_bang_with_a_hint() {
         let d = lex("test.grass", "!x").expect_err("lone ! must fail");
         assert!(d.message.contains("only has '!='"), "{d:?}");
+    }
+
+    #[test]
+    fn lexes_fat_arrow() {
+        // `=>` is one token, not `=` then `>`.
+        let toks = lex("test.grass", "fn square(x) => x * x").unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Fn,
+                TokenKind::Ident("square".to_string()),
+                TokenKind::LParen,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::RParen,
+                TokenKind::FatArrow,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Star,
+                TokenKind::Ident("x".to_string()),
+            ]
+        );
+        // `>=` stays one token too, and is different from `=>`.
+        let toks = lex("test.grass", "a >= b").unwrap();
+        assert!(matches!(toks[1].kind, TokenKind::GtEq));
     }
 
     #[test]

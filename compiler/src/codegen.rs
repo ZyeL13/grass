@@ -17,6 +17,13 @@
 //! booleans are i64 0/1, strings are pointers to NUL-terminated data.
 //! The IR carries each value's type, so codegen always knows which
 //! one it is looking at — it never guesses from the bits.
+//!
+//! v0.3 functions: every Grass function is one Cranelift function.
+//! Parameters arrive as Cranelift block parameters and are stored
+//! into their stack slots at entry; a call is a direct `call` to the
+//! callee (recursion works because every function is declared before
+//! any of them is defined); `main` is the exported entry point and
+//! returns 0.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -63,8 +70,13 @@ fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, S
 /// are passed to each method instead of living here, so the borrow
 /// checker stays happy while the emitter recurses into blocks.
 struct Emitter {
-    /// Stack slots by variable slot index. Created lazily by `Decl`.
+    /// Stack slots by variable slot index. Created lazily by `Decl`
+    /// and, for function parameters, by `define_param_slot`.
     slots: Vec<StackSlot>,
+    /// Every Grass function except the one being emitted, as a
+    /// Cranelift reference in the current function. Built fresh for
+    /// each function, because `declare_func_in_func` is per-function.
+    funcs: HashMap<String, FuncRef>,
     puts_ref: FuncRef,
     printf_ref: Option<FuncRef>,
     /// Data objects for every string literal, by content — including
@@ -147,7 +159,47 @@ impl Emitter {
                     }
                 }
             }
+            IrExpr::Call { name, args, .. } => {
+                let func_ref = self.funcs[name];
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|a| self.emit_expr(builder, module, a))
+                    .collect();
+                let call = builder.ins().call(func_ref, &arg_vals);
+                builder.inst_results(call)[0]
+            }
         }
+    }
+
+    /// Create the stack slot for `slot` (zero-initialised) and
+    /// remember it. Used by `Decl` and by parameter setup; slots are
+    /// always created in increasing order, so a resize is safe.
+    fn create_slot(&mut self, builder: &mut FunctionBuilder, slot: usize) -> StackSlot {
+        let stack_slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0));
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, stack_slot);
+        }
+        self.slots[slot] = stack_slot;
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder
+            .ins()
+            .stack_store(types::I64, zero, stack_slot, 0);
+        stack_slot
+    }
+
+    /// Store an incoming argument into a parameter's stack slot.
+    /// Called once per parameter, before the function body runs.
+    fn define_param_slot(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        slot: usize,
+        arg: Value,
+    ) {
+        let stack_slot = self.create_slot(builder, slot);
+        builder
+            .ins()
+            .stack_store(types::I64, arg, stack_slot, 0);
     }
 
     /// Convert a boolean Cranelift value to i64 0/1. (Cranelift 0.138
@@ -201,6 +253,11 @@ impl Emitter {
                 let ptr = builder.ins().select(cond, true_ptr, false_ptr);
                 builder.ins().call(self.puts_ref, &[ptr]);
             }
+            IrType::Unknown => {
+                // Unreachable: the typechecker rejects printing a
+                // value of unknown type before codegen ever runs.
+                unreachable!("typechecker must reject printing an unknown-typed value")
+            }
         }
     }
 
@@ -214,19 +271,7 @@ impl Emitter {
         for instr in instrs {
             match instr {
                 IrInstr::Decl { slot, .. } => {
-                    let stack_slot = builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        8,
-                        0,
-                    ));
-                    if self.slots.len() <= *slot {
-                        self.slots.resize(*slot + 1, stack_slot);
-                    }
-                    self.slots[*slot] = stack_slot;
-                    let zero = builder.ins().iconst(types::I64, 0);
-                    builder
-                        .ins()
-                        .stack_store(types::I64, zero, stack_slot, 0);
+                    self.create_slot(builder, *slot);
                 }
                 IrInstr::Store { slot, value } => {
                     let v = self.emit_expr(builder, module, value);
@@ -313,6 +358,11 @@ fn collect_expr_strings(expr: &IrExpr, strings: &mut std::collections::HashSet<S
             collect_expr_strings(left, strings);
             collect_expr_strings(right, strings);
         }
+        IrExpr::Call { args, .. } => {
+            for a in args {
+                collect_expr_strings(a, strings);
+            }
+        }
         _ => {}
     }
 }
@@ -337,7 +387,7 @@ fn collect_strings_and_prints(
                 match value.ty() {
                     IrType::Int => *need_fmt = true,
                     IrType::Bool => *need_bool = true,
-                    IrType::Str => {}
+                    IrType::Str | IrType::Unknown => {}
                 }
             }
             IrInstr::If {
@@ -414,22 +464,48 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         .declare_function("printf", Linkage::Import, &printf_sig)
         .map_err(|e| format!("declare printf: {}", e))?;
 
-    // --- Declare `main`, the program entry point.
-    let mut main_sig = Signature::new(call_conv);
-    main_sig.returns.push(AbiParam::new(types::I32));
-    let main_id = module
-        .declare_function("main", Linkage::Export, &main_sig)
-        .map_err(|e| format!("declare main: {}", e))?;
+    // --- Declare every Grass function BEFORE defining any of them,
+    // so calls work in every direction: recursion, mutual recursion,
+    // and calls to functions defined later in the file. `main` is the
+    // exported entry point (returns i32); every other function is
+    // local, takes i64 parameters, and returns i64.
+    let mut func_ids: HashMap<String, cranelift_module::FuncId> = HashMap::new();
+    let mut func_sigs: HashMap<String, Signature> = HashMap::new();
+    for func in &ir.functions {
+        let mut sig = Signature::new(call_conv);
+        if func.name == "main" {
+            sig.returns.push(AbiParam::new(types::I32));
+        } else {
+            for _ in &func.params {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            sig.returns.push(AbiParam::new(types::I64));
+        }
+        let linkage = if func.name == "main" {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
+        let id = module
+            .declare_function(&func.name, linkage, &sig)
+            .map_err(|e| format!("declare function '{}': {}", func.name, e))?;
+        func_ids.insert(func.name.clone(), id);
+        func_sigs.insert(func.name.clone(), sig);
+    }
 
     // --- One data object per distinct string literal, plus the
     // helper strings printing needs ("%lld\n", "true", "false").
     // Collection is by content, so the order codegen emits in does
-    // not matter — every use looks its string up by value.
+    // not matter — every use looks its string up by value. A
+    // function's return expression can hold strings too.
     let mut string_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut need_fmt = false;
     let mut need_bool = false;
     for func in &ir.functions {
         collect_strings_and_prints(&func.body, &mut string_set, &mut need_fmt, &mut need_bool);
+        if let Some(ret) = &func.ret {
+            collect_expr_strings(ret, &mut string_set);
+        }
     }
     if need_fmt {
         string_set.insert("%lld\n".to_string());
@@ -446,39 +522,58 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         defined.insert(text.clone(), id);
     }
 
-    // --- Define `main`: emit the IR, then return 0.
-    let mut ctx = module.make_context();
-    ctx.func.signature = main_sig;
-    let mut func_ctx = FunctionBuilderContext::new();
+    // --- Define each function: parameters into slots, body, return.
     // The frontend needs to know the target's calling convention and
     // pointer width; the module already knows both.
     let frontend_config = module.target_config();
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-        let puts_ref = module.declare_func_in_func(puts_id, builder.func);
-        let printf_ref = module.declare_func_in_func(printf_id, builder.func);
-        let mut emitter = Emitter {
-            slots: Vec::new(),
-            puts_ref,
-            printf_ref: Some(printf_ref),
-            strings: defined,
-            pointer_ty,
-        };
-        let entry = builder.create_block();
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-
-        for func in &ir.functions {
-            emitter.emit_block(&mut builder, &mut module, &func.body);
+    let mut ctx = module.make_context();
+    for ir_func in &ir.functions {
+        ctx.func.signature = func_sigs[&ir_func.name].clone();
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let puts_ref = module.declare_func_in_func(puts_id, builder.func);
+            let printf_ref = module.declare_func_in_func(printf_id, builder.func);
+            let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
+            for (name, id) in &func_ids {
+                func_refs.insert(name.clone(), module.declare_func_in_func(*id, builder.func));
+            }
+            let mut emitter = Emitter {
+                slots: Vec::new(),
+                funcs: func_refs,
+                puts_ref,
+                printf_ref: Some(printf_ref),
+                strings: defined.clone(),
+                pointer_ty,
+            };
+            let entry = builder.create_block();
+            // Parameters arrive as block parameters of the entry
+            // block; store each into its stack slot before the body.
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let args = builder.block_params(entry).to_vec();
+            for (i, slot) in ir_func.params.iter().enumerate() {
+                emitter.define_param_slot(&mut builder, *slot, args[i]);
+            }
+            emitter.emit_block(&mut builder, &mut module, &ir_func.body);
+            match &ir_func.ret {
+                Some(ret_expr) => {
+                    let v = emitter.emit_expr(&mut builder, &mut module, ret_expr);
+                    builder.ins().return_(&[v]);
+                }
+                None => {
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    builder.ins().return_(&[zero]);
+                }
+            }
+            builder.finalize(frontend_config);
         }
-        let zero = builder.ins().iconst(types::I32, 0);
-        builder.ins().return_(&[zero]);
-        builder.finalize(frontend_config);
+        module
+            .define_function(func_ids[&ir_func.name], &mut ctx)
+            .map_err(|e| format!("define function '{}': {}", ir_func.name, e))?;
+        module.clear_context(&mut ctx);
     }
-    module
-        .define_function(main_id, &mut ctx)
-        .map_err(|e| format!("define main: {}", e))?;
-    module.clear_context(&mut ctx);
 
     let product = module.finish();
     let obj_bytes = product

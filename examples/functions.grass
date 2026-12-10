@@ -1,0 +1,12 @@
+# Functions in Grass v0.3 — untyped, inferred, callable from main.
+# Run it: grass run examples/functions.grass
+fn square(x) => x * x
+fn double(x) => x * 2
+fn is_adult(age) => age >= 18
+
+fn main() {
+    print(square(7))
+    print(double(21))
+    print(is_adult(20))
+    print(is_adult(15))
+}
