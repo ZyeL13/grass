@@ -1,23 +1,32 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! v0 grammar (the whole language, for now):
+//! v0.2 grammar (the whole language, for now):
 //!
 //! ```text
-//! program   := "fn" "main" "(" ")" "{" statement+ "}"
-//! statement := "print" "(" string ")" [";"]
+//! program     := "fn" "main" "(" ")" "{" statement+ "}"
+//! statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
+//! declaration := ident ":=" expr
+//! assignment  := ident "=" expr
+//! if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
+//! while_stmt  := "while" expr "{" statement* "}"
+//! print_stmt  := "print" "(" expr ")" [";"]
+//! expr        := if_expr | comparison
+//! if_expr     := "if" expr "{" expr "}" "else" ("if" ... | "{" expr "}")
+//! comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
+//! additive    := multiplicative (("+" | "-") multiplicative)*
+//! multiplicative := unary (("*" | "/" | "%") unary)*
+//! unary       := "-" unary | primary
+//! primary     := number | string | "true" | "false" | ident | "(" expr ")"
 //! ```
 //!
-//! That is deliberate, and precise: one function, `main`, with ONE OR
-//! MORE `print` statements, each printing any string literal. The
-//! earlier docs said "exactly one program" / "only hello.grass
-//! compiles", which was wrong — the parser always accepted any string
-//! and several prints, and that is the intended behaviour (audit F4:
-//! the docs were wrong, not the parser). A compiler that only accepts
-//! one fixed string is a party trick, not a compiler; the general
-//! shape above costs nothing and is what the codegen loop already
-//! implements. Every construct not in this grammar is rejected with a
-//! diagnostic that says what was expected, so the compiler never
-//! silently accepts a program it cannot compile correctly.
+//! Values are 64-bit integers, strings, and booleans. `if` is both a
+//! statement and an expression; `else if` chains work in both forms.
+//! What v0.2 deliberately does NOT have: `&&`/`||`, `break`,
+//! string comparison, functions beyond `main`, types, or `main:` as
+//! an entry point (`fn main()` stays — see the v0.2 proposal notes).
+//! Every construct not in this grammar is rejected with a diagnostic
+//! that says what was expected, so the compiler never silently
+//! accepts a program it cannot compile correctly.
 
 use crate::diag::Diagnostic;
 use crate::lexer::{Token, TokenKind};
@@ -29,7 +38,7 @@ pub struct Program {
 }
 
 /// One function definition.
-// `line` is kept for diagnostics in later versions; v0 does not read it yet.
+// `line` is kept for diagnostics in later versions; v0.2 does not read it yet.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FnDef {
@@ -38,13 +47,113 @@ pub struct FnDef {
     pub line: usize,
 }
 
-/// The only statement v0 has.
-// `line` is kept for diagnostics in later versions; v0 does not read it yet.
-#[allow(dead_code)]
+/// A binary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A unary operator. v0.2 has exactly one: numeric negation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+}
+
+/// One expression. Every variant carries its line so the typechecker
+/// can point errors at the exact place the value came from.
+#[derive(Debug, Clone)]
+pub enum Expr {
+    // The `line` on literals is never read by the v0.2 typechecker (a
+    // literal cannot be ill-typed); it is kept so later diagnostics
+    // can point at the exact literal, matching the codebase's
+    // convention of keeping `line` on AST nodes.
+    #[allow(dead_code)]
+    IntLit {
+        value: i64,
+        line: usize,
+    },
+    #[allow(dead_code)]
+    StrLit {
+        value: String,
+        line: usize,
+    },
+    #[allow(dead_code)]
+    BoolLit {
+        value: bool,
+        line: usize,
+    },
+    /// A variable use. The typechecker proves it was declared.
+    Var {
+        name: String,
+        line: usize,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        line: usize,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        line: usize,
+    },
+    /// `if cond { a } else { b }` as a value. Both branches must have
+    /// the same type; `else` is required, `else if` chains work.
+    If {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+        line: usize,
+    },
+}
+
+/// One statement.
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    /// `print("...")` — the text is the resolved string value.
-    Print { text: String, line: usize },
+    /// `x := <expr>` — declares a new variable. Redeclaring the same
+    /// name in the same function is an error (the typechecker says so).
+    Decl {
+        name: String,
+        value: Expr,
+        line: usize,
+    },
+    /// `x = <expr>` — assigns to a variable declared earlier.
+    Assign {
+        name: String,
+        value: Expr,
+        line: usize,
+    },
+    /// `if cond { ... } else { ... }`. An empty `else_body` means
+    /// there was no `else` at all; `else if` is stored as a nested
+    /// `If` statement as the single statement of the else body.
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        line: usize,
+    },
+    /// `while cond { ... }`.
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        line: usize,
+    },
+    /// `print(<expr>)` — any value: a string, a number, or true/false.
+    /// `line` is kept for later diagnostics; the v0.2 typechecker
+    /// never rejects a print, so it does not read it yet.
+    #[allow(dead_code)]
+    Print { expr: Expr, line: usize },
 }
 
 /// How one token is described in an error message, e.g. `'print'` or
@@ -57,6 +166,11 @@ fn describe_token(t: &Token) -> String {
     match &t.kind {
         TokenKind::Fn => "'fn'".to_string(),
         TokenKind::Print => "'print'".to_string(),
+        TokenKind::If => "'if'".to_string(),
+        TokenKind::Else => "'else'".to_string(),
+        TokenKind::While => "'while'".to_string(),
+        TokenKind::True => "'true'".to_string(),
+        TokenKind::False => "'false'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -65,6 +179,19 @@ fn describe_token(t: &Token) -> String {
         TokenKind::LBrace => "'{'".to_string(),
         TokenKind::RBrace => "'}'".to_string(),
         TokenKind::Semi => "';'".to_string(),
+        TokenKind::ColonEq => "':='".to_string(),
+        TokenKind::Assign => "'='".to_string(),
+        TokenKind::EqEq => "'=='".to_string(),
+        TokenKind::NotEq => "'!='".to_string(),
+        TokenKind::Lt => "'<'".to_string(),
+        TokenKind::LtEq => "'<='".to_string(),
+        TokenKind::Gt => "'>'".to_string(),
+        TokenKind::GtEq => "'>='".to_string(),
+        TokenKind::Plus => "'+'".to_string(),
+        TokenKind::Minus => "'-'".to_string(),
+        TokenKind::Star => "'*'".to_string(),
+        TokenKind::Slash => "'/'".to_string(),
+        TokenKind::Percent => "'%'".to_string(),
     }
 }
 
@@ -127,6 +254,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An optional trailing `;` — accepted after any statement, never
+    /// required.
+    fn optional_semi(&mut self) {
+        if let Some(t) = self.peek() {
+            if t.kind == TokenKind::Semi {
+                self.next();
+            }
+        }
+    }
+
     /// Parse the whole file. Extra tokens after the program are an error,
     /// not ignored: silently dropping code would be a safety lie.
     pub fn parse_program(&mut self) -> Result<Program, Diagnostic> {
@@ -135,7 +272,7 @@ impl<'a> Parser<'a> {
                 self.file,
                 1,
                 1,
-                "empty file: v0 expects 'fn main() { print(\"...\") }'",
+                "empty file: v0.2 expects 'fn main() { ... }'",
             ));
         }
         self.expect(&TokenKind::Fn, "'fn'")?;
@@ -168,7 +305,7 @@ impl<'a> Parser<'a> {
                 name_tok.line,
                 name_tok.column,
                 format!(
-                    "v0 only supports 'fn main' (found 'fn {}'); other functions are not in v0",
+                    "v0.2 only supports 'fn main' (found 'fn {}'); other functions are not in v0.2",
                     name
                 ),
             ));
@@ -177,43 +314,15 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RParen, "')' after 'main('")?;
         self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
 
-        let mut body = Vec::new();
         // Where the body was closed, so the empty-main error can point
-        // at the closing brace instead of at 1:1 (audit F5). No
-        // initializer: the only way out of the loop below is through
-        // the closing brace, so it is definitely assigned by then.
-        let close_brace: Option<Token>;
-        loop {
-            match self.peek() {
-                Some(t) if t.kind == TokenKind::RBrace => {
-                    close_brace = Some(t.clone());
-                    self.next();
-                    break;
-                }
-                Some(t) if t.kind == TokenKind::Print => {
-                    body.push(self.parse_print()?);
-                }
-                Some(_) => {
-                    return Err(self.err_here(format!(
-                        "expected 'print(...)' or '}}' inside 'main' but found {} (v0 only supports print)",
-                        self.found_desc()
-                    )));
-                }
-                None => {
-                    return Err(self.err_here("expected '}' to close 'main' but found end of file"));
-                }
-            }
-        }
+        // at the closing brace instead of at 1:1 (audit F5).
+        let (body, close_brace) = self.parse_block()?;
         if body.is_empty() {
-            let (line, column) = match &close_brace {
-                Some(t) => (t.line, t.column),
-                None => (1, 1),
-            };
             return Err(Diagnostic::new(
                 self.file,
-                line,
-                column,
-                "'main' is empty: v0 expects at least one print statement",
+                close_brace.line,
+                close_brace.column,
+                "'main' is empty: v0.2 expects at least one statement",
             ));
         }
         if let Some(t) = self.peek() {
@@ -222,7 +331,7 @@ impl<'a> Parser<'a> {
                 t.line,
                 t.column,
                 format!(
-                    "unexpected {} after the end of 'main' (v0 supports exactly one function)",
+                    "unexpected {} after the end of 'main' (v0.2 supports exactly one function)",
                     self.found_desc()
                 ),
             ));
@@ -236,34 +345,305 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parse statements until the matching `}`. Returns the statements
+    /// and the closing-brace token (so callers can point errors at it).
+    /// An empty block is allowed, except for `main` itself, whose
+    /// caller checks for that.
+    fn parse_block(&mut self) -> Result<(Vec<Stmt>, Token), Diagnostic> {
+        let mut body = Vec::new();
+        loop {
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::RBrace => {
+                    let close = t.clone();
+                    self.next();
+                    return Ok((body, close));
+                }
+                Some(_) => body.push(self.parse_statement()?),
+                None => {
+                    return Err(self.err_here(
+                        "expected '}' to close the block but found end of file",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::Print) => self.parse_print(),
+            Some(TokenKind::If) => self.parse_if_stmt(),
+            Some(TokenKind::While) => self.parse_while_stmt(),
+            Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
+            _ => Err(self.err_here(format!(
+                "expected a statement but found {} (v0.2 statements: 'x := ...', 'x = ...', 'if ...', 'while ...', 'print(...)')",
+                self.found_desc()
+            ))),
+        }
+    }
+
+    fn parse_decl_or_assign(&mut self) -> Result<Stmt, Diagnostic> {
+        let name_tok = self.next().unwrap().clone(); // identifier, checked by caller
+        let name = match &name_tok.kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => unreachable!(),
+        };
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::ColonEq) => {
+                self.next();
+                let value = self.parse_expr()?;
+                self.optional_semi();
+                Ok(Stmt::Decl {
+                    name,
+                    value,
+                    line: name_tok.line,
+                })
+            }
+            Some(TokenKind::Assign) => {
+                self.next();
+                let value = self.parse_expr()?;
+                self.optional_semi();
+                Ok(Stmt::Assign {
+                    name,
+                    value,
+                    line: name_tok.line,
+                })
+            }
+            _ => Err(self.err_here(format!(
+                "expected ':=' to declare '{}' or '=' to assign to it, but found {}",
+                name,
+                self.found_desc()
+            ))),
+        }
+    }
+
+    fn parse_if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let if_tok = self.next().unwrap().clone(); // 'if', checked by caller
+        let cond = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "'{' after the 'if' condition")?;
+        let (then_body, _) = self.parse_block()?;
+        let else_body = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Else)) {
+            self.next(); // 'else'
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
+                // `else if ...`: the nested if is the else body.
+                vec![self.parse_if_stmt()?]
+            } else {
+                self.expect(&TokenKind::LBrace, "'{' after 'else'")?;
+                let (body, _) = self.parse_block()?;
+                body
+            }
+        } else {
+            Vec::new()
+        };
+        self.optional_semi();
+        Ok(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            line: if_tok.line,
+        })
+    }
+
+    fn parse_while_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let while_tok = self.next().unwrap().clone(); // 'while', checked by caller
+        let cond = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "'{' after the 'while' condition")?;
+        let (body, _) = self.parse_block()?;
+        self.optional_semi();
+        Ok(Stmt::While {
+            cond,
+            body,
+            line: while_tok.line,
+        })
+    }
+
     fn parse_print(&mut self) -> Result<Stmt, Diagnostic> {
         let print_tok = self.next().unwrap().clone(); // 'print', checked by caller
         self.expect(&TokenKind::LParen, "'(' after 'print'")?;
-        let arg = match self.next() {
-            Some(t) => t.clone(),
-            None => return Err(self.err_here("expected a string after 'print('")),
-        };
-        let text =
-            match &arg.kind {
-                TokenKind::Str(s) => s.clone(),
-                _ => return Err(Diagnostic::new(
-                    self.file,
-                    arg.line,
-                    arg.column,
-                    "print() in v0 takes exactly one string literal, e.g. print(\"Hello, Grass\")",
-                )),
-            };
-        self.expect(&TokenKind::RParen, "')' after the string in print(...)")?;
-        // An optional trailing ';' — accepted, never required.
-        if let Some(t) = self.peek() {
-            if t.kind == TokenKind::Semi {
-                self.next();
-            }
-        }
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "')' after the value in print(...)")?;
+        self.optional_semi();
         Ok(Stmt::Print {
-            text,
+            expr,
             line: print_tok.line,
         })
+    }
+
+    /// An expression. `if` starts an if-expression; anything else is
+    /// a comparison.
+    fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
+            return self.parse_if_expr();
+        }
+        self.parse_comparison()
+    }
+
+    /// `if cond { a } else { b }` as a value. `else` is required, and
+    /// `else if` chains work, so `if` expressions nest the same way
+    /// `if` statements do.
+    fn parse_if_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let if_tok = self.next().unwrap().clone(); // 'if', checked by caller
+        let cond = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "'{' after the 'if' condition")?;
+        let then_expr = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace, "'}' after the 'then' value")?;
+        self.expect(&TokenKind::Else, "'else' after the 'then' value of an 'if' expression")?;
+        let else_expr = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
+            self.parse_if_expr()?
+        } else {
+            self.expect(&TokenKind::LBrace, "'{' after 'else'")?;
+            let e = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace, "'}' after the 'else' value")?;
+            e
+        };
+        Ok(Expr::If {
+            cond: Box::new(cond),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+            line: if_tok.line,
+        })
+    }
+
+    /// One comparison at most. `a < b < c` is an error, not a guess:
+    /// it reads like a chained test but would silently mean
+    /// `(a < b) < c`, which is nonsense for booleans.
+    fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_additive()?;
+        if let Some(op) = self.peek_comparison_op() {
+            let op_tok = self.next().unwrap().clone();
+            let right = self.parse_additive()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                line: op_tok.line,
+            };
+            if self.peek_comparison_op().is_some() {
+                return Err(self.err_here(
+                    "chained comparisons like 'a < b < c' are not supported in v0.2 (split the test with 'if' or use parentheses)",
+                ));
+            }
+        }
+        Ok(left)
+    }
+
+    fn peek_comparison_op(&self) -> Option<BinOp> {
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::EqEq) => Some(BinOp::Eq),
+            Some(TokenKind::NotEq) => Some(BinOp::Ne),
+            Some(TokenKind::Lt) => Some(BinOp::Lt),
+            Some(TokenKind::LtEq) => Some(BinOp::Le),
+            Some(TokenKind::Gt) => Some(BinOp::Gt),
+            Some(TokenKind::GtEq) => Some(BinOp::Ge),
+            _ => None,
+        }
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Plus) => BinOp::Add,
+                Some(TokenKind::Minus) => BinOp::Sub,
+                _ => break,
+            };
+            let op_tok = self.next().unwrap().clone();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                line: op_tok.line,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Star) => BinOp::Mul,
+                Some(TokenKind::Slash) => BinOp::Div,
+                Some(TokenKind::Percent) => BinOp::Mod,
+                _ => break,
+            };
+            let op_tok = self.next().unwrap().clone();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                line: op_tok.line,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
+            let minus_tok = self.next().unwrap().clone();
+            let expr = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(expr),
+                line: minus_tok.line,
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
+        let tok = match self.next() {
+            Some(t) => t.clone(),
+            None => return Err(self.err_here("expected a value but found end of file")),
+        };
+        match &tok.kind {
+            TokenKind::Number(s) => match s.parse::<i64>() {
+                Ok(value) => Ok(Expr::IntLit {
+                    value,
+                    line: tok.line,
+                }),
+                Err(_) => Err(Diagnostic::new(
+                    self.file,
+                    tok.line,
+                    tok.column,
+                    format!(
+                        "number '{}' is too large for v0.2 (numbers are 64-bit, -9223372036854775808 to 9223372036854775807)",
+                        s
+                    ),
+                )),
+            },
+            TokenKind::Str(s) => Ok(Expr::StrLit {
+                value: s.clone(),
+                line: tok.line,
+            }),
+            TokenKind::True => Ok(Expr::BoolLit {
+                value: true,
+                line: tok.line,
+            }),
+            TokenKind::False => Ok(Expr::BoolLit {
+                value: false,
+                line: tok.line,
+            }),
+            TokenKind::Ident(name) => Ok(Expr::Var {
+                name: name.clone(),
+                line: tok.line,
+            }),
+            TokenKind::LParen => {
+                let expr = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')' to close the parenthesised value")?;
+                Ok(expr)
+            }
+            _ => Err(Diagnostic::new(
+                self.file,
+                tok.line,
+                tok.column,
+                format!(
+                    "expected a value but found {} (v0.2 values: numbers, strings, true/false, variables, '(...)' , 'if ...')",
+                    describe_token(&tok)
+                ),
+            )),
+        }
     }
 }
 
@@ -293,7 +673,11 @@ mod tests {
         assert_eq!(prog.main_fn.name, "main");
         assert_eq!(prog.main_fn.body.len(), 1);
         match &prog.main_fn.body[0] {
-            Stmt::Print { text, .. } => assert_eq!(text, "Hello, Grass"),
+            Stmt::Print { expr, .. } => match expr {
+                Expr::StrLit { value, .. } => assert_eq!(value, "Hello, Grass"),
+                other => panic!("expected string literal, got {other:?}"),
+            },
+            other => panic!("expected print, got {other:?}"),
         }
     }
 
@@ -305,15 +689,137 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_function_name() {
-        let d = parse_err("fn other() { print(\"x\") }");
-        assert!(d.message.contains("only supports 'fn main'"), "{d:?}");
+    fn parses_print_of_number() {
+        // v0.1 rejected print(42); v0.2 numbers are real values.
+        let prog = parse_ok("fn main() { print(42) }");
+        match &prog.main_fn.body[0] {
+            Stmt::Print { expr, .. } => match expr {
+                Expr::IntLit { value, .. } => assert_eq!(*value, 42),
+                other => panic!("expected int literal, got {other:?}"),
+            },
+            other => panic!("expected print, got {other:?}"),
+        }
     }
 
     #[test]
-    fn rejects_number_argument() {
-        let d = parse_err("fn main() { print(42) }");
-        assert!(d.message.contains("exactly one string literal"), "{d:?}");
+    fn parses_declaration_and_precedence() {
+        // * binds tighter than +: 1 + 2 * 3 is 1 + (2 * 3).
+        let prog = parse_ok("fn main() { x := 1 + 2 * 3 }");
+        match &prog.main_fn.body[0] {
+            Stmt::Decl { name, value, .. } => {
+                assert_eq!(name, "x");
+                match value {
+                    Expr::Binary {
+                        op: BinOp::Add,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        assert!(matches!(&**left, Expr::IntLit { value: 1, .. }));
+                        assert!(matches!(
+                            &**right,
+                            Expr::Binary {
+                                op: BinOp::Mul,
+                                ..
+                            }
+                        ));
+                    }
+                    other => panic!("expected + at the top, got {other:?}"),
+                }
+            }
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_subtraction_left_associative() {
+        // 10 - 2 - 3 is (10 - 2) - 3, not 10 - (2 - 3).
+        let prog = parse_ok("fn main() { x := 10 - 2 - 3 }");
+        match &prog.main_fn.body[0] {
+            Stmt::Decl { value, .. } => match value {
+                Expr::Binary {
+                    op: BinOp::Sub,
+                    left,
+                    ..
+                } => assert!(matches!(
+                    &**left,
+                    Expr::Binary {
+                        op: BinOp::Sub,
+                        ..
+                    }
+                )),
+                other => panic!("expected - at the top, got {other:?}"),
+            },
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_if_else_and_while() {
+        let prog = parse_ok(
+            "fn main() { i := 0 while i < 3 { i = i + 1 } if i == 3 { print(\"three\") } else { print(i) } }",
+        );
+        assert_eq!(prog.main_fn.body.len(), 3);
+        assert!(matches!(prog.main_fn.body[0], Stmt::Decl { .. }));
+        assert!(matches!(prog.main_fn.body[1], Stmt::While { .. }));
+        match &prog.main_fn.body[2] {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                assert_eq!(then_body.len(), 1);
+                assert_eq!(else_body.len(), 1);
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_else_if_chain() {
+        let prog = parse_ok(
+            "fn main() { if x == 1 { print(\"one\") } else if x == 2 { print(\"two\") } else { print(\"other\") } }",
+        );
+        match &prog.main_fn.body[0] {
+            Stmt::If { else_body, .. } => {
+                assert_eq!(else_body.len(), 1);
+                assert!(matches!(else_body[0], Stmt::If { .. }));
+            }
+            other => panic!("expected if statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_if_expression() {
+        let prog = parse_ok("fn main() { s := if x >= 18 { \"adult\" } else { \"minor\" } }");
+        match &prog.main_fn.body[0] {
+            Stmt::Decl { value, .. } => assert!(matches!(value, Expr::If { .. })),
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_if_expression_without_else() {
+        let d = parse_err("fn main() { s := if x { 1 } }");
+        assert!(d.message.contains("'else'"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_chained_comparison() {
+        let d = parse_err("fn main() { b := 1 < 2 < 3 }");
+        assert!(d.message.contains("chained comparisons"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_number_too_large() {
+        let d = parse_err("fn main() { x := 99999999999999999999999 }");
+        assert!(d.message.contains("too large"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_wrong_function_name() {
+        let d = parse_err("fn other() { print(\"x\") }");
+        assert!(d.message.contains("only supports 'fn main'"), "{d:?}");
     }
 
     #[test]

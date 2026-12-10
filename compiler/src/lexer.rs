@@ -1,26 +1,35 @@
 //! Lexer: turns source text into tokens.
 //!
-//! WHY a hand-written lexer: v0 has five token kinds. A generator
-//! (logos, etc.) would be a whole dependency for a job a ~150-line
-//! loop does clearly, and it would be one more crate to compile on a
-//! phone with 4 GB of free RAM.
+//! WHY a hand-written lexer: v0 had five token kinds and v0.2 has
+//! under thirty. A generator (logos, etc.) would be a whole
+//! dependency for a job a ~200-line loop does clearly, and it would
+//! be one more crate to compile on a phone with 4 GB of free RAM.
 
 use crate::diag::Diagnostic;
 
-/// The token kinds v0 understands. Anything else is a lexer error.
+/// The token kinds the language understands. Anything else is a
+/// lexer error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     /// The keyword `fn`.
     Fn,
     /// The keyword `print`.
     Print,
-    /// An identifier such as `main`. Only `main` is accepted by the
-    /// parser in v0, but the lexer does not decide that.
+    /// The keyword `if`.
+    If,
+    /// The keyword `else`.
+    Else,
+    /// The keyword `while`.
+    While,
+    /// The keyword `true`.
+    True,
+    /// The keyword `false`.
+    False,
+    /// An identifier such as `main` or `count`. Only `main` is
+    /// accepted as a function name by the parser, but the lexer does
+    /// not decide that.
     Ident(String),
-    /// A number such as `42`. v0 has no numbers — the lexer still
-    /// produces this token so the parser can reject it with a clear
-    /// "print() takes a string" error instead of a confusing
-    /// "unexpected character" error.
+    /// A number such as `42`. v0.2 numbers are 64-bit integers.
     Number(String),
     /// A string literal, with escapes already resolved
     /// (`"Hello"` -> `Hello`). The quotes are not part of the value.
@@ -33,8 +42,34 @@ pub enum TokenKind {
     LBrace,
     /// `}`
     RBrace,
-    /// `;` — optional after a statement in v0, accepted for comfort.
+    /// `;` — optional after a statement, accepted for comfort.
     Semi,
+    /// `:=` — declares a variable (`x := 40 + 2`).
+    ColonEq,
+    /// `=` — assigns to an already-declared variable (`x = x + 1`).
+    Assign,
+    /// `==`
+    EqEq,
+    /// `!=`
+    NotEq,
+    /// `<`
+    Lt,
+    /// `<=`
+    LtEq,
+    /// `>`
+    Gt,
+    /// `>=`
+    GtEq,
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `*`
+    Star,
+    /// `/`
+    Slash,
+    /// `%` — remainder, as in `i % 3 == 0`.
+    Percent,
 }
 
 /// One token plus where it came from, so errors can point at it.
@@ -124,6 +159,65 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
                 advance!();
             }
+            // Two-character operators share one shape: the first char
+            // plus an optional `=`. A lone `:` or `!` is an error with
+            // a hint, not a silent token.
+            ':' | '=' | '!' | '<' | '>' => {
+                let start_col = col;
+                let next = chars.get(i + 1).copied();
+                // (token kind, does it consume the following `=`?)
+                let (kind, two_char) = match (c, next) {
+                    (':', Some('=')) => (TokenKind::ColonEq, true),
+                    ('=', Some('=')) => (TokenKind::EqEq, true),
+                    ('=', _) => (TokenKind::Assign, false),
+                    ('!', Some('=')) => (TokenKind::NotEq, true),
+                    ('<', Some('=')) => (TokenKind::LtEq, true),
+                    ('<', _) => (TokenKind::Lt, false),
+                    ('>', Some('=')) => (TokenKind::GtEq, true),
+                    ('>', _) => (TokenKind::Gt, false),
+                    (':', _) => {
+                        return Err(Diagnostic::new(
+                            file,
+                            line,
+                            col,
+                            "unexpected character ':' (did you mean ':=' to declare a variable?)",
+                        ));
+                    }
+                    ('!', _) => {
+                        return Err(Diagnostic::new(
+                            file,
+                            line,
+                            col,
+                            "unexpected character '!' (v0.2 only has '!=' for not-equal; there is no 'not' operator yet)",
+                        ));
+                    }
+                    _ => unreachable!(),
+                };
+                tokens.push(Token {
+                    kind,
+                    line,
+                    column: start_col,
+                });
+                advance!();
+                if two_char {
+                    advance!();
+                }
+            }
+            '+' | '-' | '*' | '/' | '%' => {
+                let kind = match c {
+                    '+' => TokenKind::Plus,
+                    '-' => TokenKind::Minus,
+                    '*' => TokenKind::Star,
+                    '/' => TokenKind::Slash,
+                    _ => TokenKind::Percent,
+                };
+                tokens.push(Token {
+                    kind,
+                    line,
+                    column: col,
+                });
+                advance!();
+            }
             '"' => {
                 // A string literal. It must close on the same line:
                 // a missing closing quote is the most common typo, and
@@ -188,8 +282,9 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
             }
             _ if c.is_ascii_digit() => {
-                // A number. v0 has no numeric values; tokenising it
-                // here lets the parser explain that properly.
+                // A number: a 64-bit integer in v0.2. (In v0 numbers
+                // were tokenised only so the parser could reject them
+                // with a clear message; now they are real values.)
                 let start_col = col;
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -213,6 +308,11 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 let kind = match word.as_str() {
                     "fn" => TokenKind::Fn,
                     "print" => TokenKind::Print,
+                    "if" => TokenKind::If,
+                    "else" => TokenKind::Else,
+                    "while" => TokenKind::While,
+                    "true" => TokenKind::True,
+                    "false" => TokenKind::False,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -226,7 +326,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (v0 only understands identifiers, numbers, string literals, ( ) {{ }} ; and # comments)", c),
+                    format!("unexpected character '{}' (v0.2 understands identifiers, numbers, string literals, ( ) {{ }} ; # comments, and := = == != < <= > >= + - * / %)", c),
                 ));
             }
         }
@@ -288,8 +388,69 @@ mod tests {
     }
 
     #[test]
-    fn numbers_are_tokens_for_the_parser_to_reject() {
-        let toks = lex("test.grass", "print(42)").unwrap();
-        assert!(matches!(toks[2].kind, TokenKind::Number(_)));
+    fn lexes_v02_operators_and_keywords() {
+        let toks = lex("test.grass", "x := 1 + 2 * 3\nif x >= 10 { print(x) } else { print(0) }\nwhile x != 0 { x = x - 1 }").unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Ident("x".to_string()),
+                TokenKind::ColonEq,
+                TokenKind::Number("1".to_string()),
+                TokenKind::Plus,
+                TokenKind::Number("2".to_string()),
+                TokenKind::Star,
+                TokenKind::Number("3".to_string()),
+                TokenKind::If,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::GtEq,
+                TokenKind::Number("10".to_string()),
+                TokenKind::LBrace,
+                TokenKind::Print,
+                TokenKind::LParen,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::RParen,
+                TokenKind::RBrace,
+                TokenKind::Else,
+                TokenKind::LBrace,
+                TokenKind::Print,
+                TokenKind::LParen,
+                TokenKind::Number("0".to_string()),
+                TokenKind::RParen,
+                TokenKind::RBrace,
+                TokenKind::While,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::NotEq,
+                TokenKind::Number("0".to_string()),
+                TokenKind::LBrace,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Assign,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Minus,
+                TokenKind::Number("1".to_string()),
+                TokenKind::RBrace,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_lone_colon_with_a_hint() {
+        let d = lex("test.grass", "x : 1").expect_err("lone : must fail");
+        assert!(d.message.contains("did you mean ':='"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_lone_bang_with_a_hint() {
+        let d = lex("test.grass", "!x").expect_err("lone ! must fail");
+        assert!(d.message.contains("only has '!='"), "{d:?}");
+    }
+
+    #[test]
+    fn lexes_true_false_and_modulo() {
+        // Tokens: b(0) :=(1) true(2) c(3) :=(4) 7(5) %(6) 3(7) ==(8) 1(9).
+        let toks = lex("test.grass", "b := true\nc := 7 % 3 == 1").unwrap();
+        assert!(matches!(toks[2].kind, TokenKind::True));
+        assert!(matches!(toks[6].kind, TokenKind::Percent));
+        assert!(matches!(toks[8].kind, TokenKind::EqEq));
     }
 }

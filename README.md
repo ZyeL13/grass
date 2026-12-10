@@ -1,4 +1,4 @@
-# Grass v0.1.3 — Hello World
+# Grass v0.2.0 — FizzBuzz
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -9,25 +9,58 @@ Compiler** — *"a language that asks before it assumes."*
 Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
-**v0 is not that language yet.** v0 is the smallest possible proof that
-the pipeline works end to end: one program, `Hello, Grass`, written in
-`.grass`, compiled to a native executable, run on the machine. No
+**v0.2 is the first version that computes.** v0 proved the pipeline
+works end to end with one program, `Hello, Grass`. v0.2 adds
+variables (`:=`), 64-bit integer arithmetic, comparisons, `if`/`else`
+and `while`, and `if` as a value — enough for a real program:
+`examples/fizzbuzz.grass` prints the FizzBuzz lines for 1..15. No
 interactive dialog, no policy file, no ownership inference, no package
-manager, no LSP. Those come after Hello World actually runs — that is
-the whole point of v0.
+manager, no LSP. Those come later — v0.2 is about the language being
+able to *compute*, not about it reasoning over memory yet.
 
 ```grass
 fn main() {
-    print("Hello, Grass")
+    i := 1
+    while i <= 15 {
+        if i % 15 == 0 {
+            print("FizzBuzz")
+        } else if i % 3 == 0 {
+            print("Fizz")
+        } else if i % 5 == 0 {
+            print("Buzz")
+        } else {
+            print(i)
+        }
+        i = i + 1
+    }
 }
 ```
 
-The v0 grammar is exactly this shape — one function, `main`, with
-one or more `print` statements, each printing any string literal
-(`print("Hi")`, several prints, and a trailing `;` all compile).
-Anything else is a clean diagnostic, not a crash. An earlier version
-of these docs said "only this exact program compiles"; that was
-wrong, the parser was right (audit F4), and the docs are fixed here.
+The v0.2 grammar is exactly this shape:
+
+```text
+program     := "fn" "main" "(" ")" "{" statement+ "}"
+statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
+declaration := ident ":=" expr
+assignment  := ident "=" expr
+if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
+while_stmt  := "while" expr "{" statement* "}"
+print_stmt  := "print" "(" expr ")" [";"]
+expr        := if_expr | comparison
+if_expr     := "if" expr "{" expr "}" "else" ("if" ... | "{" expr "}")
+comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
+additive    := multiplicative (("+" | "-") multiplicative)*
+multiplicative := unary (("*" | "/" | "%") unary)*
+unary       := "-" unary | primary
+primary     := number | string | "true" | "false" | ident | "(" expr ")"
+```
+
+Values are 64-bit integers, strings, and booleans. Anything else is a
+clean diagnostic, not a crash. Deliberate v0.2 limits (each with a
+diagnostic, never a silent miscompile): no `&&`/`||`, no `break`,
+no string comparison, no chained comparisons (`a < b < c`), division
+or remainder by zero traps at runtime, and type errors point at the
+line (column 1) because the AST carries lines, not columns.
 
 ## Architecture
 
@@ -43,7 +76,7 @@ GO  ·  grass CLI            cmd/grass/        (Go 1.27)
     |    grassc compile <file> -o <out> --diagnostics-json
     v
 RUST · grassc               compiler/         (Rust 1.100.1)
-    |  lexer -> parser -> AST -> typecheck stub -> Grass IR
+    |  lexer -> parser -> AST -> typecheck -> Grass IR
     |  Cranelift codegen -> object file -> link with `cc`
     v
 Native executable (puts "Hello, Grass")
@@ -132,18 +165,23 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0
+## What is deliberately NOT in v0.2
 
 - Interactive compiler dialog / project policy file
 - Ownership inference, borrow checking, RC fallback
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
-- Variables, functions other than `main`, control flow, arithmetic
+- Functions other than `main`, custom types, `&&`/`||`, `break`,
+  string comparison, `main:` as an entry point (`fn main()` stays)
 - LLVM backend, optimisations (`opt-level = none` on purpose)
 
-Each of those is a later version. If you are tempted to add one now,
-re-read the sentence at the top: **one Hello World that actually runs
-comes first.**
+Each of those is a later version. The v0.2 scope was chosen by zyel
+on 10 Dec 2026: scope B (variables, arithmetic, if/else, while) plus
+`:=` declarations and `if` as a value, with `fn main()` kept. The
+wider "Grass Native Expression v0" proposal (`=>` function bodies,
+`type` declarations, `|>` pipelines, `?` error propagation, `match`)
+is a roadmap for v0.3–v0.5, not one version — see `BUILD-REPORT.md`
+§12.
 
 ## Troubleshooting
 
@@ -152,8 +190,10 @@ comes first.**
   the `grass` binary or on `PATH`. `GRASS_GRASSC=/path/to/grassc`
   overrides the search.
 - **A diagnostic with file + line** — that is the compiler working as
-  designed. Fix the line it points at; v0 only accepts the grammar
-  above (`fn main` + one or more `print("...")`).
+  designed. Fix the line it points at; v0.2 only accepts the grammar
+  above. Type errors point at the line with column 1 (the AST carries
+  lines, not columns); the message always names the variable or
+  operator involved.
 - **Build killed halfway on Termux** — Android's phantom-process
   killer. Keep `CARGO_BUILD_JOBS=2`, stay in the Termux app while it
   builds (do not switch apps or lock the phone), and build on Wi-Fi.
@@ -170,7 +210,9 @@ grass/
 ├── README.md            this file
 ├── TERMUX.md            exact phone steps
 ├── BUILD-REPORT.md      what was actually verified, and how
-├── examples/hello.grass  the one v0 program
+├── examples/hello.grass  the v0 program
+├── examples/fizzbuzz.grass  the v0.2 proof program
+├── examples/calc.grass   arithmetic + if-as-a-value demo
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
 │   ├── main.go
@@ -182,7 +224,7 @@ grass/
 │       ├── main.rs      CLI + orchestration (+ compile tests)
 │       ├── lexer.rs     source text -> tokens (+ lexer tests)
 │       ├── ast.rs       tokens -> AST (parser) (+ parser tests)
-│       ├── ir.rs        AST -> Grass IR (+ typecheck stub)
+│       ├── ir.rs        AST -> typecheck -> Grass IR
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
 │       └── diag.rs      diagnostics (human + JSON)
 └── scripts/
@@ -196,15 +238,22 @@ grass/
 ./scripts/test.sh
 ```
 
-44 automated tests (33 Rust + 11 Go), run by that script:
+65 automated tests (54 Rust + 11 Go), run by that script:
 
-- **Rust** (`compiler/src/`): parser/lexer unit tests, error paths
-  (unterminated string, `print(42)`, wrong function, empty `main`,
-  missing file, code after `main`, `fn print()` / `fn 42()` naming
-  the actual token, empty `main` pointing at the closing brace),
-  argument parsing (`--version`/`--help` only as the sole first
-  argument, never after `compile`), and end-to-end compile tests —
-  including `-o hello.o` producing a runnable executable and no
+- **Rust** (`compiler/src/`): parser/lexer unit tests (including
+  operator/keyword lexing, precedence, `else if` chains, if
+  expressions, chained-comparison rejection), error paths
+  (unterminated string, wrong function, empty `main`, missing file,
+  code after `main`, `fn print()` / `fn 42()` naming the actual
+  token, empty `main` pointing at the closing brace), argument
+  parsing (`--version`/`--help` only as the sole first argument,
+  never after `compile`), type errors (undeclared variable,
+  redeclaration, assignment type mismatch, string arithmetic,
+  non-boolean condition, mismatched `if` branches, string
+  equality), and end-to-end compile tests — FizzBuzz output for
+  1..15 exactly, arithmetic + if-expression output, a `while`
+  condition that is itself an `if` value (re-evaluated every
+  iteration), `-o hello.o` producing a runnable executable, and no
   intermediate object file left behind.
 - **Go** (`cmd/grass/main_test.go`): `grass run` / `grass check`
   leave no temp dir behind on compile failure, on success, and when
@@ -216,5 +265,5 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§10 for the audit
-follow-up.
+come back silently. See `BUILD-REPORT.md` §8–§12 for the audit
+follow-up and the v0.2 build record.

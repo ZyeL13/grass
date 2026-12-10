@@ -23,21 +23,28 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.2.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0)\n\
+        "grassc {VERSION} — Grass compiler core (v0.2)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         v0 grammar (one function, one or more print statements):\n\
+         v0.2 grammar (one function, variables, arithmetic, if/while):\n\
          \x20 fn main() {{\n\
-         \x20     print(\"Hello, Grass\")\n\
-         \x20     print(\"...\")  // any string literal; repeat as needed\n\
+         \x20     x := 40 + 2            // declare (64-bit integer)\n\
+         \x20     print(x)               // print a number, a string, or true/false\n\
+         \x20     if x >= 42 {{\n\
+         \x20         print(\"yes\")\n\
+         \x20     }} else {{\n\
+         \x20         print(\"no\")\n\
+         \x20     }}\n\
+         \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  // if as a value\n\
+         \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a declared variable\n\
          \x20 }}\n"
     )
 }
@@ -99,9 +106,8 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
     let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
     // 2. Parse.
     let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
-    // 3. Typecheck (stub in v0) + lower to Grass IR.
-    let ir_module = ir::typecheck_and_lower(&program)
-        .map_err(|msg| vec![Diagnostic::new(&display, 0, 0, msg)])?;
+    // 3. Typecheck + lower to Grass IR.
+    let ir_module = ir::typecheck_and_lower(&display, &program)?;
     // 4. Cranelift: IR -> object file.
     // 5. Link: object file -> executable.
     let obj_path = object_path_for(output);
@@ -428,11 +434,145 @@ mod tests {
     }
 
     #[test]
-    fn error_print_number() {
+    fn print_number_now_compiles() {
+        // v0.1 rejected print(42); v0.2 numbers are real values.
         let dir = test_dir("print-number");
-        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(42)\n}\n");
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("print(42) must fail");
-        assert!(diags[0].message.contains("exactly one string literal"));
+        let input = write_source(&dir, "n.grass", "fn main() {\n    print(42)\n}\n");
+        let output = dir.join("n");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("42\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fizzbuzz_output_is_correct() {
+        // The v0.2 proof: a real program that computes and decides.
+        // 1..=15 must print exactly the FizzBuzz lines, in order.
+        let dir = test_dir("fizzbuzz");
+        let src = "fn main() {\n    i := 1\n    while i <= 15 {\n        if i % 15 == 0 {\n            print(\"FizzBuzz\")\n        } else if i % 3 == 0 {\n            print(\"Fizz\")\n        } else if i % 5 == 0 {\n            print(\"Buzz\")\n        } else {\n            print(i)\n        }\n        i = i + 1\n    }\n}\n";
+        let input = write_source(&dir, "fizzbuzz.grass", src);
+        let output = dir.join("fizzbuzz");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arithmetic_and_if_expression() {
+        let dir = test_dir("calc");
+        let src = "fn main() {\n    x := 1 + 2 * 3\n    y := (1 + 2) * 3\n    z := 10 - 4 - 3\n    print(x)\n    print(y)\n    print(z)\n    print(-x)\n    s := if x == 7 { \"seven\" } else { \"other\" }\n    print(s)\n    print(x > y)\n    print(x == 7)\n}\n";
+        let input = write_source(&dir, "calc.grass", src);
+        let output = dir.join("calc");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "7\n9\n3\n-7\nseven\nfalse\ntrue\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn while_with_if_expression_condition() {
+        // A while condition that is itself an `if` value: the
+        // condition must be re-evaluated every iteration, not once.
+        let dir = test_dir("while-ifexpr");
+        let src = "fn main() {\n    i := 0\n    while if i < 3 { true } else { false } {\n        print(i)\n        i = i + 1\n    }\n}\n";
+        let input = write_source(&dir, "w.grass", src);
+        let output = dir.join("w");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("0\n1\n2\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_undeclared_variable() {
+        let dir = test_dir("undeclared");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print(y)\n}\n");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("undeclared var must fail");
+        assert!(diags[0].message.contains("not declared"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_redeclare() {
+        let dir = test_dir("redeclare");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    x := 1\n    x := 2\n}\n");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("redeclare must fail");
+        assert!(diags[0].message.contains("already declared"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_assign_type_mismatch() {
+        let dir = test_dir("assign-type");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    x := 1\n    x = \"hi\"\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("type mismatch must fail");
+        assert!(diags[0].message.contains("is a number but this value is a string"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_string_arithmetic() {
+        let dir = test_dir("string-add");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    print(\"a\" + \"b\")\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("string + must fail");
+        assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_non_bool_condition() {
+        let dir = test_dir("nonbool-cond");
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    x := 1\n    if x { print(1) }\n}\n");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("non-bool if must fail");
+        assert!(diags[0].message.contains("needs a true/false condition"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_if_expression_branch_mismatch() {
+        let dir = test_dir("ifexpr-mismatch");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    s := if true { 1 } else { \"x\" }\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false)
+            .expect_err("mismatched if branches must fail");
+        assert!(diags[0].message.contains("same type"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_string_equality() {
+        let dir = test_dir("string-eq");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    print(\"a\" == \"b\")\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("string == must fail");
+        assert!(diags[0].message.contains("cannot compare strings"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

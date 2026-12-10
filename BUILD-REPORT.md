@@ -429,6 +429,138 @@ committed (local `7d56cc0`, remote snapshot `58fb2d3`, exec-bit fix
 - **None from either audit.** Round 1: F1, F2, F3, F5, I1 fixed.
   Round 2: N1 fixed, N2 resolved by the same fix (the claims are
   now reproducible from the repo). Both audits are closed.
-- **Phone**: runs 0.1.2 `grassc` + stale 0.1.1 `grass` until the
-  next `git pull` + `./scripts/build-termux.sh`, which brings both
-  to 0.1.3 with no extra steps.
+- **Phone**: confirmed 0.1.3 (both binaries) 9 Dec 21:10 WIB —
+  `git pull 2bf5d93..02b3347`, rebuild (Rust no-op 0.75s, Go CLI
+  rebuilt), `grass version` shows 0.1.3/0.1.3. The "runs 0.1.2"
+  state above was superseded by that pull.
+
+## 12. v0.2 — FizzBuzz: variables, arithmetic, if/while (10 Dec 2026)
+
+### Scope decision (zyel, 10 Dec 2026, 10:53 WIB)
+
+Zyel picked **scope B + `:=` + if-expression, `fn main()` stays**,
+from three offered sizes (A minimal: variables + arithmetic; B
+FizzBuzz: + if/else, comparison, `while`; C: + functions & return).
+Before choosing, he pasted a wider design proposal, "Grass Native
+Expression v0" (`type` declarations, `fn ... -> T` with `=>`
+expression bodies, `main:` block entry point, `:=`, if-expressions,
+collections + `|>` pipelines with lambdas, `?` error propagation,
+`match` with `Ok`/`Err`), naming `:=`, `=>`, `|>` as the three
+keepers. That proposal is **not** one version — it is a roadmap of
+roughly four versions, and forcing it into v0.2 would repeat the
+v0 trap (building several languages before FizzBuzz runs). Mapping
+agreed in the discussion:
+
+- **v0.2 (this section):** `:=` + if-expression on top of scope B.
+- **v0.3 (candidate):** functions + `=>` (`=>` only has a home once
+  functions exist).
+- **v0.4 (candidate):** `type` + annotations (needs a real type
+  checker; v0.2's is minimal).
+- **v0.5 (candidate):** `|>` + collections/lambdas, then `?` +
+  `match` (both need Result/sum types underneath).
+
+Two design tensions from the proposal, decided for v0.2:
+
+- **`main:` vs `fn main()`** — the proposal replaces the entry point
+  with a bare `main:` block, which would break v0.1's `hello.grass`.
+  v0.2 keeps `fn main()`; `main:` is deferred, and if adopted later
+  it should be an alternative entry point, not a silent break.
+- **Braces vs indentation** — v0.1 uses `{}`; the proposal uses `:`
+  + indent (Python-style). Indentation-sensitivity is a lexer-level
+  decision (INDENT/DEDENT tokens), not a style choice, so v0.2 keeps
+  `{}` and defers the indent question.
+
+### What was built
+
+- **Lexer** (`lexer.rs`): keywords `if`/`else`/`while`/`true`/
+  `false`; operators `:=` `=` `==` `!=` `<` `<=` `>` `>=` `+` `-` `*`
+  `/` `%`. A lone `:` or `!` is an error with a hint ("did you mean
+  ':='?"). Numbers are real 64-bit integers now (v0 tokenised them
+  only to reject them).
+- **Parser + AST** (`ast.rs`): full v0.2 grammar (see README).
+  Expressions are precedence-climbed (comparison < additive <
+  multiplicative < unary < primary); `if` is both a statement and an
+  expression, `else if` chains work in both forms; chained
+  comparisons (`a < b < c`) are rejected, not silently misread as
+  `(a < b) < c`.
+- **Typecheck + IR** (`ir.rs`): the v0 stub became a real, minimal
+  checker — types Int/Str/Bool, function-wide scope, redeclaration
+  and use-before-declare are errors, assignment must match the
+  declared type, arithmetic needs numbers, ordering needs numbers,
+  `==`/`!=` need the same type and refuse strings, `if`/`while`
+  conditions must be boolean, `if`-expression branches must match.
+  One error at a time, with the variable or operator named. An
+  `if` value lowers to a temporary slot + an `If` instruction; a
+  `while` condition carries its own instruction list, because the
+  condition is re-evaluated every iteration (a `while` condition
+  that is itself an `if` value must be re-set each time around the
+  loop — tested end to end).
+- **Codegen** (`codegen.rs`): variables are Cranelift stack slots
+  (i64 each; booleans are 0/1, strings are pointers to data
+  objects). `print` of a number calls libc `printf("%lld\n", v)`;
+  of a boolean selects between "true"/"false" strings and calls
+  `puts`; of a string calls `puts` as before. String data objects
+  are collected by content, so emission order does not matter.
+
+### Micro-decisions made during the build (zyel's scope call covers
+### the shape; these are the implementer's calls, recorded here)
+
+- `=` reassignment is included: a `while` loop without it cannot
+  advance its counter, so FizzBuzz needs it.
+- No `&&`/`||`, no `break`/`continue`, no string comparison, no
+  chained comparisons — each is a clean diagnostic, never a silent
+  behaviour. They are v0.3+ candidates, not v0.2 omissions by
+  accident.
+- Division and remainder by zero **trap** (the CPU raises a fault).
+  That is honest, documented behaviour — a crash, not a silent
+  wrong answer. No check is inserted yet.
+- An `if` value used as a comparison operand needs parentheses:
+  `if (if a { 1 } else { 2 }) == 3 { ... }`. Without them the
+  parser reads the inner `if` as the whole condition and then
+  chokes on `==`. The grammar (`expr := if_expr | comparison`)
+  says so precisely.
+- Type errors point at the **line, column 1**: the AST carries
+  lines, not columns. The message always names the variable or
+  operator, so the line is enough to find it. Parser errors keep
+  exact columns.
+- `print(42)` is now valid (v0.1 rejected it). The old
+  `error_print_number` test was replaced by `print_number_now_compiles`.
+
+### Cranelift 0.138 API findings (for the next person who touches codegen)
+
+- No `brz`: use `brif(cond, then, &[], else, &[])`.
+- No `bint`: convert a boolean to i64 with `select(cond, 1, 0)`.
+- `stack_load`/`stack_store` take the pointer type first:
+  `stack_load(I64, I64, slot, 0)`, `stack_store(I64, value, slot, 0)`.
+- Stack slots: `create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))`
+  (not `create_stack_slot` / `Explicit`).
+- `icmp_imm` is `icmp_imm_s` / `icmp_imm_u` in this version.
+- Calling variadic `printf` with the fixed two-argument signature
+  works — verified by the FizzBuzz end-to-end test on x86_64; it
+  must be re-verified on the phone (AArch64 has no `%al` varargs
+  quirk, so it is expected to work there too).
+
+### Verification (VM, 10 Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| `./scripts/test.sh` | **PASS** — 65 tests: 54 Rust + 11 Go |
+| `cargo clippy --all-targets` | **PASS** — 0 warnings (after removing a duplicated `ty()` helper, and annotating the kept-but-unread `line` fields) |
+| `go vet`, `gofmt` | **PASS** — clean |
+| Release build, `grass version` | **PASS** — `grass 0.2.0` / `grassc 0.2.0` |
+| `grass run examples/fizzbuzz.grass` | **PASS** — `1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz` |
+| `grass run examples/calc.grass` | **PASS** — `7 9 3 -7 seven false true` |
+| `grass check examples/fizzbuzz.grass` | **PASS** — `OK: examples/fizzbuzz.grass compiles` |
+| Type-error rendering via the Go CLI | **PASS** — `/tmp/bad.grass:2:1: error: variable 'y' is not declared (declare it first with 'y := ...')`, exit 1 |
+| Portability | **PASS** — `cargo check --target aarch64-linux-android`; `GOOS=android GOARCH=arm64 go build` produces an ARM aarch64 PIE with interpreter `/system/bin/linker64` |
+
+### Open items
+
+- **Phone**: runs 0.1.3 (confirmed 9 Dec 21:10 WIB). Needs `git
+  pull` + `./scripts/build-termux.sh` to get 0.2.0; expected to
+  work the same way as the 0.1.3 pull (plain fast-forward), with the
+  first Rust build taking ~15–20s (only the changed crates recompile)
+  and the second run near-instant.
+- **Next scope**: v0.3 is undecided. The candidates are functions +
+  `=>` (the natural next step from the proposal) or the `main:` /
+  indent questions if zyel wants the syntax identity settled first.

@@ -1,0 +1,15 @@
+# Arithmetic, precedence, and if-as-a-value in Grass v0.2.
+# Run it: grass run examples/calc.grass
+fn main() {
+    x := 1 + 2 * 3
+    y := (1 + 2) * 3
+    z := 10 - 4 - 3
+    print(x)
+    print(y)
+    print(z)
+    print(-x)
+    s := if x == 7 { "seven" } else { "other" }
+    print(s)
+    print(x > y)
+    print(x == 7)
+}
