@@ -19,8 +19,9 @@ Prinsip yang mengikat semua tahap:
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
 
-Status per 13 Des 2026 (v0.6.1 audit-fix selesai di repo; phone
-sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.6.1 menunggu zyel):
+Status per 13 Des 2026 (v0.7 dialog interaktif selesai di repo;
+phone sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.7 menunggu
+zyel):
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -28,7 +29,7 @@ sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.6.1 menunggu zyel):
 | 2 | Lexer & Tokenizer | ⚠️ Separuh (tanpa INDENT/DEDENT — sengaja) |
 | 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, tanpa error recovery) |
 | 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
-| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ✅ borrow.rs v1 sejak v0.6 (move/drop/use-after-move; dialog interaktif + RC belum) |
+| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ✅ borrow.rs v1 sejak v0.6; dialog interaktif + policy ✅ sejak v0.7 (RC belum) |
 | 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; drop insertion ✅ sejak v0.6) |
 | 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, diagnostik tanpa kode/snippet/saran) |
 
@@ -183,9 +184,18 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   wrapper polimorfik (H1), dua false-move (M1/M2), satu leak
   rekursif (M3), plus low/info — semuanya diperbaiki atas pilihan
   zyel "fix semua". Detail: BUILD-REPORT §17.
-- **Berikutnya — belum diputuskan.** Kandidat: dialog interaktif +
-  policy file (identitas Grass), `push`/`for` (QoL collections),
-  atau lanjut arc JSON/HTTP/verifier yang diparkir.
+- **v0.7 — Dialog interaktif + policy file.** ✅ SELESAI 13 Des 2026
+  (139 tes, phone belum pull). Dipilih zyel 13 Des 17:33 WIB.
+  Trade-off kepemilikan ambigu (`if` value owned di satu cabang,
+  borrowed di cabang lain): auto memilih leak + melaporkan biaya,
+  `--interactive` bertanya sekali (Flexible/Lightweight/Fast) dan
+  mencatat jawaban ke `grass.policy`, `--strict` menolak tanpa
+  policy. `grassc` tidak pernah prompt — keputusan dilaporkan
+  sebagai JSON, Go CLI yang merender dialog. Strategi clone =
+  salinan dangkal blok array (memcpy). Detail: BUILD-REPORT §18.
+- **Berikutnya — belum diputuskan.** Kandidat: `push`/`for` (QoL
+  collections), decision kinds tambahan, atau lanjut arc
+  JSON/HTTP/verifier yang diparkir.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

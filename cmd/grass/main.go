@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -18,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "0.6.1"
+const version = "0.7.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -31,6 +32,17 @@ type diagnostic struct {
 
 type diagnosticsDoc struct {
 	Diagnostics []diagnostic `json:"diagnostics"`
+	Decisions   []decision   `json:"decisions"`
+}
+
+// decision is one ownership trade-off grassc met (v0.7). Chosen is
+// nil when interactive mode left it for this CLI to ask about.
+type decision struct {
+	Kind   string  `json:"kind"`
+	Line   int     `json:"line"`
+	Column int     `json:"column"`
+	Chosen *string `json:"chosen"`
+	Source string  `json:"source"`
 }
 
 func usage() string {
@@ -41,6 +53,10 @@ Usage:
   grass build <file.grass> [-o out] compile to a native executable
   grass check <file.grass>          check only, do not leave a binary behind
   grass version                      show versions of grass and grassc
+
+Ownership trade-offs (v0.7): --interactive asks and records the
+answer in grass.policy next to the source; --strict refuses to
+assume without a policy. Default (auto) chooses safely and says so.
 
 v0.6 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):
   fn square(x) => x * x     // a function: no types, body is one expression
@@ -116,14 +132,15 @@ func findGrassc() (string, error) {
 		"Then put grassc next to the grass binary, or on your PATH.")
 }
 
-// runGrassc runs `grassc compile <input> -o <output> --diagnostics-json`
-// and returns the parsed diagnostics on failure. On success it returns nil.
-func runGrassc(input, output string) []diagnostic {
+// runGrassc runs grassc and returns diagnostics on failure (nil on
+// success) plus any ownership decisions it met.
+func runGrassc(input, output, mode, policyPath string) ([]diagnostic, []decision) {
 	grassc, err := findGrassc()
 	if err != nil {
-		return []diagnostic{{File: input, Message: err.Error()}}
+		return []diagnostic{{File: input, Message: err.Error()}}, nil
 	}
-	cmd := exec.Command(grassc, "compile", input, "-o", output, "--diagnostics-json")
+	cmd := exec.Command(grassc, "compile", input, "-o", output, "--diagnostics-json",
+		"--mode", mode, "--policy", policyPath)
 	// JSON diagnostics come on stdout; anything else (linker chatter,
 	// crashes) comes on stderr. Keep them apart so JSON stays parseable.
 	var stdout, stderr strings.Builder
@@ -133,7 +150,7 @@ func runGrassc(input, output string) []diagnostic {
 		// Non-zero exit: try the JSON first — that is the designed path.
 		var doc diagnosticsDoc
 		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
-			return doc.Diagnostics
+			return doc.Diagnostics, doc.Decisions
 		}
 		// Fallback: the compiler printed something we could not parse.
 		// Show it raw rather than hiding it behind a generic message.
@@ -141,9 +158,88 @@ func runGrassc(input, output string) []diagnostic {
 		if msg == "" {
 			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
 		}
-		return []diagnostic{{File: input, Message: msg}}
+		return []diagnostic{{File: input, Message: msg}}, nil
 	}
-	return nil
+	var doc diagnosticsDoc
+	_ = json.Unmarshal([]byte(stdout.String()), &doc)
+	return nil, doc.Decisions
+}
+
+// parseModeFlags extracts --interactive / --strict from args.
+func parseModeFlags(args []string) ([]string, string, bool) {
+	mode := "auto"
+	var rest []string
+	for _, arg := range args {
+		switch arg {
+		case "--interactive":
+			mode = "interactive"
+		case "--strict":
+			mode = "strict"
+		default:
+			rest = append(rest, arg)
+		}
+	}
+	return rest, mode, true
+}
+
+// askAmbiguousOwnership runs the dialogue for one undecided
+// trade-off and records the answer in grass.policy. Returns false
+// when no answer could be read (EOF): the caller then compiles
+// with the safe default for this run only, recording nothing.
+func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
+	fmt.Fprintf(os.Stderr, "grass: We found an ownership trade-off at %s:%d.\n", input, d.Line)
+	fmt.Fprintln(os.Stderr, "This 'if' value is owned on one branch and borrowed on the other.")
+	fmt.Fprintln(os.Stderr, "How should we handle this?")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "[1] Flexible")
+	fmt.Fprintln(os.Stderr, "    Copy the borrowed branch. The result is fully owned.")
+	fmt.Fprintln(os.Stderr, "    Costs a copy each time this runs.")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "[2] Lightweight")
+	fmt.Fprintln(os.Stderr, "    Treat it as borrowed. No copy, no sharing restriction.")
+	fmt.Fprintln(os.Stderr, "    The owned branch may leak instead of being freed.")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "[3] Fast")
+	fmt.Fprintln(os.Stderr, "    Reject it. Restructure the code; no hidden cost.")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprint(os.Stderr, "Your choice [2]: ")
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		fmt.Fprintln(os.Stderr, "grass: no answer read; using Lightweight for this run only.")
+		return false
+	}
+	var strategy string
+	switch strings.TrimSpace(line) {
+	case "", "2":
+		strategy = "leak"
+	case "1":
+		strategy = "clone"
+	case "3":
+		strategy = "reject"
+	default:
+		fmt.Fprintf(os.Stderr, "grass: %q is not 1, 2 or 3; using Lightweight for this run only.\n", strings.TrimSpace(line))
+		return false
+	}
+	// Record the answer as project policy, replacing any old value.
+	var kept []string
+	if existing, err := os.ReadFile(policyPath); err == nil {
+		for _, l := range strings.Split(string(existing), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), "ambiguous-ownership") {
+				continue
+			}
+			if strings.TrimSpace(l) != "" {
+				kept = append(kept, l)
+			}
+		}
+	}
+	kept = append(kept, fmt.Sprintf("ambiguous-ownership = %q", strategy))
+	if err := os.WriteFile(policyPath, []byte(strings.Join(kept, "\n")+"\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "grass: could not write %s: %v\n", policyPath, err)
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "grass: recorded ambiguous-ownership = %q in %s\n", strategy, policyPath)
+	return true
 }
 
 // printDiagnostics renders diagnostics the way a human reads them.
@@ -165,10 +261,38 @@ func printDiagnostics(diags []diagnostic) {
 // `grass check` leave no binary behind. Exiting here used to leak that
 // temp dir on every compile failure (audit F1). Callers decide the exit
 // code after their defers have run.
-func compile(input, output string) bool {
-	if diags := runGrassc(input, output); diags != nil {
-		printDiagnostics(diags)
-		return false
+func compile(input, output, mode string) bool {
+	policyPath := filepath.Join(filepath.Dir(input), "grass.policy")
+	for attempt := 0; attempt < 2; attempt++ {
+		diags, decisions := runGrassc(input, output, mode, policyPath)
+		if diags != nil {
+			printDiagnostics(diags)
+			return false
+		}
+		undecided := false
+		for _, d := range decisions {
+			if d.Chosen == nil {
+				undecided = true
+				if mode == "interactive" && attempt == 0 {
+					if askAmbiguousOwnership(input, d, policyPath) {
+						break // recompile with the recorded policy
+					}
+				}
+			} else if d.Source == "auto" {
+				fmt.Fprintf(os.Stderr,
+					"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe). Run with --interactive to choose, or set grass.policy.\n",
+					input, d.Line, d.Kind, *d.Chosen)
+			}
+		}
+		if !undecided || attempt == 1 {
+			return true
+		}
+		// Interactive with a recorded answer: recompile so the
+		// chosen strategy is what actually gets built. Without an
+		// answer the first compile already used the safe default.
+		if mode != "interactive" {
+			return true
+		}
 	}
 	return true
 }
@@ -186,8 +310,9 @@ func defaultOutput(input string) string {
 // calls os.Exit, so every `defer` in this function runs first —
 // including the temp-dir cleanup below (audit F1).
 func cmdRun(args []string) int {
+	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
-		fmt.Fprint(os.Stderr, "usage: grass run <file.grass>\n")
+		fmt.Fprint(os.Stderr, "usage: grass run <file.grass> [--interactive|--strict]\n")
 		return 2
 	}
 	input := args[0]
@@ -201,7 +326,7 @@ func cmdRun(args []string) int {
 	}
 	defer os.RemoveAll(dir)
 	out := filepath.Join(dir, "program")
-	if !compile(input, out) {
+	if !compile(input, out, mode) {
 		return 1
 	}
 
@@ -232,8 +357,9 @@ func cmdRun(args []string) int {
 }
 
 func cmdBuild(args []string) int {
+	args, mode, _ := parseModeFlags(args)
 	if len(args) == 0 || len(args) > 3 {
-		fmt.Fprint(os.Stderr, "usage: grass build <file.grass> [-o out]\n")
+		fmt.Fprint(os.Stderr, "usage: grass build <file.grass> [-o out] [--interactive|--strict]\n")
 		return 2
 	}
 	input := args[0]
@@ -247,7 +373,7 @@ func cmdBuild(args []string) int {
 			return 2
 		}
 	}
-	if !compile(input, output) {
+	if !compile(input, output, mode) {
 		return 1
 	}
 	fmt.Printf("Built %s\n", output)
@@ -255,8 +381,9 @@ func cmdBuild(args []string) int {
 }
 
 func cmdCheck(args []string) int {
+	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
-		fmt.Fprint(os.Stderr, "usage: grass check <file.grass>\n")
+		fmt.Fprint(os.Stderr, "usage: grass check <file.grass> [--interactive|--strict]\n")
 		return 2
 	}
 	input := args[0]
@@ -268,7 +395,7 @@ func cmdCheck(args []string) int {
 	// Same rule as cmdRun: return, never os.Exit, so this defer runs
 	// on the compile-failure path too (audit F1).
 	defer os.RemoveAll(dir)
-	if !compile(input, filepath.Join(dir, "program")) {
+	if !compile(input, filepath.Join(dir, "program"), mode) {
 		return 1
 	}
 	fmt.Printf("OK: %s compiles\n", input)

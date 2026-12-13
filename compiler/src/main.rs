@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.6.1";
+const VERSION: &str = "0.7.0";
 
 fn usage() -> String {
     format!(
@@ -94,7 +94,67 @@ fn object_path_for(output: &Path) -> PathBuf {
 /// success. The object file lives in a unique temp file next to the
 /// output (see `object_path_for`) and is removed afterwards — the user
 /// asked for an executable, not litter.
-fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Diagnostic>> {
+#[cfg(test)]
+fn compile_file(
+    input: &Path,
+    output: &Path,
+    as_json: bool,
+) -> Result<Vec<borrow::Decision>, Vec<Diagnostic>> {
+    compile_file_with(input, output, as_json, borrow::Mode::Auto, borrow::Policy::default())
+}
+
+/// Parse `grass.policy`: `key = "value"` lines, `#` comments.
+/// Unknown keys/values are errors, never silently ignored — a
+/// policy the compiler does not understand must not look applied.
+fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
+    let display = path.display().to_string();
+    let mut policy = borrow::Policy::default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Ok(policy), // no policy file: no policy
+    };
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let err = |msg: String| vec![Diagnostic::new(&display, i + 1, 1, msg)];
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(err(format!(
+                "policy line is not `key = \"value\"`: '{}'",
+                raw.trim()
+            )));
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "ambiguous-ownership" => {
+                policy.ambiguous_ownership = Some(match value {
+                    "leak" => borrow::Strategy::Leak,
+                    "clone" => borrow::Strategy::Clone,
+                    "reject" => borrow::Strategy::Reject,
+                    other => {
+                        return Err(err(format!(
+                            "ambiguous-ownership must be \"leak\", \"clone\" or \"reject\" (got \"{}\")",
+                            other
+                        )))
+                    }
+                });
+            }
+            other => {
+                return Err(err(format!("unknown policy key '{}'", other)));
+            }
+        }
+    }
+    Ok(policy)
+}
+
+fn compile_file_with(
+    input: &Path,
+    output: &Path,
+    as_json: bool,
+    mode: borrow::Mode,
+    policy: borrow::Policy,
+) -> Result<Vec<borrow::Decision>, Vec<Diagnostic>> {
     let display = input.display().to_string();
     let source = match std::fs::read_to_string(input) {
         Ok(s) => s,
@@ -116,7 +176,7 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
     let hir_module = types::typecheck(&display, &program)?;
     // 4. Ownership analysis (borrow.rs: moves, drops, use-after-move
     //    errors). The rewritten HIR has every free made explicit.
-    let hir_module = borrow::analyze(&display, hir_module)?;
+    let (hir_module, decisions) = borrow::analyze(&display, hir_module, mode, policy)?;
     // 5. Lower HIR to Grass IR (ir.rs: names -> stack slots).
     let ir_module = ir::lower(&hir_module);
     // 6. Cranelift: IR -> object file.
@@ -158,7 +218,32 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
         }
     }
     let _ = as_json; // JSON success output is handled by the caller.
-    Ok(())
+    Ok(decisions)
+}
+
+/// `{"diagnostics":[],"decisions":[{"kind":...,"chosen":...}]}` —
+/// the Go CLI reports auto decisions and asks about undecided ones.
+fn success_json(decisions: &[borrow::Decision]) -> String {
+    let mut out = String::from("{\"diagnostics\":[],\"decisions\":[");
+    for (i, d) in decisions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let chosen = match &d.chosen {
+            Some(c) => format!("\"{}\"", diag::json_escape(c)),
+            None => "null".to_string(),
+        };
+        out.push_str(&format!(
+            "{{\"kind\":\"{}\",\"line\":{},\"column\":{},\"chosen\":{},\"source\":\"{}\"}}",
+            diag::json_escape(&d.kind),
+            d.line,
+            d.column,
+            chosen,
+            diag::json_escape(&d.source)
+        ));
+    }
+    out.push_str("]}");
+    out
 }
 
 /// What the command line asked for.
@@ -173,6 +258,8 @@ enum Action {
         input: PathBuf,
         output: PathBuf,
         as_json: bool,
+        mode: borrow::Mode,
+        policy_path: Option<PathBuf>,
     },
 }
 
@@ -212,6 +299,8 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
 
     let mut i = 0usize;
     let mut as_json = false;
+    let mut mode = borrow::Mode::Auto;
+    let mut policy_path: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut command: Option<String> = None;
@@ -219,6 +308,30 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--diagnostics-json" => as_json = true,
+            "--mode" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("grassc: error: --mode needs auto, interactive or strict\n".to_string());
+                }
+                mode = match args[i].as_str() {
+                    "auto" => borrow::Mode::Auto,
+                    "interactive" => borrow::Mode::Interactive,
+                    "strict" => borrow::Mode::Strict,
+                    other => {
+                        return Err(format!(
+                            "grassc: error: --mode must be auto, interactive or strict (got '{}')\n",
+                            other
+                        ))
+                    }
+                };
+            }
+            "--policy" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("grassc: error: --policy needs a path\n".to_string());
+                }
+                policy_path = Some(PathBuf::from(&args[i]));
+            }
             "compile" if command.is_none() => command = Some("compile".to_string()),
             "-o" => {
                 i += 1;
@@ -273,6 +386,8 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         input,
         output,
         as_json,
+        mode,
+        policy_path,
     })
 }
 
@@ -291,18 +406,44 @@ fn main() -> ExitCode {
             input,
             output,
             as_json,
-        }) => match compile_file(&input, &output, as_json) {
-            Ok(()) => {
-                if as_json {
-                    println!("{{\"diagnostics\":[]}}");
+            mode,
+            policy_path,
+        }) => {
+            let policy = match &policy_path {
+                Some(path) => match parse_policy(path) {
+                    Ok(policy) => policy,
+                    Err(diags) => {
+                        emit(&diags, as_json);
+                        return ExitCode::from(1);
+                    }
+                },
+                None => borrow::Policy::default(),
+            };
+            match compile_file_with(&input, &output, as_json, mode, policy) {
+                Ok(decisions) => {
+                    if as_json {
+                        println!("{}", success_json(&decisions));
+                    } else {
+                        for d in &decisions {
+                            eprintln!(
+                                "{}:{}:{}: decision: {} -> {} ({})",
+                                input.display(),
+                                d.line,
+                                d.column,
+                                d.kind,
+                                d.chosen.as_deref().unwrap_or("undecided"),
+                                d.source
+                            );
+                        }
+                    }
+                    ExitCode::from(0)
                 }
-                ExitCode::from(0)
+                Err(diags) => {
+                    emit(&diags, as_json);
+                    ExitCode::from(1)
+                }
             }
-            Err(diags) => {
-                emit(&diags, as_json);
-                ExitCode::from(1)
-            }
-        },
+        }
         Err(msg) => {
             eprint!("{msg}");
             ExitCode::from(2)
@@ -864,6 +1005,7 @@ mod tests {
                 input,
                 output,
                 as_json,
+                ..
             }) => {
                 assert_eq!(input, PathBuf::from("x.grass"));
                 assert_eq!(output, PathBuf::from("out"));
@@ -1418,5 +1560,101 @@ mod tests {
     fn no_args_is_an_error() {
         let err = parse_args(&args(&[])).expect_err("no args must fail");
         assert!(err.contains("grassc"), "{err}");
+    }
+
+    // ---- v0.7 interactive decisions ----
+
+    const AMBIGUOUS: &str = "fn main() {\n    m := [[1], [2]]\n    x := [9]\n    b := if 1 > 2 { x } else { m[0] }\n    b[0] = 5\n    print(m[0])\n    print(b)\n}\n";
+
+    #[test]
+    fn decision_auto_leaks_and_reports() {
+        let dir = test_dir("decision-auto");
+        let input = write_source(&dir, "prog.grass", AMBIGUOUS);
+        let out = dir.join("prog");
+        let decisions = compile_file(&input, &out, false).expect("compiles");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "ambiguous-ownership");
+        assert_eq!(decisions[0].chosen.as_deref(), Some("leak"));
+        assert_eq!(decisions[0].source, "auto");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        // Borrowed: b shares m[0], so the write is visible in m.
+        assert_eq!(stdout, "[5]\n[5]\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decision_clone_policy_owns() {
+        let dir = test_dir("decision-clone");
+        let input = write_source(&dir, "prog.grass", AMBIGUOUS);
+        let out = dir.join("prog");
+        let policy = borrow::Policy {
+            ambiguous_ownership: Some(borrow::Strategy::Clone),
+        };
+        let decisions =
+            compile_file_with(&input, &out, false, borrow::Mode::Auto, policy).expect("compiles");
+        assert_eq!(decisions[0].chosen.as_deref(), Some("clone"));
+        assert_eq!(decisions[0].source, "policy");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!(code, 0);
+        // Cloned: b is independent of m[0].
+        assert_eq!(stdout, "[1]\n[5]\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decision_reject_and_strict_refuse() {
+        let dir = test_dir("decision-reject");
+        let input = write_source(&dir, "prog.grass", AMBIGUOUS);
+        let out = dir.join("prog");
+        let policy = borrow::Policy {
+            ambiguous_ownership: Some(borrow::Strategy::Reject),
+        };
+        let err = compile_file_with(&input, &out, false, borrow::Mode::Auto, policy)
+            .expect_err("reject policy must refuse");
+        assert!(err[0].message.contains("policy rejects"), "{}", err[0].message);
+        let err = compile_file_with(
+            &input,
+            &out,
+            false,
+            borrow::Mode::Strict,
+            borrow::Policy::default(),
+        )
+        .expect_err("strict without policy must refuse");
+        assert!(err[0].message.contains("strict mode"), "{}", err[0].message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decision_interactive_undecided() {
+        let dir = test_dir("decision-interactive");
+        let input = write_source(&dir, "prog.grass", AMBIGUOUS);
+        let out = dir.join("prog");
+        let decisions = compile_file_with(
+            &input,
+            &out,
+            false,
+            borrow::Mode::Interactive,
+            borrow::Policy::default(),
+        )
+        .expect("compiles provisionally");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].chosen, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_file_parses_and_rejects_unknown() {
+        let dir = test_dir("policy-parse");
+        let good = write_source(&dir, "grass.policy", "# c\nambiguous-ownership = \"clone\"\n");
+        let policy = parse_policy(&good).expect("parses");
+        assert_eq!(policy.ambiguous_ownership, Some(borrow::Strategy::Clone));
+        let bad = write_source(&dir, "bad.policy", "ambiguous-ownership = \"yolo\"\n");
+        assert!(parse_policy(&bad).is_err());
+        let unknown = write_source(&dir, "unknown.policy", "speed = \"fast\"\n");
+        assert!(parse_policy(&unknown).is_err());
+        let missing = parse_policy(&dir.join("nope.policy")).expect("missing is empty policy");
+        assert_eq!(missing.ambiguous_ownership, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

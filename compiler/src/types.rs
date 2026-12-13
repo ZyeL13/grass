@@ -157,6 +157,9 @@ pub enum HirExpr {
         then_expr: Box<HirExpr>,
         else_expr: Box<HirExpr>,
         ty: IrType,
+        /// Span of the `if`, for ownership-decision reporting (v0.7).
+        line: usize,
+        column: usize,
     },
     /// A call. `ty` is the callee's return type as resolved at this
     /// call site (the arguments constrain it).
@@ -185,6 +188,12 @@ pub enum HirExpr {
     /// enclosing statement (or loop condition), so temporaries do
     /// not leak either.
     OwnedTemp(Box<HirExpr>),
+    /// A shallow copy of an array block (v0.7, inserted by the
+    /// borrow analysis when the project's policy chooses "clone"
+    /// for an ambiguous-ownership decision): the result is owned,
+    /// the source is untouched. Elements are copied by value, so
+    /// nested element blocks are still shared.
+    Clone(Box<HirExpr>),
 }
 
 impl HirExpr {
@@ -203,7 +212,7 @@ impl HirExpr {
             HirExpr::ArrayLit { ty, .. } => ty.clone(),
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
-            HirExpr::OwnedTemp(inner) => inner.ty(),
+            HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) => inner.ty(),
         }
     }
 }
@@ -762,6 +771,8 @@ impl<'a> Checker<'a> {
                         then_expr: Box::new(then_hir),
                         else_expr: Box::new(else_hir),
                         ty: self.ir_ty(&result_ty),
+                        line: *line,
+                        column: *column,
                     },
                     result_ty,
                 ))

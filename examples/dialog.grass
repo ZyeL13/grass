@@ -1,0 +1,22 @@
+# Grass v0.7 — the interactive compiler.
+#
+# `b` is owned on one branch (x moves into it) and borrowed on the
+# other (m[0] still belongs to m). Grass does not assume which cost
+# you prefer:
+#
+#   grass run examples/dialog.grass                 auto: leak, reported
+#   grass run --interactive examples/dialog.grass   asks, records policy
+#   grass run --strict examples/dialog.grass        refuses without policy
+#
+# Flexible (clone) copies the borrowed branch, so b[0] = 5 leaves
+# m[0] untouched: prints [1] then [5]. Lightweight (leak) shares:
+# prints [5] then [5]. The answer is recorded in grass.policy next
+# to this file and reused until you change it.
+fn main() {
+    m := [[1], [2]]
+    x := [9]
+    b := if 1 > 2 { x } else { m[0] }
+    b[0] = 5
+    print(m[0])
+    print(b)
+}

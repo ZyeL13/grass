@@ -99,6 +99,8 @@ struct Emitter {
     bounds_ref: Option<FuncRef>,
     /// The out-of-memory helper, when the program builds an array.
     oom_ref: Option<FuncRef>,
+    /// libc `memcpy`, when a policy clone copies an array (v0.7).
+    memcpy_ref: Option<FuncRef>,
     /// Data objects for every string literal, by content — including
     /// the helper strings "%lld\n", "true" and "false" when they are
     /// needed. Sharing one object per distinct string keeps the
@@ -236,6 +238,34 @@ impl Emitter {
                         .store(MemFlagsData::new(), *v, ptr, ((i + 1) * 8) as i32);
                 }
                 ptr
+            }
+            IrExpr::Clone(inner, _) => {
+                // Shallow copy of the whole block: [length, elems...].
+                let src = self.emit_expr(builder, module, inner);
+                let len = builder.ins().load(types::I64, MemFlagsData::new(), src, 0);
+                let words = builder.ins().iadd_imm_s(len, 1);
+                let size = builder.ins().imul_imm_s(words, 8);
+                let call = builder
+                    .ins()
+                    .call(self.malloc_ref.expect("malloc declared"), &[size]);
+                let dst = builder.inst_results(call)[0];
+                let null = builder.ins().icmp_imm_s(IntCC::Equal, dst, 0);
+                let oom_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.ins().brif(null, oom_block, &[], ok_block, &[]);
+                builder.switch_to_block(oom_block);
+                builder.seal_block(oom_block);
+                builder
+                    .ins()
+                    .call(self.oom_ref.expect("oom helper declared"), &[]);
+                builder.ins().jump(ok_block, &[]);
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+                builder.ins().call(
+                    self.memcpy_ref.expect("memcpy declared"),
+                    &[dst, src, size],
+                );
+                dst
             }
             IrExpr::Index { array, index, .. } => {
                 let ptr = self.emit_expr(builder, module, array);
@@ -635,6 +665,8 @@ struct Needs {
     putchar: bool,
     /// The bounds-error helper — indexing an array.
     bounds: bool,
+    /// `memcpy` — a policy clone copies an array (v0.7).
+    memcpy: bool,
 }
 
 /// Collect the string literals inside an expression (recursing into
@@ -664,6 +696,11 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
             needs.bounds = true;
             collect_expr(array, strings, needs);
             collect_expr(index, strings, needs);
+        }
+        IrExpr::Clone(inner, _) => {
+            needs.malloc = true;
+            needs.memcpy = true;
+            collect_expr(inner, strings, needs);
         }
         IrExpr::Len { value, is_string } => {
             if *is_string {
@@ -784,6 +821,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                 expr_max(index, max);
             }
             IrExpr::Len { value, .. } => expr_max(value, max),
+            IrExpr::Clone(inner, _) => expr_max(inner, max),
             _ => {}
         }
     }
@@ -922,6 +960,16 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     };
     let putchar_id = if needs.putchar {
         Some(declare_libc(&mut module, "putchar", &[types::I32], &[types::I32])?)
+    } else {
+        None
+    };
+    let memcpy_id = if needs.memcpy {
+        Some(declare_libc(
+            &mut module,
+            "memcpy",
+            &[pointer_ty, pointer_ty, types::I64],
+            &[pointer_ty],
+        )?)
     } else {
         None
     };
@@ -1109,6 +1157,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                     .map(|id| module.declare_func_in_func(id, builder.func)),
                 bounds_ref: bounds_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 oom_ref: oom_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                memcpy_ref: memcpy_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strings: defined.clone(),
                 pointer_ty,
             };

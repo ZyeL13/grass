@@ -1129,7 +1129,48 @@ Every finding below was re-verified by execution before fixing.
 
 ### Open items
 
-- Fresh-clone verification and push record: filled in after the
-  snapshot push, below.
+- Pushed 13 Dec 2026: snapshot `cb1ac30f` + exec-bit fix
+  `956700b2` on GitHub `main` (local commit `189d0c1`; the
+  previously local-only `e355daa` docs content rode along).
+  Fresh-clone verification PASS: cloned `956700b2` from GitHub,
+  `./scripts/test.sh` exit 0 — 121 Rust tests, release `grassc`
+  built by the script, 13 Go tests, `== All tests passed ==`.
+  (Release build, version, example runs, signal-exit and Android
+  checks were verified in the main repo, not inside the clone.)
 - Phone run: phone is on 0.5.0; pull/build of v0.6.1 waits for
   zyel (morning shift Mon 14 Dec).
+
+## 18. v0.7.0 — Interactive dialog + policy file (13 Dec 2026)
+
+Scope chosen by zyel 13 Dec 17:33 WIB (over push/for QoL and the
+parked JSON/HTTP arc). First version that asks.
+
+Design: the decision point is ambiguous ownership — an `if` value
+owned on one branch, borrowed on the other, in a storing position
+(the SEC-1 shape). `borrow.rs` resolves it by policy/mode and
+reports every decision; `grassc` never prompts. JSON success output
+gained `"decisions":[{kind,line,column,chosen,source}]`; the Go CLI
+renders the dialogue (Flexible/Lightweight/Fast, Enter = Lightweight),
+writes `grass.policy` next to the source, and recompiles so the
+recorded strategy is what gets built. Auto mode picks leak and
+prints the cost; strict errors without a policy. Strategies:
+leak (treat as borrowed), clone (shallow block copy via memcpy,
+result owned), reject (diagnostic). Every strategy is memory-safe;
+confirmation never replaces the proof. Unknown policy keys/values
+are errors, never silently ignored. EOF at the prompt uses the safe
+default for that run only and records nothing.
+
+Implementation: `Mode`/`Strategy`/`Policy`/`Decision` in borrow.rs;
+`HirExpr::Clone` -> `IrExpr::Clone` -> codegen malloc+memcpy with
+the v0.6.1 OOM check; `HirExpr::If` gained its span for decision
+reporting; grassc `--mode`/`--policy` flags; Go `--interactive` /
+`--strict` on run/build/check. Grammar unchanged.
+
+Verified in the main repo 13 Dec 2026: 139 tests (126 Rust + 13 Go,
+5 new decision/policy tests), clippy 0 warnings, go vet/gofmt clean.
+End-to-end via the Go CLI: auto prints the leak note and shares
+([5]/[5]); interactive choosing Flexible records
+`ambiguous-ownership = "clone"` and the write no longer touches
+m[0] ([1]/[5]); the recorded policy then applies silently; strict
+without policy exits 1 with the ambiguous-ownership diagnostic.
+Example: `examples/dialog.grass`.

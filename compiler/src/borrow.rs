@@ -33,6 +33,18 @@
 //! argument when it stores the result. That can leak in rare cases;
 //! it can never double-free.
 //!
+//! Interactive decisions (v0.7): where ownership is genuinely
+//! ambiguous — an `if` value that is owned on one branch and
+//! borrowed on the other — the compiler asks instead of assuming,
+//! when the mode allows it. `auto` picks the safe leak and reports
+//! the cost; `interactive` leaves the decision undecided for the
+//! Go CLI to ask about (this pass never prompts); `strict` refuses
+//! without a policy. The project's `grass.policy` file records the
+//! answer (`ambiguous-ownership = "clone" | "leak" | "reject"`), so
+//! the question is asked once per project, not once per compile.
+//! Human confirmation never replaces the safety proof: every
+//! strategy on offer is memory-safe; they differ only in cost.
+//!
 //! Honest limits (leaks, never unsoundness — audit round 4 found a
 //! use-after-free in the first version of this pass, fixed in
 //! v0.6.1; see BUILD-REPORT §17): elements of a dropped nested
@@ -341,7 +353,7 @@ fn collect_vars(expr: &HirExpr, out: &mut Vec<String>) {
                 out.push(name.clone());
             }
         }
-        HirExpr::Neg(inner) | HirExpr::Len { value: inner, .. } | HirExpr::OwnedTemp(inner) => {
+        HirExpr::Neg(inner) | HirExpr::Len { value: inner, .. } | HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) => {
             collect_vars(inner, out)
         }
         HirExpr::Bin { left, right, .. } => {
@@ -376,6 +388,55 @@ fn collect_vars(expr: &HirExpr, out: &mut Vec<String>) {
     }
 }
 
+/// How undecided trade-offs are handled (v0.7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Decide safely (leak), report the cost.
+    Auto,
+    /// Leave undecided; the Go CLI asks and records policy.
+    Interactive,
+    /// Refuse to compile without a recorded policy.
+    Strict,
+}
+
+/// A strategy for ambiguous ownership.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Strategy {
+    /// Treat as borrowed: never freed by the holder (may leak).
+    Leak,
+    /// Copy the borrowed branch: the result is owned (costs a copy).
+    Clone,
+    /// Refuse the program; the programmer restructures.
+    Reject,
+}
+
+impl Strategy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Strategy::Leak => "leak",
+            Strategy::Clone => "clone",
+            Strategy::Reject => "reject",
+        }
+    }
+}
+
+/// Project policy from `grass.policy`.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub ambiguous_ownership: Option<Strategy>,
+}
+
+/// One trade-off the analysis met, for the Go CLI to report or ask
+/// about. `chosen: None` means interactive mode left it undecided.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub kind: String,
+    pub line: usize,
+    pub column: usize,
+    pub chosen: Option<String>,
+    pub source: String,
+}
+
 struct Analyzer<'a> {
     file: &'a str,
     summaries: HashMap<String, Summary>,
@@ -392,6 +453,9 @@ struct Analyzer<'a> {
     usage: Option<HashMap<String, Usage>>,
     /// Declaration order in `main`, for end-of-main drops in reverse.
     decl_order: Vec<String>,
+    mode: Mode,
+    policy: Policy,
+    decisions: Vec<Decision>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -561,6 +625,8 @@ impl<'a> Analyzer<'a> {
                 then_expr,
                 else_expr,
                 ty,
+                line,
+                column,
             } => {
                 let (cond, _) = self.expr(cond, Pos::Borrowing, state, target);
                 // Branches take the `if` value's own position: the
@@ -569,16 +635,92 @@ impl<'a> Analyzer<'a> {
                 // Merely looking through an `if` (`print(if c { a }
                 // else { b })`) borrows (audit M1).
                 let mut then_state = state.clone();
-                let (then_expr, then_prov) = self.expr(then_expr, pos, &mut then_state, target);
+                let (mut then_expr, mut then_prov) =
+                    self.expr(then_expr, pos, &mut then_state, target);
                 let mut else_state = state.clone();
-                let (else_expr, else_prov) = self.expr(else_expr, pos, &mut else_state, target);
+                let (mut else_expr, mut else_prov) =
+                    self.expr(else_expr, pos, &mut else_state, target);
                 *state = join_state(&then_state, &else_state);
+                // Ambiguous ownership (v0.7 decision point): owned
+                // on one branch, borrowed on the other, and the
+                // value is stored. Leak, clone, or reject — policy
+                // decides, auto leaks and reports, interactive
+                // asks, strict refuses.
+                let ambiguous = pos == Pos::Owning
+                    && ((matches!(then_prov, Prov::Borrowed(_))
+                        && matches!(
+                            else_prov,
+                            Prov::Var(_) | Prov::AliasVars(_) | Prov::Fresh
+                        ))
+                        || (matches!(else_prov, Prov::Borrowed(_))
+                            && matches!(
+                                then_prov,
+                                Prov::Var(_) | Prov::AliasVars(_) | Prov::Fresh
+                            )));
+                if ambiguous {
+                    let (strategy, chosen, source) = match self.policy.ambiguous_ownership {
+                        Some(strategy) => (
+                            strategy,
+                            Some(strategy.name().to_string()),
+                            "policy".to_string(),
+                        ),
+                        None => match self.mode {
+                            Mode::Auto => (
+                                Strategy::Leak,
+                                Some("leak".to_string()),
+                                "auto".to_string(),
+                            ),
+                            Mode::Interactive => {
+                                (Strategy::Leak, None, "undecided".to_string())
+                            }
+                            Mode::Strict => {
+                                self.diag(
+                                    *line,
+                                    *column,
+                                    "ambiguous ownership: this 'if' value is owned on one branch and borrowed on the other, and strict mode does not assume (set ambiguous-ownership in grass.policy, or restructure)".to_string(),
+                                );
+                                (Strategy::Leak, Some("leak".to_string()), "strict".to_string())
+                            }
+                        },
+                    };
+                    if self.collect {
+                        self.decisions.push(Decision {
+                            kind: "ambiguous-ownership".to_string(),
+                            line: *line,
+                            column: *column,
+                            chosen,
+                            source,
+                        });
+                    }
+                    match strategy {
+                        Strategy::Clone => {
+                            if matches!(then_prov, Prov::Borrowed(_)) {
+                                then_expr = HirExpr::Clone(Box::new(then_expr));
+                                then_prov = Prov::Fresh;
+                            }
+                            if matches!(else_prov, Prov::Borrowed(_)) {
+                                else_expr = HirExpr::Clone(Box::new(else_expr));
+                                else_prov = Prov::Fresh;
+                            }
+                        }
+                        Strategy::Reject => {
+                            self.diag(
+                                *line,
+                                *column,
+                                "ambiguous ownership: this 'if' value is owned on one branch and borrowed on the other, and the project policy rejects it (restructure, or change ambiguous-ownership in grass.policy)".to_string(),
+                            );
+                        }
+                        Strategy::Leak => {}
+                    }
+                }
                 (
                     HirExpr::If {
                         cond: Box::new(cond),
                         then_expr: Box::new(then_expr),
                         else_expr: Box::new(else_expr),
                         ty: ty.clone(),
+                        line: *line,
+                        column: *column,
                     },
                     join_prov(then_prov, else_prov),
                 )
@@ -763,8 +905,8 @@ impl<'a> Analyzer<'a> {
                     Prov::NonArray,
                 )
             }
-            HirExpr::OwnedTemp(_) => {
-                unreachable!("OwnedTemp is inserted by this pass, never present in its input")
+            HirExpr::OwnedTemp(_) | HirExpr::Clone(_) => {
+                unreachable!("OwnedTemp/Clone are inserted by this pass, never present in its input")
             }
         };
         // A fresh array in a borrowing position is an owned
@@ -1085,7 +1227,7 @@ fn collect_calls(expr: &HirExpr, out: &mut Vec<String>) {
                 collect_calls(arg, out);
             }
         }
-        HirExpr::Neg(inner) | HirExpr::OwnedTemp(inner) => collect_calls(inner, out),
+        HirExpr::Neg(inner) | HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) => collect_calls(inner, out),
         HirExpr::Bin { left, right, .. } => {
             collect_calls(left, out);
             collect_calls(right, out);
@@ -1117,7 +1259,12 @@ fn collect_calls(expr: &HirExpr, out: &mut Vec<String>) {
 /// Run ownership/drop analysis over a typechecked module. On success
 /// returns the rewritten module (drops and moves explicit); on
 /// failure, the diagnostics (use-after-move and friends).
-pub fn analyze(file: &str, module: HirModule) -> Result<HirModule, Vec<Diagnostic>> {
+pub fn analyze(
+    file: &str,
+    module: HirModule,
+    mode: Mode,
+    policy: Policy,
+) -> Result<(HirModule, Vec<Decision>), Vec<Diagnostic>> {
     let names: Vec<String> = module
         .functions
         .iter()
@@ -1177,6 +1324,9 @@ pub fn analyze(file: &str, module: HirModule) -> Result<HirModule, Vec<Diagnosti
         pending_nulls: Vec::new(),
         usage: None,
         decl_order: Vec::new(),
+        mode,
+        policy,
+        decisions: Vec::new(),
     };
 
     // Widen summaries group by group, callees first. Updating a
@@ -1255,7 +1405,7 @@ pub fn analyze(file: &str, module: HirModule) -> Result<HirModule, Vec<Diagnosti
     }
 
     if analyzer.diags.is_empty() {
-        Ok(HirModule { functions })
+        Ok((HirModule { functions }, analyzer.decisions))
     } else {
         Err(analyzer.diags)
     }

@@ -1,4 +1,4 @@
-# Grass v0.6.1 — Ownership
+# Grass v0.7.0 — The Interactive Compiler
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -16,9 +16,14 @@ arrays on the heap. v0.6 adds **ownership** (`compiler/src/borrow.rs`):
 every array has exactly one owner, the compiler inserts the `free`
 calls, and using an array after giving it away is a compile error —
 Rust-style safety, inferred, with no annotations and no garbage
-collector. No interactive dialog or policy file yet: v0.6 picks the
-safe conservative answer where a trade-off exists, and states the
-cost. The dialog comes when there are strategies to choose between.
+collector. **v0.7 is the first version that asks.** Where ownership
+is genuinely ambiguous — an `if` value owned on one branch and
+borrowed on the other — Grass presents the trade-off instead of
+assuming: `--interactive` asks once and records the answer in
+`grass.policy` next to the source, `--strict` refuses without a
+policy, and the default auto mode picks the safe answer and states
+its cost. Every strategy on offer is memory-safe; they differ only
+in cost. Human confirmation never replaces the safety proof.
 
 ```grass
 fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
@@ -96,7 +101,19 @@ fn main() {
 }
 ```
 
-The v0.6 grammar is exactly this shape (unchanged from v0.5 — ownership is analysis, not syntax):
+The dialog (v0.7): `b := if c { x } else { m[0] }` is owned on one
+branch and borrowed on the other. Three strategies, all safe:
+**Flexible** (`clone`) copies the borrowed branch so `b` is fully
+owned, at the cost of a copy; **Lightweight** (`leak`) treats `b`
+as borrowed — no copy, but the owned branch may leak; **Fast**
+(`reject`) refuses the program so you restructure. Auto mode picks
+Lightweight and says so; `--interactive` asks and writes
+`ambiguous-ownership = "..."` to `grass.policy`; `--strict` errors
+until a policy exists. The compiler core (`grassc`) never prompts:
+it reports decisions as JSON and the Go CLI renders the dialogue —
+see `examples/dialog.grass`.
+
+The v0.7 grammar is exactly this shape (unchanged since v0.5 — ownership and dialog are analysis, not syntax): (unchanged from v0.5 — ownership is analysis, not syntax):
 
 ```text
 program     := fn_def+
@@ -125,7 +142,7 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.6
+Anything else is a clean diagnostic, not a crash. Deliberate v0.7
 limits (each with a diagnostic, never a silent miscompile): no
 `&&`/`||`, no `break`, no string or array comparison, no string
 indexing, no `push` (arrays have a fixed length), no chained
@@ -239,10 +256,10 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.6
+## What is deliberately NOT in v0.7
 
-- Interactive compiler dialog / project policy file
-- RC fallback, `clone()`, freeing nested array elements
+- RC fallback, user-facing `clone()`, freeing nested array elements
+- More decision kinds (v0.7 asks about ambiguous ownership only)
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
 - Type annotations, block-bodied functions, custom types, `&&`/`||`,
@@ -250,9 +267,9 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
   `main:` as an entry point (`fn main()` stays)
 - LLVM backend, codegen optimisations (Cranelift `opt_level = none` on purpose; the compiler's own Cargo release profile is `opt-level = 2`)
 
-Each of those is a later version. The v0.6 scope was chosen by zyel
-on 13 Dec 2026: `borrow.rs` v1 — ownership + drop, arrays stop
-leaking — with the interactive dialog after. The wider "Grass
+Each of those is a later version. The v0.7 scope was chosen by zyel
+on 13 Dec 2026: the interactive dialog + policy file, on top of the
+v0.6 ownership foundation. The wider "Grass
 Native Expression v0" proposal (`=>` function bodies, `type`
 declarations, `|>` pipelines, `?` error propagation, `match`) is a
 roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
@@ -292,6 +309,7 @@ grass/
 ├── examples/letmut.grass  the v0.4 proof program (let / let mut / :=)
 ├── examples/arrays.grass  the v0.5 proof program (arrays + bubble sort)
 ├── examples/ownership.grass  the v0.6 proof program (moves, borrows, drops)
+├── examples/dialog.grass  the v0.7 proof program (asks before it assumes)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -320,7 +338,7 @@ grass/
 ./scripts/test.sh
 ```
 
-134 automated tests (121 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+139 automated tests (126 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -374,4 +392,4 @@ grass/
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
 come back silently. See `BUILD-REPORT.md` §8–§16 for the audit
-follow-up and the v0.2–v0.6.1 build records.
+follow-up and the v0.2–v0.7 build records.

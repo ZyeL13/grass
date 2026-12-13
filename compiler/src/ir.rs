@@ -83,6 +83,8 @@ pub enum IrExpr {
     },
     /// The builtin `len(x)` (v0.5): array length or string length.
     Len { value: Box<IrExpr>, is_string: bool },
+    /// A shallow copy of an array block (v0.7 policy "clone").
+    Clone(Box<IrExpr>, IrType),
 }
 
 impl IrExpr {
@@ -101,6 +103,7 @@ impl IrExpr {
             IrExpr::ArrayLit { ty, .. } => ty.clone(),
             IrExpr::Index { ty, .. } => ty.clone(),
             IrExpr::Len { .. } => IrType::Int,
+            IrExpr::Clone(_, ty) => ty.clone(),
         }
     }
 }
@@ -267,6 +270,10 @@ impl Lower {
                 IrExpr::Var { slot, ty }
             }
             HirExpr::Neg(inner) => IrExpr::Neg(Box::new(self.lower_expr(inner, out))),
+            HirExpr::Clone(inner) => {
+                let ty = inner.ty();
+                IrExpr::Clone(Box::new(self.lower_expr(inner, out)), ty)
+            }
             HirExpr::Bin {
                 op,
                 left,
@@ -300,6 +307,7 @@ impl Lower {
                 then_expr,
                 else_expr,
                 ty,
+                ..
             } => {
                 let mark = self.pending_drops.len();
                 let cond_ir = self.lower_expr(cond, out);
