@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.8.0";
+const VERSION: &str = "0.9.0";
 
 fn usage() -> String {
     format!(
@@ -792,13 +792,12 @@ mod tests {
     }
 
     #[test]
-    fn error_wrong_function_name() {
-        // v0.3: other functions are legal, but only with a `=>` body —
-        // a block body is still `main`'s alone.
+    fn error_missing_main() {
+        // A block-bodied helper alone is not a program: no `main`.
         let dir = test_dir("wrong-fn");
-        let input = write_source(&dir, "bad.grass", "fn other() {\n    print(\"x\")\n}\n");
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("fn other must fail");
-        assert!(diags[0].message.contains("'=>'"), "{diags:?}");
+        let input = write_source(&dir, "bad.grass", "fn other() {\n    return 1\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("no main must fail");
+        assert!(diags[0].message.contains("main"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1705,5 +1704,43 @@ mod tests {
         );
         assert_eq!(code, 0);
         assert_eq!(stdout, "[1]\n[3]\n");
+    }
+
+    // ---- v0.9 block-bodied functions ----
+
+    #[test]
+    fn block_function_returns() {
+        let (stdout, code) = compile_and_run(
+            "block-fn",
+            "fn classify(n) {\n    if n < 0 { return \"negative\" }\n    if n == 0 { return \"zero\" }\n    return \"positive\"\n}\nfn sum(a) {\n    total := 0\n    for x in a { total = total + x }\n    return total\n}\nfn main() { print(classify(0 - 5)) print(classify(0)) print(sum([1, 2, 3, 4])) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "negative\nzero\n10\n");
+    }
+
+    #[test]
+    fn block_function_returning_owned_local() {
+        // The returned local must not be dropped before the return.
+        let (stdout, code) = compile_and_run(
+            "block-fn-owned",
+            "fn grow(a, v) {\n    b := push(a, v)\n    return b\n}\nfn main() { a := [1, 2] print(grow(a, 3)) print(a) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1, 2, 3]\n[1, 2]\n");
+    }
+
+    #[test]
+    fn missing_return_errors() {
+        let diags = compile_error(
+            "missing-return",
+            "fn f(n) { if n > 0 { return 1 } }\nfn main() { print(f(1)) }\n",
+        );
+        assert!(diags[0].message.contains("without returning"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn return_in_main_errors() {
+        let diags = compile_error("return-main", "fn main() { return 1 }\n");
+        assert!(diags[0].message.contains("block-bodied"), "{}", diags[0].message);
     }
 }

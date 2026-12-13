@@ -297,6 +297,8 @@ pub enum HirStmt {
     Break,
     /// `continue` (v0.8).
     Continue,
+    /// `return <expr>` (v0.9).
+    Return { value: HirExpr, drops: Vec<String> },
 }
 
 /// A function body (HIR): a block of statements (`main` only) or one
@@ -385,6 +387,8 @@ struct Checker<'a> {
     eq_vars_by_fn: HashMap<String, Vec<(usize, String)>>,
     current_fn: Option<String>,
     loop_depth: usize,
+    /// Return type of the block function being checked (v0.9).
+    current_ret: Option<Ty>,
 }
 
 impl<'a> Checker<'a> {
@@ -398,6 +402,7 @@ impl<'a> Checker<'a> {
             eq_vars_by_fn: HashMap::new(),
             current_fn: None,
             loop_depth: 0,
+            current_ret: None,
         }
     }
 
@@ -1330,6 +1335,26 @@ impl<'a> Checker<'a> {
                 }
                 Ok(HirStmt::Continue)
             }
+            Stmt::Return { value, line, column } => {
+                let Some(ret_ty) = self.current_ret.clone() else {
+                    return Err(self.err(
+                        *line,
+                        *column,
+                        "'return' only works inside a block-bodied function (main has no return value)",
+                    ));
+                };
+                let (hir_value, ty) = self.check_expr(value)?;
+                let rd = self.describe(&ret_ty);
+                let vd = self.describe(&ty);
+                self.unify_or(
+                    &ty,
+                    &ret_ty,
+                    *line,
+                    *column,
+                    format!("this function returns {} but this 'return' gives {}", rd, vd),
+                )?;
+                Ok(HirStmt::Return { value: hir_value, drops: Vec::new() })
+            }
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;
                 let (line, column) = expr_span(expr);
@@ -1376,22 +1401,37 @@ impl<'a> Checker<'a> {
             .clone();
         self.env.clear();
         for (param, ty) in func.params.iter().zip(sig.params.iter()) {
-            // Parameters are immutable: function bodies are single
-            // expressions, so nothing can assign to them anyway.
-            self.env.insert(param.clone(), (ty.clone(), false));
+            // Parameters are mutable in block bodies (v0.9); in an
+            // expression body nothing can assign to them anyway.
+            self.env.insert(param.clone(), (ty.clone(), true));
         }
-        let body_expr = match &func.body {
-            FnBody::Expr(e) => e,
-            FnBody::Block(_) => {
+        if let FnBody::Block(stmts) = &func.body {
+            if !block_returns(stmts) {
                 return Err(self.err(
                     func.line,
                     func.column,
                     format!(
-                        "internal error: function '{}' has a block body (only 'main' does)",
+                        "function '{}' may finish without returning (every path needs a 'return')",
                         func.name
                     ),
-                ))
+                ));
             }
+            self.current_ret = Some(sig.ret.clone());
+            self.loop_depth = 0;
+            let mut body = Vec::new();
+            for stmt in stmts {
+                body.push(self.check_stmt(stmt)?);
+            }
+            self.current_ret = None;
+            return Ok(HirFunction {
+                name: func.name.clone(),
+                params: func.params.clone(),
+                body: HirBody::Block(body),
+            });
+        }
+        let body_expr = match &func.body {
+            FnBody::Expr(e) => e,
+            FnBody::Block(_) => unreachable!("handled above"),
         };
         let (hir_expr, ret_ty) = self.check_expr(body_expr)?;
         let rd = self.describe(&ret_ty);
@@ -1437,6 +1477,17 @@ impl<'a> Checker<'a> {
             body: HirBody::Block(body),
         })
     }
+}
+
+/// Does every path through this block end in `return`? (v0.9)
+fn block_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If { then_body, else_body, .. } => {
+            !else_body.is_empty() && block_returns(then_body) && block_returns(else_body)
+        }
+        _ => false,
+    })
 }
 
 fn op_str(op: BinOp) -> &'static str {

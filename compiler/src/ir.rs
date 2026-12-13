@@ -171,6 +171,8 @@ pub enum IrInstr {
     Break,
     /// `continue` (v0.8): jump to the enclosing loop's header.
     Continue,
+    /// `return value` (v0.9).
+    Return { value: IrExpr },
 }
 
 /// One IR function: a name, the stack slots of its parameters (in
@@ -520,6 +522,24 @@ impl Lower {
                 let ir = self.lower_expr(value, out);
                 out.push(IrInstr::Print { value: ir });
             }
+            HirStmt::Return { value, drops } => {
+                let ir = self.lower_expr(value, out);
+                let ir = self.materialise(mark, ir, out);
+                // Store the value before dropping locals: a drop
+                // may free the slot the value came from.
+                let ty = ir.ty();
+                let slot = self.alloc_slot();
+                out.push(IrInstr::Decl { slot, ty: ty.clone() });
+                out.push(IrInstr::Store { slot, value: ir });
+                for name in drops {
+                    if let Some(drop_slot) = self.env.get(name) {
+                        out.push(IrInstr::Drop { slot: *drop_slot });
+                    }
+                }
+                out.push(IrInstr::Return {
+                    value: IrExpr::Var { slot, ty },
+                });
+            }
             HirStmt::Break => out.push(IrInstr::Break),
             HirStmt::Continue => out.push(IrInstr::Continue),
             HirStmt::For { var, array, elem_ty, body } => {
@@ -622,6 +642,11 @@ impl Lower {
             HirBody::Block(stmts) => {
                 for stmt in stmts {
                     self.lower_stmt(stmt, &mut body);
+                }
+                if func.name != "main" {
+                    // Unreachable when the typechecker proved every
+                    // path returns; a safe fallthrough regardless.
+                    body.push(IrInstr::Return { value: IrExpr::Int(0) });
                 }
                 None
             }

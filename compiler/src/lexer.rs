@@ -44,6 +44,8 @@ pub enum TokenKind {
     Continue,
     /// The keyword `push` (v0.8: builtin `push(a, v)` returns a grown copy).
     Push,
+    /// The keyword `return` (v0.9).
+    Return,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -397,6 +399,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
                     "push" => TokenKind::Push,
+                    "return" => TokenKind::Return,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

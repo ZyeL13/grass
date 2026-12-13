@@ -726,6 +726,13 @@ impl Emitter {
                     builder.switch_to_block(dead);
                     builder.seal_block(dead);
                 }
+                IrInstr::Return { value } => {
+                    let v = self.emit_expr(builder, module, value);
+                    builder.ins().return_(&[v]);
+                    let dead = builder.create_block();
+                    builder.switch_to_block(dead);
+                    builder.seal_block(dead);
+                }
                 IrInstr::Continue => {
                     let (_, header) = *self.loops.last().expect("continue inside a loop");
                     builder.ins().jump(header, &[]);
@@ -873,6 +880,7 @@ fn collect_instrs(
                 collect_instrs(body, strings, needs);
             }
             IrInstr::Break | IrInstr::Continue => {}
+            IrInstr::Return { value } => collect_expr(value, strings, needs),
         }
     }
 }
@@ -973,6 +981,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                     instrs_max(body, max);
                 }
                 IrInstr::Break | IrInstr::Continue => {}
+                IrInstr::Return { value } => expr_max(value, max),
             }
         }
     }
@@ -1287,6 +1296,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 Some(ret_expr) => {
                     let v = emitter.emit_expr(&mut builder, &mut module, ret_expr);
                     builder.ins().return_(&[v]);
+                }
+                None if ir_func.name != "main" => {
+                    // Block-bodied function fallthrough (unreachable
+                    // when every path returns): i64 zero.
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().return_(&[zero]);
                 }
                 None => {
                     let zero = builder.ins().iconst(types::I32, 0);

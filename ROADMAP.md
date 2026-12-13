@@ -198,9 +198,12 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   `push(a, v)` fungsional (salinan tumbuh, exact-size, O(n^2)
   dinyatakan), `for x in a`, `break`/`continue`, `&&`/`||`
   short-circuit. Detail: BUILD-REPORT §19.
-- **Berikutnya (jalur v1.0.0, disetujui zyel):** v0.9 fungsi
-  block-bodied + `return`, v0.10 diagnostik snippet + `grass fmt`,
-  v1.0.0 audit + freeze grammar. Arc JSON/HTTP tetap diparkir.
+- **v0.9 — Fungsi block-bodied + `return`.** ✅ SELESAI 13 Des 2026
+  (148 tes). Setiap jalur wajib return (dicek), parameter mutable,
+  local owned di-drop di return setelah nilai disimpan, provenance
+  return gabung ke summary yang sama. Detail: BUILD-REPORT §20.
+- **Berikutnya (jalur v1.0.0):** v0.10 diagnostik snippet +
+  `grass fmt`, lalu v1.0.0 audit + freeze grammar.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

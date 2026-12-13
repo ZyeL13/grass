@@ -1,4 +1,4 @@
-# Grass v0.8.0 — Collections QoL
+# Grass v0.9.0 — Block Functions
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -101,6 +101,12 @@ fn main() {
 }
 ```
 
+Block functions (v0.9): `fn name(params) { ... return expr }`
+alongside one-line `=>` bodies. Every path must return (checked),
+parameters are mutable, owned locals drop at the return after the
+value is stored, and return provenance joins into the same summary
+machinery as expression bodies. See `examples/blockfn.grass`.
+
 Collections QoL (v0.8): `push(a, v)` returns a grown copy —
 write `a = push(a, v)`; the original keeps its owner, so borrowers
 stay valid. Exact-size allocation, no capacity header: building by
@@ -121,14 +127,15 @@ until a policy exists. The compiler core (`grassc`) never prompts:
 it reports decisions as JSON and the Go CLI renders the dialogue —
 see `examples/dialog.grass`.
 
-The v0.8 grammar is exactly this shape:
+The v0.9 grammar is exactly this shape:
 
 ```text
 program     := fn_def+
 fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
-             | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
+             | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
 statement   := declaration | assignment | index_assignment
              | if_stmt | while_stmt | for_stmt | "break" | "continue"
+             | "return" expr
              | print_stmt
 declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 assignment  := ident "=" expr
@@ -155,7 +162,7 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.8
+Anything else is a clean diagnostic, not a crash. Deliberate v0.9
 limits (each with a diagnostic, never a silent miscompile): no
 no string or array comparison, no string
 indexing, no chained
@@ -269,7 +276,7 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.8
+## What is deliberately NOT in v0.9
 
 - RC fallback, user-facing `clone()`, freeing nested array elements
 - More decision kinds (v0.7 asks about ambiguous ownership only)
@@ -324,6 +331,7 @@ grass/
 ├── examples/ownership.grass  the v0.6 proof program (moves, borrows, drops)
 ├── examples/dialog.grass  the v0.7 proof program (asks before it assumes)
 ├── examples/collections.grass  the v0.8 proof program (push/for/logic)
+├── examples/blockfn.grass  the v0.9 proof program (block functions)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -352,7 +360,7 @@ grass/
 ./scripts/test.sh
 ```
 
-144 automated tests (131 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+148 automated tests (135 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

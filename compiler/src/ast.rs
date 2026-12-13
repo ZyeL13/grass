@@ -271,6 +271,8 @@ pub enum Stmt {
     Break { line: usize, column: usize },
     /// `continue` (v0.8).
     Continue { line: usize, column: usize },
+    /// `return <expr>` (v0.9, block-bodied functions only).
+    Return { value: Expr, line: usize, column: usize },
 }
 
 /// How one token is described in an error message, e.g. `'print'` or
@@ -296,6 +298,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Break => "'break'".to_string(),
         TokenKind::Continue => "'continue'".to_string(),
         TokenKind::Push => "'push'".to_string(),
+        TokenKind::Return => "'return'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -540,8 +543,19 @@ impl<'a> Parser<'a> {
                 body: FnBody::Block(body),
                 line: name_tok.line, column: name_tok.column,
             })
+        } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBrace)) {
+            // Block-bodied function (v0.9): statements + `return`.
+            self.next(); // '{'
+            let (body, _) = self.parse_block()?;
+            self.optional_semi();
+            Ok(FnDef {
+                name,
+                params,
+                body: FnBody::Block(body),
+                line: name_tok.line, column: name_tok.column,
+            })
         } else {
-            self.expect(&TokenKind::FatArrow, "'=>' after the parameter list")?;
+            self.expect(&TokenKind::FatArrow, "'=>' or '{' after the parameter list")?;
             let expr = self.parse_expr()?;
             // An optional trailing ';' — accepted, never required.
             self.optional_semi();
@@ -592,6 +606,12 @@ impl<'a> Parser<'a> {
                 let tok = self.next().unwrap().clone();
                 self.optional_semi();
                 Ok(Stmt::Continue { line: tok.line, column: tok.column })
+            }
+            Some(TokenKind::Return) => {
+                let tok = self.next().unwrap().clone();
+                let value = self.parse_expr()?;
+                self.optional_semi();
+                Ok(Stmt::Return { value, line: tok.line, column: tok.column })
             }
             Some(TokenKind::Let) => self.parse_let(),
             Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
@@ -1195,10 +1215,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_block_bodied_function() {
-        // Only `main` has a block body; other functions need `=>`.
-        let d = parse_err("fn other() { print(\"x\") }");
-        assert!(d.message.contains("'=>'"), "{d:?}");
+    fn parses_block_bodied_function() {
+        // v0.9: block bodies with `return` are legal for any function.
+        let prog = parse_ok("fn other() { return 1 }\nfn main() { print(other()) }");
+        assert_eq!(prog.functions.len(), 1);
     }
 
     #[test]

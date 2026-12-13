@@ -1208,3 +1208,21 @@ chose clone, policy recorded, second run silent).
 
 Verified: 144 tests (131 Rust + 13 Go, 5 new), clippy 0 warnings.
 Example `examples/collections.grass` prints [0, 1, 4, 9, 16] / 21.
+
+## 20. v0.9.0 — Block-bodied functions + return (13 Dec 2026)
+
+`fn name(params) { stmts }` with `return expr`; `=>` one-liners
+unchanged. Typechecker: every path must return (block_returns:
+return, or if/else both returning), return type unifies with the
+signature, `return` in main is a named error, parameters mutable.
+Borrow: return provenance joins into the function summary (same
+machinery as expression bodies), owned locals drop at the return —
+after the value is stored into a temp slot, because dropping first
+freed the returned array itself (caught by smoke test: garbage
+length + segfault; regression-tested). Call-graph collection walks
+block statements. Codegen: Return instruction + dead block,
+i64 fallthrough for block functions.
+
+Verified: 148 tests (135 Rust + 13 Go; 2 stale tests updated for
+the new legality), clippy 0 warnings. Example
+`examples/blockfn.grass`: negative/zero/positive/10.

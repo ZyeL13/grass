@@ -1,0 +1,20 @@
+# Grass v0.9 — block-bodied functions with return.
+# Expression bodies (fn f(x) => ...) still work for one-liners.
+fn classify(n) {
+    if n < 0 { return "negative" }
+    if n == 0 { return "zero" }
+    return "positive"
+}
+
+fn sum(a) {
+    total := 0
+    for x in a { total = total + x }
+    return total
+}
+
+fn main() {
+    print(classify(0 - 5))
+    print(classify(0))
+    print(classify(7))
+    print(sum([1, 2, 3, 4]))
+}

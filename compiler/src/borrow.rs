@@ -465,6 +465,9 @@ struct Analyzer<'a> {
     /// states join the loop-head fixpoint.
     break_states: Vec<Vec<State>>,
     continue_states: Vec<Vec<State>>,
+    /// Provenances of `return` values in the block function being
+    /// analysed (v0.9), joined into the summary.
+    return_provs: Vec<Prov>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -976,7 +979,7 @@ impl<'a> Analyzer<'a> {
             out.extend(self.stmt(stmt, state));
             // Unreachable after break/continue: do not analyse (it
             // could only produce false errors), do not emit.
-            if matches!(stmt, HirStmt::Break | HirStmt::Continue) {
+            if matches!(stmt, HirStmt::Break | HirStmt::Continue | HirStmt::Return { .. }) {
                 break;
             }
         }
@@ -1266,6 +1269,27 @@ impl<'a> Analyzer<'a> {
                 }
                 vec![HirStmt::Continue]
             }
+            HirStmt::Return { value, .. } => {
+                let (value, prov) = self.expr(value, Pos::Owning, state, "the caller");
+                self.consume_prov(&prov, state, "the caller");
+                self.return_provs.push(prov);
+                // Owned locals drop at the return, AFTER the value
+                // is evaluated (lowering stores it first): dropping
+                // first would free the very array being returned.
+                let drops: Vec<String> = self
+                    .decl_order
+                    .iter()
+                    .rev()
+                    .filter(|name| {
+                        state
+                            .get(*name)
+                            .map(|v| v.is_array && v.own == Own::Owned)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                vec![HirStmt::Return { value, drops }]
+            }
             HirStmt::Print { value } => {
                 let (value, _) = self.expr(value, Pos::Borrowing, state, target_unused());
                 vec![HirStmt::Print { value }]
@@ -1286,10 +1310,7 @@ impl<'a> Analyzer<'a> {
 
     /// Analyse one `=>` function body under the current summaries,
     /// returning the rewritten body and the summary it implies.
-    fn function_body(&mut self, func: &HirFunction) -> (HirExpr, Summary) {
-        let HirBody::Expr(body) = &func.body else {
-            unreachable!("only main has a block body, and main gets no summary")
-        };
+    fn function_body(&mut self, func: &HirFunction) -> (HirBody, Summary) {
         let mut state = State::new();
         for param in &func.params {
             state.insert(
@@ -1305,7 +1326,22 @@ impl<'a> Analyzer<'a> {
             );
         }
         self.usage = Some(HashMap::new());
-        let (rewritten, prov) = self.expr(body, Pos::Owning, &mut state, "the caller");
+        self.decl_order.clear();
+        let (rewritten, prov) = match &func.body {
+            HirBody::Expr(body) => {
+                let (rewritten, prov) = self.expr(body, Pos::Owning, &mut state, "the caller");
+                (HirBody::Expr(rewritten), prov)
+            }
+            HirBody::Block(stmts) => {
+                self.return_provs.clear();
+                let body = self.stmts(stmts, &mut state);
+                let prov = self
+                    .return_provs
+                    .drain(..)
+                    .fold(Prov::NonArray, join_prov);
+                (HirBody::Block(body), prov)
+            }
+        };
         let usage_map = self.usage.take().unwrap_or_default();
         self.pending_nulls.clear();
         let ret = match &prov {
@@ -1346,6 +1382,35 @@ impl<'a> Analyzer<'a> {
 /// positions never move anything, so they pass this.
 fn target_unused() -> &'static str {
     "another variable"
+}
+
+fn collect_calls_stmts(stmts: &[HirStmt], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Decl { value, .. }
+            | HirStmt::Assign { value, .. }
+            | HirStmt::Print { value }
+            | HirStmt::Return { value, .. } => collect_calls(value, out),
+            HirStmt::IndexAssign { index, value, .. } => {
+                collect_calls(index, out);
+                collect_calls(value, out);
+            }
+            HirStmt::If { cond, then_body, else_body } => {
+                collect_calls(cond, out);
+                collect_calls_stmts(then_body, out);
+                collect_calls_stmts(else_body, out);
+            }
+            HirStmt::While { cond, body } => {
+                collect_calls(cond, out);
+                collect_calls_stmts(body, out);
+            }
+            HirStmt::For { array, body, .. } => {
+                collect_calls(array, out);
+                collect_calls_stmts(body, out);
+            }
+            HirStmt::Break | HirStmt::Continue | HirStmt::Drop { .. } | HirStmt::MoveNull { .. } => {}
+        }
+    }
 }
 
 /// Collect the names a HIR expression calls (for the call graph).
@@ -1411,8 +1476,9 @@ pub fn analyze(
             continue;
         }
         let mut calls = Vec::new();
-        if let HirBody::Expr(body) = &func.body {
-            collect_calls(body, &mut calls);
+        match &func.body {
+            HirBody::Expr(body) => collect_calls(body, &mut calls),
+            HirBody::Block(stmts) => collect_calls_stmts(stmts, &mut calls),
         }
         calls.retain(|c| names.contains(c));
         edges.insert(func.name.clone(), calls);
@@ -1463,6 +1529,7 @@ pub fn analyze(
         decisions: Vec::new(),
         break_states: Vec::new(),
         continue_states: Vec::new(),
+        return_provs: Vec::new(),
     };
 
     // Widen summaries group by group, callees first. Updating a
@@ -1535,7 +1602,7 @@ pub fn analyze(
             functions.push(HirFunction {
                 name: func.name.clone(),
                 params: func.params.clone(),
-                body: HirBody::Expr(body),
+                body,
             });
         }
     }
