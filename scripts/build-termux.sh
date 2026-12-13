@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-termux.sh — build Grass v0 on Termux (Android, AArch64) and install it.
+# build-termux.sh — build Grass on Termux (Android, AArch64) and install it.
 #
 # Run from the repo root, on the phone, in Termux:
 #   cd grass && ./scripts/build-termux.sh
@@ -12,7 +12,12 @@
 #      safe trade-off on a phone with ~4 GB free RAM.
 #   2. Builds the Go CLI (grass).
 #   3. Copies both binaries to $PREFIX/bin (so `grass` works anywhere
-#      in Termux) and runs the Hello World.
+#      in Termux), verifies the installed versions match, and runs
+#      the Hello World smoke test.
+#
+# Every PASS below is a real check that just succeeded. On failure
+# the script names the failed stage, shows the underlying error,
+# and exits non-zero — it never prints ALL CHECKS PASSED.
 #
 # Prerequisites (already done on zyel's phone, 9 Dec 2026):
 #   pkg install golang rust
@@ -20,9 +25,9 @@
 #
 # If this script fails, paste the FULL output back (plus the output of
 # `go version; rustc --version`) — do not paste only the last line.
-set -euo pipefail
+set -uo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 # The phone's cargo/rustc are installed by `pkg install rust`; they are
 # already on PATH in Termux. Nothing to add here on purpose: if they are
@@ -30,20 +35,91 @@ cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2
 export CARGO_NET_OFFLINE=false
 
-echo "== 1. Building grassc (Rust compiler, release) =="
-cargo build --release --manifest-path compiler/Cargo.toml
-
-echo "== 2. Building grass (Go CLI) =="
-(cd cmd/grass && go build -o grass .)
-
-echo "== 3. Installing to \$PREFIX/bin =="
 BIN_DIR="${PREFIX:-$HOME/.local}/bin"
-mkdir -p "$BIN_DIR"
-cp compiler/target/release/grassc "$BIN_DIR/grassc"
-cp cmd/grass/grass "$BIN_DIR/grass"
-echo "Installed: $BIN_DIR/grassc"
-echo "Installed: $BIN_DIR/grass"
 
-echo "== 4. Hello World =="
-"$BIN_DIR/grass" run examples/hello.grass
-echo "== Done: Grass v0 works on this phone =="
+echo "Grass Toolchain"
+echo "------------------------------------"
+echo
+
+# status <label> <PASS|FAIL> — one aligned check line.
+status() {
+    printf '       %-30s %s\n' "$1" "$2"
+}
+
+# fail <stage> <label> <message> — report and exit non-zero.
+fail() {
+    status "$2" "FAIL"
+    echo
+    echo "------------------------------------"
+    echo "RESULT: FAILED at $1"
+    echo "$3"
+    exit 1
+}
+
+echo "[01/04] COMPILE"
+if cargo build --release --manifest-path compiler/Cargo.toml; then
+    status "grassc (Rust / Release) ........" "PASS"
+else
+    fail "COMPILE" "grassc (Rust / Release) ........" \
+        "Rust release build failed; see the cargo error above."
+fi
+echo
+
+echo "[02/04] BUILD"
+if (cd cmd/grass && go build -o grass .); then
+    status "grass (Go CLI) ................." "PASS"
+else
+    fail "BUILD" "grass (Go CLI) ................." \
+        "Go CLI build failed; see the go error above."
+fi
+echo
+
+echo "[03/04] INSTALL"
+mkdir -p "$BIN_DIR" || fail "INSTALL" "Termux binaries ................" \
+    "Could not create $BIN_DIR."
+cp compiler/target/release/grassc "$BIN_DIR/grassc" || \
+    fail "INSTALL" "Termux binaries ................" \
+    "Could not install grassc to $BIN_DIR/grassc."
+cp cmd/grass/grass "$BIN_DIR/grass" || \
+    fail "INSTALL" "Termux binaries ................" \
+    "Could not install grass to $BIN_DIR/grass."
+if [ -x "$BIN_DIR/grass" ] && [ -x "$BIN_DIR/grassc" ]; then
+    status "Termux binaries ................" "PASS"
+else
+    fail "INSTALL" "Termux binaries ................" \
+        "Installed binaries are not executable in $BIN_DIR."
+fi
+echo
+
+echo "[04/04] VERIFY"
+version_out="$("$BIN_DIR/grass" version)" || \
+    fail "VERIFY" "Version consistency ..........." \
+    "'grass version' failed to run."
+grass_version="$(printf '%s\n' "$version_out" | awk '$1 == "grass" { print $2 }')"
+grassc_version="$(printf '%s\n' "$version_out" | awk '$1 == "grassc" { print $2 }')"
+if [ -n "$grass_version" ] && [ "$grass_version" = "$grassc_version" ]; then
+    status "Version consistency ..........." "PASS"
+else
+    fail "VERIFY" "Version consistency ..........." \
+        "Version mismatch: grass reports '${grass_version:-unknown}', grassc reports '${grassc_version:-unknown}'."
+fi
+
+smoke_out="$("$BIN_DIR/grass" run examples/hello.grass)" || \
+    fail "VERIFY" "Hello World smoke test ........." \
+    "Hello World smoke test failed; see the error above."
+status "Hello World smoke test ........." "PASS"
+echo
+printf '%s\n' "$smoke_out"
+
+arch="$(uname -m)"
+case "$arch" in
+    aarch64) arch_label="Termux ARM64" ;;
+    *)       arch_label="Termux $arch" ;;
+esac
+
+echo
+echo "------------------------------------"
+echo "RESULT: ALL CHECKS PASSED"
+echo
+echo "Grass v$grass_version | $arch_label"
+echo "Toolchain ready."
