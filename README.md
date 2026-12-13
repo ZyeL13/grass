@@ -1,4 +1,4 @@
-# Grass v0.7.0 — The Interactive Compiler
+# Grass v0.8.0 — Collections QoL
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -101,6 +101,14 @@ fn main() {
 }
 ```
 
+Collections QoL (v0.8): `push(a, v)` returns a grown copy —
+write `a = push(a, v)`; the original keeps its owner, so borrowers
+stay valid. Exact-size allocation, no capacity header: building by
+repeated push copies O(n^2) words, stated here rather than hidden.
+`for x in a { ... }` walks an array (x is a borrowed element),
+`break`/`continue` work in both loops, and `&&`/`||` short-circuit
+(`x != 0 && 10 / x > 1` is safe). See `examples/collections.grass`.
+
 The dialog (v0.7): `b := if c { x } else { m[0] }` is owned on one
 branch and borrowed on the other. Three strategies, all safe:
 **Flexible** (`clone`) copies the borrowed branch so `b` is fully
@@ -113,21 +121,25 @@ until a policy exists. The compiler core (`grassc`) never prompts:
 it reports decisions as JSON and the Go CLI renders the dialogue —
 see `examples/dialog.grass`.
 
-The v0.7 grammar is exactly this shape (unchanged since v0.5 — ownership and dialog are analysis, not syntax): (unchanged from v0.5 — ownership is analysis, not syntax):
+The v0.8 grammar is exactly this shape:
 
 ```text
 program     := fn_def+
 fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
 statement   := declaration | assignment | index_assignment
-             | if_stmt | while_stmt | print_stmt
+             | if_stmt | while_stmt | for_stmt | "break" | "continue"
+             | print_stmt
 declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 assignment  := ident "=" expr
 index_assignment := ident "[" expr "]" "=" expr
 if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 while_stmt  := "while" expr "{" statement* "}"
+for_stmt    := "for" ident "in" expr "{" statement* "}"
 print_stmt  := "print" "(" expr ")" [";"]
-expr        := if_expr | comparison
+expr        := if_expr | or_expr
+or_expr     := and_expr ("||" and_expr)*
+and_expr    := comparison ("&&" comparison)*
 if_expr     := "if" expr "{" expr "}" "else" ("if" ... | "{" expr "}")
 comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
 additive    := multiplicative (("+" | "-") multiplicative)*
@@ -135,17 +147,18 @@ multiplicative := unary (("*" | "/" | "%") unary)*
 unary       := "-" unary | postfix
 postfix     := primary ("[" expr "]")*
 primary     := number | string | "true" | "false" | ident | call
-             | array_literal | "len" "(" expr ")" | "(" expr ")"
+             | array_literal | "len" "(" expr ")"
+             | "push" "(" expr "," expr ")" | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
 call        := ident "(" [expr ("," expr)*] ")"
 ```
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.7
+Anything else is a clean diagnostic, not a crash. Deliberate v0.8
 limits (each with a diagnostic, never a silent miscompile): no
-`&&`/`||`, no `break`, no string or array comparison, no string
-indexing, no `push` (arrays have a fixed length), no chained
+no string or array comparison, no string
+indexing, no chained
 comparisons (`a < b < c`), no type annotations, no block-bodied
 functions (only `main` has a block), division or remainder by zero
 traps at runtime, integer overflow wraps silently, nested array elements are not freed yet. Type and
@@ -256,14 +269,14 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.7
+## What is deliberately NOT in v0.8
 
 - RC fallback, user-facing `clone()`, freeing nested array elements
 - More decision kinds (v0.7 asks about ambiguous ownership only)
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
 - Type annotations, block-bodied functions, custom types, `&&`/`||`,
-  `break`, string/array comparison, string indexing, `push`, maps,
+  string/array comparison, string indexing, maps,
   `main:` as an entry point (`fn main()` stays)
 - LLVM backend, codegen optimisations (Cranelift `opt_level = none` on purpose; the compiler's own Cargo release profile is `opt-level = 2`)
 
@@ -310,6 +323,7 @@ grass/
 ├── examples/arrays.grass  the v0.5 proof program (arrays + bubble sort)
 ├── examples/ownership.grass  the v0.6 proof program (moves, borrows, drops)
 ├── examples/dialog.grass  the v0.7 proof program (asks before it assumes)
+├── examples/collections.grass  the v0.8 proof program (push/for/logic)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -338,7 +352,7 @@ grass/
 ./scripts/test.sh
 ```
 
-139 automated tests (126 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+144 automated tests (131 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

@@ -34,6 +34,16 @@ pub enum TokenKind {
     /// an array or a string). A keyword, not an identifier, so it can
     /// never be shadowed by a variable or function of the same name.
     Len,
+    /// The keyword `for` (v0.8: `for x in a { ... }`).
+    For,
+    /// The keyword `in` (v0.8).
+    In,
+    /// The keyword `break` (v0.8).
+    Break,
+    /// The keyword `continue` (v0.8).
+    Continue,
+    /// The keyword `push` (v0.8: builtin `push(a, v)` returns a grown copy).
+    Push,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -89,6 +99,10 @@ pub enum TokenKind {
     /// (`fn square(x) => x * x`). Only valid there; anywhere else
     /// it is a parser error, not a silent token.
     FatArrow,
+    /// `&&` — logical and, short-circuit (v0.8).
+    AndAnd,
+    /// `||` — logical or, short-circuit (v0.8).
+    OrOr,
 }
 
 /// One token plus where it came from, so errors can point at it.
@@ -247,6 +261,24 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     advance!(); // consume the `=` or `>` of a two-character operator
                 }
             }
+            '&' | '|' => {
+                let start_col = col;
+                if chars.get(i + 1).copied() != Some(c) {
+                    return Err(Diagnostic::new(
+                        file,
+                        line,
+                        col,
+                        format!("unexpected character '{}' (did you mean '{}{}'?)", c, c, c),
+                    ));
+                }
+                tokens.push(Token {
+                    kind: if c == '&' { TokenKind::AndAnd } else { TokenKind::OrOr },
+                    line,
+                    column: start_col,
+                });
+                advance!();
+                advance!();
+            }
             '+' | '-' | '*' | '/' | '%' => {
                 let kind = match c {
                     '+' => TokenKind::Plus,
@@ -360,6 +392,11 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,
                     "len" => TokenKind::Len,
+                    "for" => TokenKind::For,
+                    "in" => TokenKind::In,
+                    "break" => TokenKind::Break,
+                    "continue" => TokenKind::Continue,
+                    "push" => TokenKind::Push,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -373,7 +410,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (v0.5 understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , # comments, and := = == != < <= > >= + - * / % =>)", c),
+                    format!("unexpected character '{}' (Grass understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , # comments, and := = == != < <= > >= + - * / % => && ||)", c),
                 ));
             }
         }

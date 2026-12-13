@@ -1174,3 +1174,37 @@ End-to-end via the Go CLI: auto prints the leak note and shares
 m[0] ([1]/[5]); the recorded policy then applies silently; strict
 without policy exits 1 with the ambiguous-ownership diagnostic.
 Example: `examples/dialog.grass`.
+- Pushed 13 Dec 2026: snapshot `7c0aaecf` (29 files, carried the
+  local §17 docs commit too), exec-bit fix `4ef1096`, remote tree
+  verified (dialog.grass present, scripts 100755), sync record 23
+  entries. Fresh-clone verification PASS: cloned `4ef1096`,
+  `./scripts/test.sh` exit 0, 126 Rust tests, release grassc built
+  by the script, 13 Go tests, `== All tests passed ==`. (Dialog
+  end-to-end, version and example runs verified in the main repo,
+  not inside the clone.) Phone still on 0.5.0; pull waits for zyel.
+
+## 19. v0.8.0 — Collections QoL (13 Dec 2026)
+
+Path to v1.0.0 approved by zyel 13 Dec 18:02 WIB: v0.8 QoL ->
+v0.9 block functions + return -> v0.10 diagnostics + fmt ->
+v1.0.0 stabilization. Phone confirmed 0.7.0 at 17:57 WIB (dialog
+chose clone, policy recorded, second run silent).
+
+- `&&`/`||`: short-circuit codegen (merge block), precedence
+  || < && < comparison, bool-only with named diagnostic.
+- `break`/`continue`: typechecker loop-depth error outside loops;
+  borrow analysis collects break/continue states per loop (break
+  joins after-loop, continue joins head fixpoint), unreachable
+  statements after break/continue are neither analysed nor emitted;
+  codegen loop stack (exit, header) + dead block after jump.
+- `for x in a`: fresh-name loop variable, borrowed element with
+  borrower-source tracking; IR desugars to while over hidden index,
+  array materialised once, increment in condition instructions
+  (first-iteration flag) so `continue` advances.
+- `push(a, v)`: functional grown copy; array borrowed, value
+  consumed, result fresh/owned; exact-size malloc+memcpy, O(n^2)
+  building stated in README. Borrower of an element stays valid
+  across `m = push(m, ...)` (drop-old suppression).
+
+Verified: 144 tests (131 Rust + 13 Go, 5 new), clippy 0 warnings.
+Example `examples/collections.grass` prints [0, 1, 4, 9, 16] / 21.

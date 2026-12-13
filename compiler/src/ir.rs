@@ -40,6 +40,8 @@ pub enum IrBinOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 /// A typed value expression. Every variant knows its type, so codegen
@@ -85,6 +87,8 @@ pub enum IrExpr {
     Len { value: Box<IrExpr>, is_string: bool },
     /// A shallow copy of an array block (v0.7 policy "clone").
     Clone(Box<IrExpr>, IrType),
+    /// `push(a, v)` (v0.8): grown copy.
+    Push { array: Box<IrExpr>, value: Box<IrExpr>, ty: IrType },
 }
 
 impl IrExpr {
@@ -104,6 +108,7 @@ impl IrExpr {
             IrExpr::Index { ty, .. } => ty.clone(),
             IrExpr::Len { .. } => IrType::Int,
             IrExpr::Clone(_, ty) => ty.clone(),
+            IrExpr::Push { ty, .. } => ty.clone(),
         }
     }
 }
@@ -162,6 +167,10 @@ pub enum IrInstr {
         cond: IrExpr,
         body: Vec<IrInstr>,
     },
+    /// `break` (v0.8): jump to the enclosing loop's exit.
+    Break,
+    /// `continue` (v0.8): jump to the enclosing loop's header.
+    Continue,
 }
 
 /// One IR function: a name, the stack slots of its parameters (in
@@ -294,6 +303,8 @@ impl Lower {
                     crate::types::HirBinOp::Le => IrBinOp::Le,
                     crate::types::HirBinOp::Gt => IrBinOp::Gt,
                     crate::types::HirBinOp::Ge => IrBinOp::Ge,
+                    crate::types::HirBinOp::And => IrBinOp::And,
+                    crate::types::HirBinOp::Or => IrBinOp::Or,
                 };
                 IrExpr::Bin {
                     op: ir_op,
@@ -370,6 +381,11 @@ impl Lower {
                     ty: ty.clone(),
                 }
             }
+            HirExpr::Push { array, value, ty } => IrExpr::Push {
+                array: Box::new(self.lower_expr(array, out)),
+                value: Box::new(self.lower_expr(value, out)),
+                ty: ty.clone(),
+            },
             HirExpr::Len { value, is_string } => {
                 let ir_value = self.lower_expr(value, out);
                 IrExpr::Len {
@@ -503,6 +519,71 @@ impl Lower {
             HirStmt::Print { value } => {
                 let ir = self.lower_expr(value, out);
                 out.push(IrInstr::Print { value: ir });
+            }
+            HirStmt::Break => out.push(IrInstr::Break),
+            HirStmt::Continue => out.push(IrInstr::Continue),
+            HirStmt::For { var, array, elem_ty, body } => {
+                // Desugar to a while over a hidden index. The array
+                // is materialised once into a hidden slot (so a call
+                // result is not re-evaluated), the index increments
+                // in the condition instructions (so `continue` still
+                // advances), guarded by a first-iteration flag.
+                let array_ty = array.ty();
+                let array_ir = self.lower_expr(array, out);
+                let arr_slot = self.alloc_slot();
+                out.push(IrInstr::Decl { slot: arr_slot, ty: array_ty.clone() });
+                out.push(IrInstr::Store { slot: arr_slot, value: array_ir });
+                let idx_slot = self.alloc_slot();
+                out.push(IrInstr::Decl { slot: idx_slot, ty: IrType::Int });
+                out.push(IrInstr::Store { slot: idx_slot, value: IrExpr::Int(0) });
+                let first_slot = self.alloc_slot();
+                out.push(IrInstr::Decl { slot: first_slot, ty: IrType::Int });
+                out.push(IrInstr::Store { slot: first_slot, value: IrExpr::Int(1) });
+                let var_slot = self.alloc_slot();
+                self.env.insert(var.clone(), var_slot);
+                out.push(IrInstr::Decl { slot: var_slot, ty: elem_ty.clone() });
+                let cond_instrs = vec![IrInstr::If {
+                    cond: IrExpr::Bin {
+                        op: IrBinOp::Eq,
+                        left: Box::new(IrExpr::Var { slot: first_slot, ty: IrType::Int }),
+                        right: Box::new(IrExpr::Int(1)),
+                        ty: IrType::Bool,
+                    },
+                    then_body: vec![IrInstr::Store {
+                        slot: first_slot,
+                        value: IrExpr::Int(0),
+                    }],
+                    else_body: vec![IrInstr::Store {
+                        slot: idx_slot,
+                        value: IrExpr::Bin {
+                            op: IrBinOp::Add,
+                            left: Box::new(IrExpr::Var { slot: idx_slot, ty: IrType::Int }),
+                            right: Box::new(IrExpr::Int(1)),
+                            ty: IrType::Int,
+                        },
+                    }],
+                }];
+                let cond = IrExpr::Bin {
+                    op: IrBinOp::Lt,
+                    left: Box::new(IrExpr::Var { slot: idx_slot, ty: IrType::Int }),
+                    right: Box::new(IrExpr::Len {
+                        value: Box::new(IrExpr::Var { slot: arr_slot, ty: array_ty.clone() }),
+                        is_string: false,
+                    }),
+                    ty: IrType::Bool,
+                };
+                let mut body_out = vec![IrInstr::Store {
+                    slot: var_slot,
+                    value: IrExpr::Index {
+                        array: Box::new(IrExpr::Var { slot: arr_slot, ty: array_ty }),
+                        index: Box::new(IrExpr::Var { slot: idx_slot, ty: IrType::Int }),
+                        ty: elem_ty.clone(),
+                    },
+                }];
+                for stmt in body {
+                    self.lower_stmt(stmt, &mut body_out);
+                }
+                out.push(IrInstr::While { cond_instrs, cond, body: body_out });
             }
             HirStmt::Drop { name } => {
                 let slot = *self

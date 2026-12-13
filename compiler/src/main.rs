@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.7.0";
+const VERSION: &str = "0.8.0";
 
 fn usage() -> String {
     format!(
@@ -1656,5 +1656,54 @@ mod tests {
         let missing = parse_policy(&dir.join("nope.policy")).expect("missing is empty policy");
         assert_eq!(missing.ambiguous_ownership, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v0.8 collections QoL ----
+
+    #[test]
+    fn logic_short_circuits() {
+        let (stdout, code) = compile_and_run(
+            "logic",
+            "fn main() { x := 0 print(x != 0 && 10 / x > 1) print(true || 10 / x > 1) print(1 < 2 && 3 < 4 || false) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "false\ntrue\ntrue\n");
+    }
+
+    #[test]
+    fn for_break_continue() {
+        let (stdout, code) = compile_and_run(
+            "for-break",
+            "fn main() {\n    total := 0\n    for x in [5, 2, 8, 1, 9] {\n        if x == 8 { continue }\n        if x == 9 { break }\n        total = total + x\n    }\n    print(total)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "8\n");
+    }
+
+    #[test]
+    fn break_outside_loop_errors() {
+        let diags = compile_error("break-outside", "fn main() { break }\n");
+        assert!(diags[0].message.contains("outside a loop"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn push_grows_functionally() {
+        let (stdout, code) = compile_and_run(
+            "push-grow",
+            "fn main() {\n    a := []\n    i := 0\n    while i < 5 { a = push(a, i * i) i = i + 1 }\n    print(a)\n    b := push(a, 99)\n    print(a)\n    print(b)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16, 99]\n");
+    }
+
+    #[test]
+    fn push_keeps_borrower_valid() {
+        // b borrows m[0]; growing m must not free under b.
+        let (stdout, code) = compile_and_run(
+            "push-borrower",
+            "fn main() {\n    m := [[1], [2]]\n    row := m[0]\n    m = push(m, [3])\n    print(row)\n    print(m[2])\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[3]\n");
     }
 }

@@ -384,6 +384,10 @@ fn collect_vars(expr: &HirExpr, out: &mut Vec<String>) {
             collect_vars(array, out);
             collect_vars(index, out);
         }
+        HirExpr::Push { array, value, .. } => {
+            collect_vars(array, out);
+            collect_vars(value, out);
+        }
         HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
     }
 }
@@ -456,6 +460,11 @@ struct Analyzer<'a> {
     mode: Mode,
     policy: Policy,
     decisions: Vec<Decision>,
+    /// States at `break` / `continue` points, per enclosing loop
+    /// (v0.8): break states join the after-loop state, continue
+    /// states join the loop-head fixpoint.
+    break_states: Vec<Vec<State>>,
+    continue_states: Vec<Vec<State>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -905,6 +914,22 @@ impl<'a> Analyzer<'a> {
                     Prov::NonArray,
                 )
             }
+            HirExpr::Push { array, value, ty } => {
+                // The array is borrowed (the copy is fresh, so the
+                // original keeps its owner); the appended value is
+                // consumed into the copy.
+                let (array, _) = self.expr(array, Pos::Borrowing, state, target);
+                let (value, value_prov) = self.expr(value, Pos::Owning, state, target);
+                self.consume_prov(&value_prov, state, target);
+                (
+                    HirExpr::Push {
+                        array: Box::new(array),
+                        value: Box::new(value),
+                        ty: ty.clone(),
+                    },
+                    Prov::Fresh,
+                )
+            }
             HirExpr::OwnedTemp(_) | HirExpr::Clone(_) => {
                 unreachable!("OwnedTemp/Clone are inserted by this pass, never present in its input")
             }
@@ -949,6 +974,11 @@ impl<'a> Analyzer<'a> {
         let mut out = Vec::new();
         for stmt in stmts {
             out.extend(self.stmt(stmt, state));
+            // Unreachable after break/continue: do not analyse (it
+            // could only produce false errors), do not emit.
+            if matches!(stmt, HirStmt::Break | HirStmt::Continue) {
+                break;
+            }
         }
         out
     }
@@ -1099,8 +1129,15 @@ impl<'a> Analyzer<'a> {
                         .collect();
                     let mut body_state = cond_state.clone();
                     let mut body_out = cond_nulls.clone();
+                    self.break_states.push(Vec::new());
+                    self.continue_states.push(Vec::new());
                     body_out.extend(self.stmts(body, &mut body_state));
-                    let joined = join_state(&head, &body_state);
+                    let _breaks = self.break_states.pop().unwrap_or_default();
+                    let continues = self.continue_states.pop().unwrap_or_default();
+                    let mut joined = join_state(&head, &body_state);
+                    for cs in &continues {
+                        joined = join_state(&joined, cs);
+                    }
                     if joined == head {
                         // Stable: one final pass that collects
                         // diagnostics and keeps its rewriting.
@@ -1116,8 +1153,16 @@ impl<'a> Analyzer<'a> {
                             .collect();
                         let mut body_state = cond_state.clone();
                         let mut body_out = cond_nulls;
+                        self.break_states.push(Vec::new());
+                        self.continue_states.push(Vec::new());
                         body_out.extend(self.stmts(body, &mut body_state));
-                        break (cond, body_out, cond_state, cond_null_names);
+                        let breaks = self.break_states.pop().unwrap_or_default();
+                        let _continues = self.continue_states.pop().unwrap_or_default();
+                        let mut after = cond_state;
+                        for bs in &breaks {
+                            after = join_state(&after, bs);
+                        }
+                        break (cond, body_out, after, cond_null_names);
                     }
                     head = joined;
                 };
@@ -1135,6 +1180,91 @@ impl<'a> Analyzer<'a> {
                         .map(|name| HirStmt::MoveNull { name }),
                 );
                 out
+            }
+            HirStmt::For { var, array, elem_ty, body } => {
+                // Like `while`, with the loop variable bound to a
+                // borrowed element each iteration.
+                let (array_out, array_prov) =
+                    self.expr(array, Pos::Borrowing, state, target_unused());
+                let sources = match &array_prov {
+                    Prov::Borrowed(sources) => sources.clone(),
+                    Prov::Var(name) => vec![name.clone()],
+                    Prov::AliasVars(names) => names.clone(),
+                    _ => Vec::new(),
+                };
+                let is_array = matches!(elem_ty, crate::types::IrType::Array(_));
+                let collect = self.collect;
+                let mut head = state.clone();
+                let (body_out, after) = loop {
+                    self.collect = false;
+                    let mut body_state = head.clone();
+                    body_state.insert(
+                        var.clone(),
+                        VarState {
+                            is_array,
+                            init: true,
+                            moved: MoveState::Live,
+                            own: Own::Borrowed,
+                            moved_to: None,
+                            borrowed_from: sources.clone(),
+                        },
+                    );
+                    self.break_states.push(Vec::new());
+                    self.continue_states.push(Vec::new());
+                    let _ = self.stmts(body, &mut body_state);
+                    let _breaks = self.break_states.pop().unwrap_or_default();
+                    let continues = self.continue_states.pop().unwrap_or_default();
+                    let mut joined = join_state(&head, &body_state);
+                    for cs in &continues {
+                        joined = join_state(&joined, cs);
+                    }
+                    if joined == head {
+                        self.collect = collect;
+                        let mut body_state = head.clone();
+                        body_state.insert(
+                            var.clone(),
+                            VarState {
+                                is_array,
+                                init: true,
+                                moved: MoveState::Live,
+                                own: Own::Borrowed,
+                                moved_to: None,
+                                borrowed_from: sources.clone(),
+                            },
+                        );
+                        self.break_states.push(Vec::new());
+                        self.continue_states.push(Vec::new());
+                        let body_out = self.stmts(body, &mut body_state);
+                        let breaks = self.break_states.pop().unwrap_or_default();
+                        let _continues = self.continue_states.pop().unwrap_or_default();
+                        let mut after = head.clone();
+                        for bs in &breaks {
+                            after = join_state(&after, bs);
+                        }
+                        break (body_out, after);
+                    }
+                    head = joined;
+                };
+                self.collect = collect;
+                *state = after;
+                vec![HirStmt::For {
+                    var: var.clone(),
+                    array: array_out,
+                    elem_ty: elem_ty.clone(),
+                    body: body_out,
+                }]
+            }
+            HirStmt::Break => {
+                if let Some(top) = self.break_states.last_mut() {
+                    top.push(state.clone());
+                }
+                vec![HirStmt::Break]
+            }
+            HirStmt::Continue => {
+                if let Some(top) = self.continue_states.last_mut() {
+                    top.push(state.clone());
+                }
+                vec![HirStmt::Continue]
             }
             HirStmt::Print { value } => {
                 let (value, _) = self.expr(value, Pos::Borrowing, state, target_unused());
@@ -1252,6 +1382,10 @@ fn collect_calls(expr: &HirExpr, out: &mut Vec<String>) {
             collect_calls(index, out);
         }
         HirExpr::Len { value, .. } => collect_calls(value, out),
+        HirExpr::Push { array, value, .. } => {
+            collect_calls(array, out);
+            collect_calls(value, out);
+        }
         _ => {}
     }
 }
@@ -1327,6 +1461,8 @@ pub fn analyze(
         mode,
         policy,
         decisions: Vec::new(),
+        break_states: Vec::new(),
+        continue_states: Vec::new(),
     };
 
     // Widen summaries group by group, callees first. Updating a

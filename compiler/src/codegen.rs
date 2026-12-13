@@ -38,7 +38,7 @@ use std::path::Path;
 use std::process::Command;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, AbiParam, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value};
+use cranelift_codegen::ir::{types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
@@ -107,6 +107,8 @@ struct Emitter {
     /// lookup order-independent.
     strings: HashMap<String, DataId>,
     pointer_ty: Type,
+    /// Enclosing loops as (exit, header) blocks for break/continue.
+    loops: Vec<(Block, Block)>,
 }
 
 impl Emitter {
@@ -151,6 +153,45 @@ impl Emitter {
             IrExpr::Bin {
                 op, left, right, ..
             } => {
+                // Short-circuit (v0.8): the right side only runs
+                // when the left does not decide the answer, so
+                // `x != 0 && 10 / x > 1` is safe.
+                if matches!(op, IrBinOp::And | IrBinOp::Or) {
+                    let l = self.emit_expr(builder, module, left);
+                    let l_bool = builder.ins().icmp_imm_s(IntCC::NotEqual, l, 0);
+                    let rhs_block = builder.create_block();
+                    let merge = builder.create_block();
+                    builder.append_block_param(merge, types::I64);
+                    let decided = builder
+                        .ins()
+                        .iconst(types::I64, if matches!(op, IrBinOp::Or) { 1 } else { 0 });
+                    if matches!(op, IrBinOp::Or) {
+                        builder.ins().brif(
+                            l_bool,
+                            merge,
+                            &[BlockArg::Value(decided)],
+                            rhs_block,
+                            &[],
+                        );
+                    } else {
+                        builder.ins().brif(
+                            l_bool,
+                            rhs_block,
+                            &[],
+                            merge,
+                            &[BlockArg::Value(decided)],
+                        );
+                    }
+                    builder.switch_to_block(rhs_block);
+                    builder.seal_block(rhs_block);
+                    let r = self.emit_expr(builder, module, right);
+                    let r_bool = builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                    let r_i64 = self.bool_to_i64(builder, r_bool);
+                    builder.ins().jump(merge, &[BlockArg::Value(r_i64)]);
+                    builder.switch_to_block(merge);
+                    builder.seal_block(merge);
+                    return builder.block_params(merge)[0];
+                }
                 let l = self.emit_expr(builder, module, left);
                 let r = self.emit_expr(builder, module, right);
                 match op {
@@ -191,6 +232,7 @@ impl Emitter {
                             .icmp(IntCC::SignedGreaterThanOrEqual, l, r);
                         self.bool_to_i64(builder, b)
                     }
+                    IrBinOp::And | IrBinOp::Or => unreachable!("handled above"),
                 }
             }
             IrExpr::Call { name, args, .. } => {
@@ -265,6 +307,44 @@ impl Emitter {
                     self.memcpy_ref.expect("memcpy declared"),
                     &[dst, src, size],
                 );
+                dst
+            }
+            IrExpr::Push { array, value, .. } => {
+                // Grown copy: malloc one word more, memcpy the old
+                // block, append. Exact-size (no capacity header):
+                // building by repeated push is O(n^2) copies, stated
+                // in the README rather than hidden.
+                let src = self.emit_expr(builder, module, array);
+                let val = self.emit_expr(builder, module, value);
+                let len = builder.ins().load(types::I64, MemFlagsData::new(), src, 0);
+                let words = builder.ins().iadd_imm_s(len, 2);
+                let size = builder.ins().imul_imm_s(words, 8);
+                let call = builder
+                    .ins()
+                    .call(self.malloc_ref.expect("malloc declared"), &[size]);
+                let dst = builder.inst_results(call)[0];
+                let null = builder.ins().icmp_imm_s(IntCC::Equal, dst, 0);
+                let oom_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.ins().brif(null, oom_block, &[], ok_block, &[]);
+                builder.switch_to_block(oom_block);
+                builder.seal_block(oom_block);
+                builder
+                    .ins()
+                    .call(self.oom_ref.expect("oom helper declared"), &[]);
+                builder.ins().jump(ok_block, &[]);
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+                let old_words = builder.ins().iadd_imm_s(len, 1);
+                let old_size = builder.ins().imul_imm_s(old_words, 8);
+                builder.ins().call(
+                    self.memcpy_ref.expect("memcpy declared"),
+                    &[dst, src, old_size],
+                );
+                let new_len = builder.ins().iadd_imm_s(len, 1);
+                builder.ins().store(MemFlagsData::new(), new_len, dst, 0);
+                let addr = builder.ins().iadd(dst, old_size);
+                builder.ins().store(MemFlagsData::new(), val, addr, 0);
                 dst
             }
             IrExpr::Index { array, index, .. } => {
@@ -627,7 +707,9 @@ impl Emitter {
                         .ins()
                         .brif(cond_val, body_block, &[], exit, &[]);
                     builder.switch_to_block(body_block);
+                    self.loops.push((exit, header));
                     self.emit_block(builder, module, body);
+                    self.loops.pop();
                     builder.ins().jump(header, &[]);
                     // The header has a back-edge predecessor (the jump
                     // just emitted), so it can only be sealed now.
@@ -635,6 +717,21 @@ impl Emitter {
                     builder.seal_block(body_block);
                     builder.switch_to_block(exit);
                     builder.seal_block(exit);
+                }
+                IrInstr::Break => {
+                    let (exit, _) = *self.loops.last().expect("break inside a loop");
+                    builder.ins().jump(exit, &[]);
+                    // Dead block for anything after the break.
+                    let dead = builder.create_block();
+                    builder.switch_to_block(dead);
+                    builder.seal_block(dead);
+                }
+                IrInstr::Continue => {
+                    let (_, header) = *self.loops.last().expect("continue inside a loop");
+                    builder.ins().jump(header, &[]);
+                    let dead = builder.create_block();
+                    builder.switch_to_block(dead);
+                    builder.seal_block(dead);
                 }
             }
         }
@@ -701,6 +798,12 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
             needs.malloc = true;
             needs.memcpy = true;
             collect_expr(inner, strings, needs);
+        }
+        IrExpr::Push { array, value, .. } => {
+            needs.malloc = true;
+            needs.memcpy = true;
+            collect_expr(array, strings, needs);
+            collect_expr(value, strings, needs);
         }
         IrExpr::Len { value, is_string } => {
             if *is_string {
@@ -769,6 +872,7 @@ fn collect_instrs(
                 collect_expr(cond, strings, needs);
                 collect_instrs(body, strings, needs);
             }
+            IrInstr::Break | IrInstr::Continue => {}
         }
     }
 }
@@ -822,6 +926,10 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
             }
             IrExpr::Len { value, .. } => expr_max(value, max),
             IrExpr::Clone(inner, _) => expr_max(inner, max),
+            IrExpr::Push { array, value, .. } => {
+                expr_max(array, max);
+                expr_max(value, max);
+            }
             _ => {}
         }
     }
@@ -864,6 +972,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                     expr_max(cond, max);
                     instrs_max(body, max);
                 }
+                IrInstr::Break | IrInstr::Continue => {}
             }
         }
     }
@@ -1160,6 +1269,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 memcpy_ref: memcpy_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strings: defined.clone(),
                 pointer_ty,
+                loops: Vec::new(),
             };
             let entry = builder.create_block();
             // Parameters arrive as block parameters of the entry

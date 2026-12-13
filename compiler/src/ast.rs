@@ -100,6 +100,8 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 /// A unary operator. v0.2 has exactly one: numeric negation.
@@ -194,6 +196,14 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// The builtin `push(a, v)` (v0.8): a grown copy of `a` with
+    /// `v` appended. Functional on purpose: `a = push(a, v)`.
+    Push {
+        array: Box<Expr>,
+        value: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// One statement.
@@ -249,6 +259,18 @@ pub enum Stmt {
     /// never rejects a print, so it does not read it yet.
     #[allow(dead_code)]
     Print { expr: Expr, line: usize, column: usize },
+    /// `for x in a { ... }` (v0.8).
+    For {
+        var: String,
+        array: Expr,
+        body: Vec<Stmt>,
+        line: usize,
+        column: usize,
+    },
+    /// `break` (v0.8).
+    Break { line: usize, column: usize },
+    /// `continue` (v0.8).
+    Continue { line: usize, column: usize },
 }
 
 /// How one token is described in an error message, e.g. `'print'` or
@@ -269,6 +291,11 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Let => "'let'".to_string(),
         TokenKind::Mut => "'mut'".to_string(),
         TokenKind::Len => "'len'".to_string(),
+        TokenKind::For => "'for'".to_string(),
+        TokenKind::In => "'in'".to_string(),
+        TokenKind::Break => "'break'".to_string(),
+        TokenKind::Continue => "'continue'".to_string(),
+        TokenKind::Push => "'push'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -294,6 +321,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Slash => "'/'".to_string(),
         TokenKind::Percent => "'%'".to_string(),
         TokenKind::FatArrow => "'=>'".to_string(),
+        TokenKind::AndAnd => "'&&'".to_string(),
+        TokenKind::OrOr => "'||'".to_string(),
     }
 }
 
@@ -553,10 +582,21 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Print) => self.parse_print(),
             Some(TokenKind::If) => self.parse_if_stmt(),
             Some(TokenKind::While) => self.parse_while_stmt(),
+            Some(TokenKind::For) => self.parse_for_stmt(),
+            Some(TokenKind::Break) => {
+                let tok = self.next().unwrap().clone();
+                self.optional_semi();
+                Ok(Stmt::Break { line: tok.line, column: tok.column })
+            }
+            Some(TokenKind::Continue) => {
+                let tok = self.next().unwrap().clone();
+                self.optional_semi();
+                Ok(Stmt::Continue { line: tok.line, column: tok.column })
+            }
             Some(TokenKind::Let) => self.parse_let(),
             Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
             _ => Err(self.err_here(format!(
-                "expected a statement but found {} (v0.5 statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'a[i] = ...', 'if ...', 'while ...', 'print(...)')",
+                "expected a statement but found {} (statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'a[i] = ...', 'if ...', 'while ...', 'for x in a ...', 'break', 'continue', 'print(...)')",
                 self.found_desc()
             ))),
         }
@@ -702,6 +742,40 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_for_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let for_tok = self.next().unwrap().clone(); // 'for', checked by caller
+        let name_tok = match self.next() {
+            Some(t) => t.clone(),
+            None => return Err(self.err_here("expected a variable name after 'for'")),
+        };
+        let var = match &name_tok.kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    self.file,
+                    name_tok.line,
+                    name_tok.column,
+                    format!(
+                        "expected a variable name after 'for' but found {}",
+                        describe_token(&name_tok)
+                    ),
+                ))
+            }
+        };
+        self.expect(&TokenKind::In, "'in' after the 'for' variable")?;
+        let array = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "'{' after the 'for' array")?;
+        let (body, _) = self.parse_block()?;
+        self.optional_semi();
+        Ok(Stmt::For {
+            var,
+            array,
+            body,
+            line: for_tok.line,
+            column: for_tok.column,
+        })
+    }
+
     fn parse_print(&mut self) -> Result<Stmt, Diagnostic> {
         let print_tok = self.next().unwrap().clone(); // 'print', checked by caller
         self.expect(&TokenKind::LParen, "'(' after 'print'")?;
@@ -720,7 +794,41 @@ impl<'a> Parser<'a> {
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
             return self.parse_if_expr();
         }
-        self.parse_comparison()
+        self.parse_or()
+    }
+
+    /// `a || b` — lowest precedence, left-associative (v0.8).
+    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::OrOr)) {
+            let tok = self.next().unwrap().clone();
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                op: BinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+                line: tok.line,
+                column: tok.column,
+            };
+        }
+        Ok(left)
+    }
+
+    /// `a && b` — binds tighter than `||`, looser than comparison.
+    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_comparison()?;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::AndAnd)) {
+            let tok = self.next().unwrap().clone();
+            let right = self.parse_comparison()?;
+            left = Expr::Binary {
+                op: BinOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+                line: tok.line,
+                column: tok.column,
+            };
+        }
+        Ok(left)
     }
 
     /// `if cond { a } else { b }` as a value. `else` is required, and
@@ -953,6 +1061,18 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
+            TokenKind::Push => {
+                self.expect(&TokenKind::LParen, "'(' after 'push'")?;
+                let array = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "',' between the array and the value in push(...)")?;
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')' after the value in push(...)")?;
+                Ok(Expr::Push {
+                    array: Box::new(array),
+                    value: Box::new(value),
+                    line: tok.line, column: tok.column,
+                })
+            }
             TokenKind::Len => {
                 // The builtin `len(x)`. A keyword, so it is parsed
                 // here rather than as a call — it can never be a
@@ -970,7 +1090,7 @@ impl<'a> Parser<'a> {
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (v0.5 values: numbers, strings, true/false, variables, arrays '[...]', 'len(...)', '(...)', 'if ...')",
+                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', 'len(...)', 'push(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),

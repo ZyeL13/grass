@@ -1,0 +1,16 @@
+# Grass v0.8 — collections QoL: push, for, &&/||, break/continue.
+fn main() {
+    squares := []
+    i := 0
+    while i < 10 && len(squares) < 5 {
+        squares = push(squares, i * i)
+        i = i + 1
+    }
+    print(squares)
+    total := 0
+    for x in squares {
+        if x == 9 { continue }
+        total = total + x
+    }
+    print(total)
+}

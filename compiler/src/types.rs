@@ -117,6 +117,8 @@ pub enum HirBinOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 /// A typed value expression (HIR). Every variant knows its type, so
@@ -181,6 +183,8 @@ pub enum HirExpr {
     /// The builtin `len(x)` (v0.5): array length (a load) or string
     /// length (`strlen`). Always a number.
     Len { value: Box<HirExpr>, is_string: bool },
+    /// `push(a, v)` (v0.8): grown copy. `ty` is the array type.
+    Push { array: Box<HirExpr>, value: Box<HirExpr>, ty: IrType },
     /// An owned temporary (v0.6, inserted by the borrow analysis):
     /// a fresh array used in a borrowing position — `print([1, 2])`,
     /// `len([1, 2])`, an argument the callee only borrows. Lowering
@@ -212,6 +216,7 @@ impl HirExpr {
             HirExpr::ArrayLit { ty, .. } => ty.clone(),
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
+            HirExpr::Push { ty, .. } => ty.clone(),
             HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) => inner.ty(),
         }
     }
@@ -281,6 +286,17 @@ pub enum HirStmt {
     /// array and was stored somewhere owning: the ownership moved
     /// through the call, so the variable must not free it later).
     MoveNull { name: String },
+    /// `for x in a { ... }` (v0.8). `elem_ty` is the element type.
+    For {
+        var: String,
+        array: HirExpr,
+        elem_ty: IrType,
+        body: Vec<HirStmt>,
+    },
+    /// `break` (v0.8).
+    Break,
+    /// `continue` (v0.8).
+    Continue,
 }
 
 /// A function body (HIR): a block of statements (`main` only) or one
@@ -368,6 +384,7 @@ struct Checker<'a> {
     /// signature at generalization.
     eq_vars_by_fn: HashMap<String, Vec<(usize, String)>>,
     current_fn: Option<String>,
+    loop_depth: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -380,6 +397,7 @@ impl<'a> Checker<'a> {
             eq_checks: Vec::new(),
             eq_vars_by_fn: HashMap::new(),
             current_fn: None,
+            loop_depth: 0,
         }
     }
 
@@ -617,6 +635,8 @@ impl<'a> Checker<'a> {
                     BinOp::Le => HirBinOp::Le,
                     BinOp::Gt => HirBinOp::Gt,
                     BinOp::Ge => HirBinOp::Ge,
+                    BinOp::And => HirBinOp::And,
+                    BinOp::Or => HirBinOp::Or,
                 };
                 match op {
                     // Arithmetic needs numbers on both sides.
@@ -700,6 +720,28 @@ impl<'a> Checker<'a> {
                             }
                             _ => {}
                         }
+                        Ok((
+                            HirExpr::Bin {
+                                op: hir_op,
+                                left: Box::new(l),
+                                right: Box::new(r),
+                                ty: IrType::Bool,
+                            },
+                            Ty::Bool,
+                        ))
+                    }
+                    // Logical operators need booleans (v0.8).
+                    BinOp::And | BinOp::Or => {
+                        let ld = self.describe(&lt);
+                        let rd = self.describe(&rt);
+                        let msg = format!(
+                            "'{}' needs true/false on both sides (found {} and {})",
+                            op_str(*op),
+                            ld,
+                            rd
+                        );
+                        self.unify_or(&lt, &Ty::Bool, *line, *column, msg.clone())?;
+                        self.unify_or(&rt, &Ty::Bool, *line, *column, msg)?;
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
@@ -959,6 +1001,37 @@ impl<'a> Checker<'a> {
                     elem_ty,
                 ))
             }
+            Expr::Push { array, value, line, column } => {
+                let (hir_array, array_ty) = self.check_expr(array)?;
+                let (hir_value, value_ty) = self.check_expr(value)?;
+                let elem = self.fresh_var();
+                let ad = self.describe(&array_ty);
+                self.unify_or(
+                    &array_ty,
+                    &Ty::Array(Box::new(elem.clone())),
+                    *line,
+                    *column,
+                    format!("push(...) needs an array first (found {})", ad),
+                )?;
+                let ed = self.describe(&elem);
+                let vd = self.describe(&value_ty);
+                self.unify_or(
+                    &value_ty,
+                    &elem,
+                    *line,
+                    *column,
+                    format!("push(...) value is {} but the array holds {}", vd, ed),
+                )?;
+                let result_ty = Ty::Array(Box::new(elem));
+                Ok((
+                    HirExpr::Push {
+                        array: Box::new(hir_array),
+                        value: Box::new(hir_value),
+                        ty: self.ir_ty(&self.resolve(&result_ty)),
+                    },
+                    result_ty,
+                ))
+            }
             Expr::Len { value, line, column } => {
                 let (hir_value, ty) = self.check_expr(value)?;
                 let is_string = match self.resolve(&ty) {
@@ -1201,14 +1274,61 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("'while' needs a true/false condition (found {})", cd),
                 )?;
+                self.loop_depth += 1;
                 let mut body_hir = Vec::new();
                 for s in body {
                     body_hir.push(self.check_stmt(s)?);
                 }
+                self.loop_depth -= 1;
                 Ok(HirStmt::While {
                     cond: cond_hir,
                     body: body_hir,
                 })
+            }
+            Stmt::For { var, array, body, line, column } => {
+                if self.env.contains_key(var) {
+                    return Err(self.err(
+                        *line,
+                        *column,
+                        format!("'{}' is already declared (the 'for' variable needs a fresh name)", var),
+                    ));
+                }
+                let (array_hir, array_ty) = self.check_expr(array)?;
+                let elem = self.fresh_var();
+                let ad = self.describe(&array_ty);
+                self.unify_or(
+                    &array_ty,
+                    &Ty::Array(Box::new(elem.clone())),
+                    *line,
+                    *column,
+                    format!("'for' needs an array to walk (found {})", ad),
+                )?;
+                self.env.insert(var.clone(), (elem.clone(), false));
+                self.loop_depth += 1;
+                let mut body_hir = Vec::new();
+                for s in body {
+                    body_hir.push(self.check_stmt(s)?);
+                }
+                self.loop_depth -= 1;
+                let elem_ty = self.ir_ty(&self.resolve(&elem));
+                Ok(HirStmt::For {
+                    var: var.clone(),
+                    array: array_hir,
+                    elem_ty,
+                    body: body_hir,
+                })
+            }
+            Stmt::Break { line, column } => {
+                if self.loop_depth == 0 {
+                    return Err(self.err(*line, *column, "'break' outside a loop"));
+                }
+                Ok(HirStmt::Break)
+            }
+            Stmt::Continue { line, column } => {
+                if self.loop_depth == 0 {
+                    return Err(self.err(*line, *column, "'continue' outside a loop"));
+                }
+                Ok(HirStmt::Continue)
             }
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;
@@ -1332,6 +1452,8 @@ fn op_str(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
     }
 }
 
@@ -1351,6 +1473,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::ArrayLit { line, column, .. } => (*line, *column),
         Expr::Index { line, column, .. } => (*line, *column),
         Expr::Len { line, column, .. } => (*line, *column),
+        Expr::Push { line, column, .. } => (*line, *column),
     }
 }
 
@@ -1403,6 +1526,10 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_calls(index, out);
         }
         Expr::Len { value, .. } => collect_calls(value, out),
+        Expr::Push { array, value, .. } => {
+            collect_calls(array, out);
+            collect_calls(value, out);
+        }
         _ => {}
     }
 }

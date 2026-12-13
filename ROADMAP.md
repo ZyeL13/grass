@@ -19,9 +19,10 @@ Prinsip yang mengikat semua tahap:
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
 
-Status per 13 Des 2026 (v0.7 dialog interaktif selesai di repo;
-phone sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.7 menunggu
-zyel):
+Status per 13 Des 2026 (v0.8 collections QoL selesai di repo;
+phone jalan 0.7.0 sejak 13 Des 17:57 WIB, pull v0.8 menunggu zyel.
+Jalur ke v1.0.0 disetujui zyel 13 Des 18:02 WIB: v0.8 QoL →
+v0.9 fungsi blok+return → v0.10 diagnostik+fmt → v1.0.0 stabilisasi):
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -193,9 +194,13 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   policy. `grassc` tidak pernah prompt — keputusan dilaporkan
   sebagai JSON, Go CLI yang merender dialog. Strategi clone =
   salinan dangkal blok array (memcpy). Detail: BUILD-REPORT §18.
-- **Berikutnya — belum diputuskan.** Kandidat: `push`/`for` (QoL
-  collections), decision kinds tambahan, atau lanjut arc
-  JSON/HTTP/verifier yang diparkir.
+- **v0.8 — Collections QoL.** ✅ SELESAI 13 Des 2026 (144 tes).
+  `push(a, v)` fungsional (salinan tumbuh, exact-size, O(n^2)
+  dinyatakan), `for x in a`, `break`/`continue`, `&&`/`||`
+  short-circuit. Detail: BUILD-REPORT §19.
+- **Berikutnya (jalur v1.0.0, disetujui zyel):** v0.9 fungsi
+  block-bodied + `return`, v0.10 diagnostik snippet + `grass fmt`,
+  v1.0.0 audit + freeze grammar. Arc JSON/HTTP tetap diparkir.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).
