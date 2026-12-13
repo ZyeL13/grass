@@ -25,18 +25,18 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.0.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0.6)\n\
+        "grassc {VERSION} — Grass compiler core (v1.0)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         v0.6 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):\n\
+         grammar (untyped functions, let/mut, arrays, push/for, block functions):\n\
          \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
          \x20 fn main() {{\n\
          \x20     x := 40 + 2            // declare mutable (64-bit integer)\n\
@@ -111,7 +111,18 @@ fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
     let mut policy = borrow::Policy::default();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(_) => return Ok(policy), // no policy file: no policy
+        // Missing file = no policy. Unreadable (directory,
+        // permission) is an error: a policy the user believes is
+        // active must not silently vanish (audit SEC-5-4).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(policy),
+        Err(e) => {
+            return Err(vec![Diagnostic::new(
+                &display,
+                1,
+                1,
+                format!("cannot read policy file: {}", e),
+            )])
+        }
     };
     for (i, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -128,6 +139,11 @@ fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
         let value = value.trim().trim_matches('"');
         match key.trim() {
             "ambiguous-ownership" => {
+                if policy.ambiguous_ownership.is_some() {
+                    return Err(err(
+                        "duplicate policy key 'ambiguous-ownership' (keep one line)".to_string(),
+                    ));
+                }
                 policy.ambiguous_ownership = Some(match value {
                     "leak" => borrow::Strategy::Leak,
                     "clone" => borrow::Strategy::Clone,
@@ -1742,5 +1758,47 @@ mod tests {
     fn return_in_main_errors() {
         let diags = compile_error("return-main", "fn main() { return 1 }\n");
         assert!(diags[0].message.contains("block-bodied"), "{}", diags[0].message);
+    }
+
+    // ---- audit round 5 (v1.0.1) ----
+
+    #[test]
+    fn audit5_sec1_return_aliasing_call() {
+        let (stdout, code) = compile_and_run(
+            "audit5-sec1",
+            "fn id(a) => a\nfn f() { x := [1, 2]; return id(x) }\nfn main() { r := f(); c := [777, 777]; print(r); print(c) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1, 2]\n[777, 777]\n");
+    }
+
+    #[test]
+    fn audit5_hb_borrowed_variable_move() {
+        let (stdout, code) = compile_and_run(
+            "audit5-hb",
+            "fn main() {\n    m := [[1], [2]]\n    row := m[0]\n    b := row\n    b = [9]\n    print(m[0])\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n");
+    }
+
+    #[test]
+    fn audit5_pick_polymorphic_no_clone_crash() {
+        let (stdout, code) = compile_and_run(
+            "audit5-pick",
+            "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(1 > 2, 5, [7])) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "7\n");
+    }
+
+    #[test]
+    fn audit5_for_variable_reusable() {
+        let (stdout, code) = compile_and_run(
+            "audit5-for-reuse",
+            "fn main() { for x in [1, 2] { print(x) } for x in [3] { print(x) } }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "1\n2\n3\n");
     }
 }

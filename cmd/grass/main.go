@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -258,13 +258,30 @@ func printDiagnostics(diags []diagnostic) {
 					if col < 1 {
 						col = 1
 					}
-					fmt.Fprintf(os.Stderr, "  %s^\n", strings.Repeat(" ", col-1))
+					fmt.Fprintf(os.Stderr, "  %s^\n", strings.Repeat(" ", caretOffset(text, col)))
 				}
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "%s: error: %s\n", d.File, d.Message)
 		}
 	}
+}
+
+// caretOffset counts display cells before column col, expanding
+// tabs to 4 (audit I-A).
+func caretOffset(text string, col int) int {
+	n := 0
+	for i, r := range []rune(text) {
+		if i >= col-1 {
+			break
+		}
+		if r == '\t' {
+			n += 4
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // formatGrass is the v0.10 formatter: reindent by brace depth
@@ -346,6 +363,10 @@ func cmdFmt(args []string) int {
 		fmt.Fprint(os.Stderr, "usage: grass fmt [--check] <file.grass>\n")
 		return 2
 	}
+	if info, err := os.Lstat(files[0]); err == nil && info.Mode()&os.ModeSymlink != 0 && !check {
+		fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", files[0])
+		return 1
+	}
 	src, err := os.ReadFile(files[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
@@ -380,16 +401,29 @@ func compile(input, output, mode string) bool {
 		diags, decisions := runGrassc(input, output, mode, policyPath)
 		if diags != nil {
 			printDiagnostics(diags)
+			if attempt == 1 {
+				// The recorded answer (e.g. reject) failed the
+				// recompile: do not leave attempt 0's binary,
+				// built with the rejected strategy, at the
+				// output path (audit L-C).
+				os.Remove(output)
+			}
 			return false
 		}
 		undecided := false
+		answered := false
 		for _, d := range decisions {
 			if d.Chosen == nil {
 				undecided = true
 				if mode == "interactive" && attempt == 0 {
 					if askAmbiguousOwnership(input, d, policyPath) {
+						answered = true
 						break // recompile with the recorded policy
 					}
+					// No answer (EOF/invalid): attempt 0 already
+					// built with the safe default; do not compile
+					// a second identical time (audit L-H).
+					return true
 				}
 			} else if d.Source == "auto" {
 				fmt.Fprintf(os.Stderr,
@@ -403,7 +437,7 @@ func compile(input, output, mode string) bool {
 		// Interactive with a recorded answer: recompile so the
 		// chosen strategy is what actually gets built. Without an
 		// answer the first compile already used the safe default.
-		if mode != "interactive" {
+		if mode != "interactive" || !answered {
 			return true
 		}
 	}

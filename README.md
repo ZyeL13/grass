@@ -1,4 +1,4 @@
-# Grass v1.0.0 — Memory safe. Developer sane. Touch grass.
+# Grass v1.0.1 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -102,7 +102,7 @@ fn main() {
 ```
 
 v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (149 automated tests), and known limits are
+what exists is tested (153 automated tests), and known limits are
 leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
 is a whole program in the language. 1.x candidates: RC fallback,
 maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
@@ -176,14 +176,12 @@ Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
 Anything else is a clean diagnostic, not a crash. Deliberate v1.0
 limits (each with a diagnostic, never a silent miscompile): no
-no string or array comparison, no string
-indexing, no chained
-comparisons (`a < b < c`), no type annotations, no block-bodied
-functions (only `main` has a block), division or remainder by zero
-traps at runtime, integer overflow wraps silently, nested array elements are not freed yet. Type and
-ownership errors point at the
-exact line *and* column; the message always names the variable or
-operator involved.
+string or array comparison, no string indexing, no chained
+comparisons (`a < b < c`), no type annotations, division or
+remainder by zero traps at runtime, integer overflow wraps
+silently, nested array elements are not freed yet. Type and
+ownership errors point at the exact line *and* column; the message
+always names the variable or operator involved.
 
 ## Architecture
 
@@ -293,8 +291,8 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 - RC fallback, user-facing `clone()`, freeing nested array elements
 - More decision kinds (v0.7 asks about ambiguous ownership only)
 - Package manager, modules, imports
-- LSP / formatter / `grass test`
-- Type annotations, block-bodied functions, custom types, `&&`/`||`,
+- LSP / `grass test`
+- Type annotations, custom types,
   string/array comparison, string indexing, maps,
   `main:` as an entry point (`fn main()` stays)
 - LLVM backend, codegen optimisations (Cranelift `opt_level = none` on purpose; the compiler's own Cargo release profile is `opt-level = 2`)
@@ -373,7 +371,7 @@ grass/
 ./scripts/test.sh
 ```
 
-149 automated tests (135 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+153 automated tests (139 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

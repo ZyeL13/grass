@@ -1315,6 +1315,9 @@ impl<'a> Checker<'a> {
                     body_hir.push(self.check_stmt(s)?);
                 }
                 self.loop_depth -= 1;
+                // Loop variable is scoped to the loop (audit L-A):
+                // the name is free again afterwards.
+                self.env.remove(var);
                 let elem_ty = self.ir_ty(&self.resolve(&elem));
                 Ok(HirStmt::For {
                     var: var.clone(),

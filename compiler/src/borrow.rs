@@ -551,7 +551,8 @@ impl<'a> Analyzer<'a> {
                     if let Some(usage) = &mut self.usage {
                         let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
                         *entry = join_usage(*entry, Usage::Consumed);
-                    } else if !self.pending_nulls.contains(name) {
+                    }
+                    if !self.pending_nulls.contains(name) {
                         self.pending_nulls.push(name.clone());
                     }
                 }
@@ -583,8 +584,15 @@ impl<'a> Analyzer<'a> {
             } => {
                 self.check_usable(name, *line, *column, state);
                 let is_array = state.get(name).map(|v| v.is_array).unwrap_or(false);
+                // Audit H-B: a borrowed variable does not own its
+                // array; reading it yields Borrowed provenance, never
+                // a move into full ownership.
+                let borrowed = state
+                    .get(name)
+                    .map(|v| v.own == Own::Borrowed)
+                    .unwrap_or(false);
                 let mut mv = false;
-                if is_array && pos == Pos::Owning {
+                if is_array && !borrowed && pos == Pos::Owning {
                     // A move: lowering loads the pointer and nulls
                     // the slot, so the end-of-main drop frees
                     // nothing and the new owner frees it once.
@@ -594,10 +602,23 @@ impl<'a> Analyzer<'a> {
                         v.moved_to = Some(target.to_string());
                     }
                 }
-                let prov = if is_array {
-                    Prov::Var(name.clone())
-                } else {
+                let prov = if !is_array {
                     Prov::NonArray
+                } else if borrowed {
+                    let sources = state
+                        .get(name)
+                        .map(|v| v.borrowed_from.clone())
+                        .unwrap_or_default();
+                    if sources.is_empty() {
+                        // Exact alias of a parameter: consuming it
+                        // transfers ownership (usage Consumed), so
+                        // `b := a; return b` is sound and leak-free.
+                        Prov::AliasVars(vec![name.clone()])
+                    } else {
+                        Prov::Borrowed(sources)
+                    }
+                } else {
+                    Prov::Var(name.clone())
                 };
                 (
                     HirExpr::Var {
@@ -658,7 +679,7 @@ impl<'a> Analyzer<'a> {
                 // value is stored. Leak, clone, or reject — policy
                 // decides, auto leaks and reports, interactive
                 // asks, strict refuses.
-                let ambiguous = pos == Pos::Owning
+                let ambiguous = matches!(pos, Pos::Owning | Pos::ReturnedArg)
                     && ((matches!(then_prov, Prov::Borrowed(_))
                         && matches!(
                             else_prov,
@@ -704,6 +725,26 @@ impl<'a> Analyzer<'a> {
                             source,
                         });
                     }
+                    // Audit SEC-5-2: cloning a value whose type is
+                    // not proven to be an array (polymorphic body
+                    // instantiated at Int/Str) would read a length
+                    // out of a non-pointer. Clone only proven
+                    // arrays; otherwise leak (safe).
+                    fn concrete_array(ty: &crate::types::IrType) -> bool {
+                        match ty {
+                            crate::types::IrType::Array(elem) => match &**elem {
+                                crate::types::IrType::Unknown => false,
+                                crate::types::IrType::Array(_) => concrete_array(elem),
+                                _ => true,
+                            },
+                            _ => false,
+                        }
+                    }
+                    let strategy = if strategy == Strategy::Clone && !concrete_array(ty) {
+                        Strategy::Leak
+                    } else {
+                        strategy
+                    };
                     match strategy {
                         Strategy::Clone => {
                             if matches!(then_prov, Prov::Borrowed(_)) {
@@ -967,9 +1008,11 @@ impl<'a> Analyzer<'a> {
     /// `name` must leak its old array: freeing it could dangle the
     /// borrower.
     fn has_borrower(state: &State, name: &str) -> bool {
+    // Dead variables (init = false, e.g. a finished for-loop
+    // variable) do not suppress drops (audit L-B).
         state
             .values()
-            .any(|v| v.borrowed_from.iter().any(|s| s == name))
+            .any(|v| v.init && v.borrowed_from.iter().any(|s| s == name))
     }
 
     /// Analyse a statement list, threading the state through.
@@ -1272,19 +1315,28 @@ impl<'a> Analyzer<'a> {
             HirStmt::Return { value, .. } => {
                 let (value, prov) = self.expr(value, Pos::Owning, state, "the caller");
                 self.consume_prov(&prov, state, "the caller");
-                self.return_provs.push(prov);
+                self.return_provs.push(prov.clone());
                 // Owned locals drop at the return, AFTER the value
                 // is evaluated (lowering stores it first): dropping
                 // first would free the very array being returned.
+                // Audit SEC-5-1: never drop a variable the return
+                // value aliases (return id(x)); ownership transfers
+                // to the caller instead.
+                let aliased: Vec<String> = match &prov {
+                    Prov::Var(name) => vec![name.clone()],
+                    Prov::AliasVars(vars) => vars.clone(),
+                    _ => Vec::new(),
+                };
                 let drops: Vec<String> = self
                     .decl_order
                     .iter()
                     .rev()
                     .filter(|name| {
-                        state
-                            .get(*name)
-                            .map(|v| v.is_array && v.own == Own::Owned)
-                            .unwrap_or(false)
+                        !aliased.contains(name)
+                            && state
+                                .get(*name)
+                                .map(|v| v.is_array && v.own == Own::Owned)
+                                .unwrap_or(false)
                     })
                     .cloned()
                     .collect();
@@ -1344,23 +1396,26 @@ impl<'a> Analyzer<'a> {
         };
         let usage_map = self.usage.take().unwrap_or_default();
         self.pending_nulls.clear();
+        // Audit M-A/SEC-5-1: returning an owned local transfers
+        // ownership to the caller (Fresh), it does not leak as
+        // Borrowed. Borrowed-from-parameter aliases that parameter.
         let ret = match &prov {
             Prov::NonArray => RetProv::NonArray,
             Prov::Fresh => RetProv::Fresh,
             Prov::Borrowed(_) => RetProv::Borrowed,
             Prov::Var(name) => match func.params.iter().position(|p| p == name) {
                 Some(i) => RetProv::AliasParams(vec![i]),
-                None => RetProv::Borrowed,
+                None => RetProv::Fresh,
             },
             Prov::AliasVars(vars) => {
                 let idxs: Vec<usize> = vars
                     .iter()
                     .filter_map(|v| func.params.iter().position(|p| p == v))
                     .collect();
-                if idxs.is_empty() {
-                    RetProv::Borrowed
-                } else {
+                if idxs.len() == vars.len() && !idxs.is_empty() {
                     RetProv::AliasParams(idxs)
+                } else {
+                    RetProv::Fresh
                 }
             }
         };

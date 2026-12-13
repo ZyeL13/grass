@@ -1251,3 +1251,25 @@ correctly makes the caller's variable use-after-move. No new
 soundness issue found; known limits remain documented leaks.
 149 tests. 1.x candidates unchanged: RC, maps, package manager,
 LSP, LLVM, JSON/HTTP arc.
+
+Fresh-clone verification (v1.0.0): cloned GitHub main 8d48b9c,
+./scripts/test.sh exit 0 (grassc v1.0.0 release build 3m 56s in
+clone, Go tests ok, "== All tests passed =="). Clone removed.
+v0.8 fresh clone (58f5838) also passed earlier the same evening.
+
+## 23. v1.0.1 — Audit round-5 fix (13 Dec 2026)
+
+Round-5 audit verdict REJECT, three HIGHs execution-confirmed by
+the reviewer and re-confirmed here before fixing. Fixes:
+SEC-5-1 return drops exclude aliased variables + owned-local
+return is Fresh in the summary (also fixes M-A leak, incl. sieve);
+SEC-5-2 clone only for proven concrete arrays, and the deeper
+cause — borrowed-variable reads now carry Borrowed provenance
+(H-B), exact parameter aliases transfer ownership via AliasVars,
+so the polymorphic pick shape neither clones nor frees a number;
+H-B borrowed reads never move into full ownership. Lows: fmt
+refuses symlinks, unreadable/duplicate policy errors, for-variable
+scope, dead borrowers no longer suppress drops, interactive
+reject removes attempt-0 binary, dialog fires for returned-arg
+ambiguity, EOF answer compiles once, caret tab expansion, stale
+docs/help labels. 153 tests (139 Rust + 14 Go, 4 new regressions).
