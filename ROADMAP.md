@@ -205,7 +205,11 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
 - **v0.10 — Diagnostik + formatter.** ✅ SELESAI 13 Des 2026
   (149 tes). Error menampilkan baris sumber + caret; `grass fmt`
   [--check] reindent per kedalaman kurung. Detail: BUILD-REPORT §21.
-- **Berikutnya:** v1.0.0 audit + freeze grammar.
+- **v1.0.0 — Stabilisasi.** ✅ SELESAI 13 Des 2026. Grammar
+  dibekukan, contoh program utuh `examples/sieve.grass`, audit
+  adversarial internal (for+push borrower, block-fn move) lolos.
+  Detail: BUILD-REPORT §22. Berikutnya 1.x: RC, maps, package
+  manager, LSP, LLVM, arc JSON/HTTP — semua menunggu keputusan zyel.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

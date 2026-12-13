@@ -1239,3 +1239,15 @@ Usage header no longer says v0.6.
 Verified: 149 tests (135 Rust + 14 Go, 1 new formatter test
 including brace-in-string), snippet + fmt + fmt --check exercised
 by hand. Grammar unchanged from v0.9.
+
+## 22. v1.0.0 — Stabilization (13 Dec 2026)
+
+Grammar frozen as documented in README. Whole-program proof:
+`examples/sieve.grass` (sieve to 50: 15 primes, sum 328) using
+block functions, push, for, &&/||, index assignment. Internal
+adversarial audit probes: for-loop borrower across `m = push(m,..)`
+stays valid; block-function parameter move (`b := a; return b`)
+correctly makes the caller's variable use-after-move. No new
+soundness issue found; known limits remain documented leaks.
+149 tests. 1.x candidates unchanged: RC, maps, package manager,
+LSP, LLVM, JSON/HTTP arc.

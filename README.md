@@ -1,4 +1,4 @@
-# Grass v0.10.0 — Diagnostics & Formatter
+# Grass v1.0.0 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -101,6 +101,12 @@ fn main() {
 }
 ```
 
+v1.0.0 is the stability promise: the grammar above is frozen,
+what exists is tested (149 automated tests), and known limits are
+leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
+is a whole program in the language. 1.x candidates: RC fallback,
+maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
+
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
 brace depth (4 spaces), trims trailing space, collapses blank
@@ -133,7 +139,7 @@ until a policy exists. The compiler core (`grassc`) never prompts:
 it reports decisions as JSON and the Go CLI renders the dialogue —
 see `examples/dialog.grass`.
 
-The v0.10 grammar is exactly this shape:
+The v1.0 grammar is frozen as exactly this shape:
 
 ```text
 program     := fn_def+
@@ -168,7 +174,7 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.10
+Anything else is a clean diagnostic, not a crash. Deliberate v1.0
 limits (each with a diagnostic, never a silent miscompile): no
 no string or array comparison, no string
 indexing, no chained
@@ -282,7 +288,7 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.10
+## What is deliberately NOT in v1.0 (1.x candidates)
 
 - RC fallback, user-facing `clone()`, freeing nested array elements
 - More decision kinds (v0.7 asks about ambiguous ownership only)
@@ -338,6 +344,7 @@ grass/
 ├── examples/dialog.grass  the v0.7 proof program (asks before it assumes)
 ├── examples/collections.grass  the v0.8 proof program (push/for/logic)
 ├── examples/blockfn.grass  the v0.9 proof program (block functions)
+├── examples/sieve.grass  the v1.0 proof program (sieve + stats)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod

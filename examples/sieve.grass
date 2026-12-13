@@ -1,0 +1,41 @@
+# Grass v1.0 proof program: sieve of Eratosthenes + stats,
+# using block functions, push, for, break/continue, &&/||.
+fn primes_up_to(n) {
+    flags := []
+    i := 0
+    while i <= n {
+        flags = push(flags, true)
+        i = i + 1
+    }
+    p := 2
+    while p * p <= n {
+        if flags[p] {
+            j := p * p
+            while j <= n {
+                flags[j] = false
+                j = j + p
+            }
+        }
+        p = p + 1
+    }
+    result := []
+    k := 2
+    while k <= n {
+        if flags[k] { result = push(result, k) }
+        k = k + 1
+    }
+    return result
+}
+
+fn sum(a) {
+    total := 0
+    for x in a { total = total + x }
+    return total
+}
+
+fn main() {
+    primes := primes_up_to(50)
+    print(primes)
+    print(len(primes))
+    print(sum(primes))
+}

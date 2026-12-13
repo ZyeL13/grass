@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.10.0";
+const VERSION: &str = "1.0.0";
 
 fn usage() -> String {
     format!(
