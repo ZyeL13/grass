@@ -9,29 +9,40 @@
 //! name resolution, inference, and mutability live here; slots and
 //! control-flow lowering live there.
 //!
-//! v0.4 types: still just 64-bit integers, strings, and booleans —
-//! but functions have NO type annotations, so their parameter and
-//! return types are INFERRED by unification. Each parameter starts as
-//! a fresh type variable; the body and the call sites constrain it
-//! (e.g. `x * x` forces `x` to be a number, `f(42)` forces `f`'s
-//! parameter to be a number). A variable that nothing constrains
-//! stays `Unknown` and accepts any type — that is the honest price of
-//! untyped functions, and it is documented, not hidden: where a type
-//! genuinely cannot be determined (today only: printing a value
-//! whose type nothing pinned down), the compiler says so instead of
-//! guessing.
+//! Types: 64-bit integers, strings, booleans, and (v0.5) arrays of
+//! any of those, nested. Functions have NO type annotations, so
+//! their parameter and return types are INFERRED by unification
+//! (Hindley-Milner style): each parameter starts as a fresh type
+//! variable; the body constrains it (`x * x` forces `x` to be a
+//! number, `a[0]` forces `a` to be an array). Functions are checked
+//! callees-first, in mutually-recursive groups: after a group is
+//! checked, the variables nothing pinned down are GENERALIZED, and
+//! every later call INSTANTIATES them with fresh copies — so
+//! `fn id(x) => x` and `fn first(a) => a[0]` work at a different
+//! type on every call, while a parameter the body pinned down must
+//! match at every call site (`square("a")` is refused). Checking
+//! callees first is also what makes inference sound: before v0.5,
+//! bodies were checked in definition order and a call to a
+//! not-yet-checked function did not constrain the caller's
+//! variables, so `fn f(x) => g(x)` + `fn g(y) => y * 2` accepted
+//! `f("hi")` and printed a string pointer times two. With arrays
+//! that hole would have been a segfault (`a[0]` on a number), so
+//! v0.5 closes it. A variable that nothing constrains stays
+//! `Unknown` and accepts any type — the honest price of untyped
+//! functions, documented, not hidden: where a type genuinely cannot
+//! be determined (printing a value whose type nothing pinned down),
+//! the compiler says so instead of guessing.
 //!
 //! Variables are immutable by default (v0.4): `let x = ...` declares
-//! a variable that cannot be assigned to afterwards. `let mut x = ...`
+//! a variable that cannot be assigned to afterwards — including its
+//! elements, if it holds an array (v0.5). `let mut x = ...`
 //! declares a mutable one, and `x := ...` is the shorthand for it
 //! (option A, decided 10 Dec 2026). Assigning to an immutable
 //! variable is a compile error, reported at the assignment's exact
 //! line and column.
 //!
-//! Diagnostics point at the exact token (v0.4): every AST node
-//! carries `line` and `column`, and every error here uses both —
-//! fixing the v0.2/v0.3 limitation where type errors always pointed
-//! at column 1.
+//! Diagnostics point at the exact token: every AST node carries
+//! `line` and `column`, and every error here uses both.
 
 use std::collections::HashMap;
 
@@ -39,11 +50,15 @@ use crate::ast::{BinOp, Expr, FnBody, FnDef, Program, Stmt, UnaryOp};
 use crate::diag::Diagnostic;
 
 /// A value type, shared by the HIR, the IR, and codegen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrType {
     Int,
     Str,
     Bool,
+    /// An array of the element type (v0.5). At runtime an array is a
+    /// heap pointer; the element type is what codegen needs to print
+    /// the elements.
+    Array(Box<IrType>),
     /// The type could not be pinned down by inference. Compatible
     /// with everything in checks; codegen never has to print one
     /// (the checker rejects printing an unknown-typed value).
@@ -51,25 +66,39 @@ pub enum IrType {
 }
 
 impl IrType {
-    fn describe(self) -> &'static str {
+    /// How the type is named in an error message, with an article:
+    /// "a number", "an array of strings".
+    fn describe(&self) -> String {
         match self {
-            IrType::Int => "a number",
-            IrType::Str => "a string",
-            IrType::Bool => "true/false",
-            IrType::Unknown => "a value of unknown type",
+            IrType::Int => "a number".to_string(),
+            IrType::Str => "a string".to_string(),
+            IrType::Bool => "true/false".to_string(),
+            IrType::Array(elem) => format!("an array of {}", elem.describe_plural()),
+            IrType::Unknown => "a value of unknown type".to_string(),
+        }
+    }
+
+    fn describe_plural(&self) -> String {
+        match self {
+            IrType::Int => "numbers".to_string(),
+            IrType::Str => "strings".to_string(),
+            IrType::Bool => "true/false values".to_string(),
+            IrType::Array(elem) => format!("arrays of {}", elem.describe_plural()),
+            IrType::Unknown => "values of unknown type".to_string(),
         }
     }
 }
 
-/// A type in the checker: a concrete type, a unification variable,
-/// or Unknown (a type nothing constrained — compatible with
-/// everything, and it never binds a variable, so later information
-/// is never lost to it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A type in the checker: a concrete type, an array of a checker
+/// type, a unification variable, or Unknown (a type nothing
+/// constrained — compatible with everything, and it never binds a
+/// variable, so later information is never lost to it).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Ty {
     Int,
     Str,
     Bool,
+    Array(Box<Ty>),
     Unknown,
     Var(usize),
 }
@@ -92,9 +121,9 @@ pub enum HirBinOp {
 
 /// A typed value expression (HIR). Every variant knows its type, so
 /// lowering never has to guess whether a value is a number, a string
-/// pointer, or a boolean — it reads the type off the expression.
-/// Unlike `IrExpr`, variables are still named here, not slotted:
-/// slot assignment is lowering's job (`ir.rs`).
+/// pointer, a boolean, or an array pointer — it reads the type off
+/// the expression. Unlike `IrExpr`, variables are still named here,
+/// not slotted: slot assignment is lowering's job (`ir.rs`).
 #[derive(Debug, Clone)]
 pub enum HirExpr {
     Int(i64),
@@ -125,6 +154,19 @@ pub enum HirExpr {
         args: Vec<HirExpr>,
         ty: IrType,
     },
+    /// An array literal `[1, 2, 3]` (v0.5). `ty` is the array type;
+    /// lowering/codegen allocate it on the heap.
+    ArrayLit { elems: Vec<HirExpr>, ty: IrType },
+    /// Indexing `a[i]` (v0.5). `ty` is the element type. The bounds
+    /// check is emitted by codegen, at runtime.
+    Index {
+        array: Box<HirExpr>,
+        index: Box<HirExpr>,
+        ty: IrType,
+    },
+    /// The builtin `len(x)` (v0.5): array length (a load) or string
+    /// length (`strlen`). Always a number.
+    Len { value: Box<HirExpr>, is_string: bool },
 }
 
 impl HirExpr {
@@ -135,11 +177,14 @@ impl HirExpr {
             HirExpr::Int(_) => IrType::Int,
             HirExpr::Str(_) => IrType::Str,
             HirExpr::Bool(_) => IrType::Bool,
-            HirExpr::Var { ty, .. } => *ty,
+            HirExpr::Var { ty, .. } => ty.clone(),
             HirExpr::Neg(_) => IrType::Int,
-            HirExpr::Bin { ty, .. } => *ty,
-            HirExpr::If { ty, .. } => *ty,
-            HirExpr::Call { ty, .. } => *ty,
+            HirExpr::Bin { ty, .. } => ty.clone(),
+            HirExpr::If { ty, .. } => ty.clone(),
+            HirExpr::Call { ty, .. } => ty.clone(),
+            HirExpr::ArrayLit { ty, .. } => ty.clone(),
+            HirExpr::Index { ty, .. } => ty.clone(),
+            HirExpr::Len { .. } => IrType::Int,
         }
     }
 }
@@ -150,8 +195,8 @@ pub enum HirStmt {
     /// Declares a variable. `mutable` is true for `x := ...` and
     /// `let mut x = ...`, false for `let x = ...`. Lowering does not
     /// read it (slots do not care), but it is kept so later passes
-    /// can — v0.5's borrow analysis will need to know which locals
-    /// may change.
+    /// can — the borrow analysis will need to know which locals may
+    /// change.
     Decl {
         name: String,
         value: HirExpr,
@@ -161,6 +206,15 @@ pub enum HirStmt {
     /// `x = <expr>` — assigns to a variable declared earlier. The
     /// checker proves the variable exists and is mutable.
     Assign { name: String, value: HirExpr },
+    /// `a[i] = <expr>` — assigns to an array element (v0.5). The
+    /// checker proves the variable exists, is a mutable array, the
+    /// index is a number, and the value matches the element type.
+    /// The bounds check is emitted by codegen, at runtime.
+    IndexAssign {
+        name: String,
+        index: HirExpr,
+        value: HirExpr,
+    },
     /// `if cond { ... } else { ... }`. An empty `else_body` means
     /// there was no `else`.
     If {
@@ -170,7 +224,8 @@ pub enum HirStmt {
     },
     /// `while cond { ... }`.
     While { cond: HirExpr, body: Vec<HirStmt> },
-    /// `print(<expr>)` — any value: a string, a number, or true/false.
+    /// `print(<expr>)` — a string, a number, true/false, or an array
+    /// of those.
     Print { value: HirExpr },
 }
 
@@ -200,11 +255,32 @@ pub struct HirModule {
 
 /// A function's inferred signature: one type variable per parameter
 /// plus one for the return value. The variables are bound by
-/// unification as the bodies and call sites are checked.
+/// unification as the bodies are checked. After the function's
+/// mutually-recursive group is checked, the still-unbound variables
+/// are `quantified` (generalized): every later call instantiates
+/// them with fresh copies, which is what makes `id` and `first`
+/// work at a different type on every call.
 #[derive(Debug, Clone)]
 struct FnSig {
     params: Vec<Ty>,
     ret: Ty,
+    /// Type variables to freshen at each call site. Empty until the
+    /// function is generalized.
+    quantified: Vec<usize>,
+    /// True once the function's group has been checked and
+    /// generalized. Calls before that (inside the group) unify with
+    /// the signature directly, so constraints flow both ways.
+    generalized: bool,
+}
+
+/// Why unification failed.
+enum UnifyFail {
+    /// Two different concrete types.
+    Conflict,
+    /// Binding a variable to a type containing itself
+    /// (`fn f(a) => f([a])` would need `a` to be an array of `a`,
+    /// forever).
+    Infinite,
 }
 
 /// The typechecker. One instance per program.
@@ -213,8 +289,8 @@ struct FnSig {
 struct Checker<'a> {
     file: &'a str,
     /// Type-variable bindings: `None` is an unbound variable,
-    /// `Some(ty)` is what it unified to (which may itself be a
-    /// variable — `resolve` follows the chain).
+    /// `Some(ty)` is what it unified to (which may itself contain
+    /// variables — `resolve` follows them).
     vars: Vec<Option<Ty>>,
     /// Every function except `main`, by name.
     sigs: HashMap<String, FnSig>,
@@ -245,64 +321,141 @@ impl<'a> Checker<'a> {
         Ty::Var(self.vars.len() - 1)
     }
 
-    /// Follow a type variable's bindings to what it actually is.
-    /// An unbound variable stays a variable; anything else resolves
-    /// to itself.
-    fn resolve(&self, mut ty: Ty) -> Ty {
-        while let Ty::Var(i) = ty {
-            match self.vars.get(i).and_then(|b| *b) {
-                Some(t) => ty = t,
-                None => break,
-            }
+    /// Follow a type's variable bindings to what it actually is,
+    /// recursing into arrays: a variable bound to `Array(Var)` whose
+    /// element later binds to `Int` resolves to `Array(Int)`. An
+    /// unbound variable stays a variable.
+    fn resolve(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Var(i) => match self.vars.get(*i).and_then(|b| b.as_ref()) {
+                Some(t) => self.resolve(t),
+                None => Ty::Var(*i),
+            },
+            Ty::Array(elem) => Ty::Array(Box::new(self.resolve(elem))),
+            t => t.clone(),
         }
-        ty
     }
 
     /// The concrete IR type for a checker type, for the HIR nodes.
     /// An unbound variable (or Unknown) becomes `Unknown`.
-    fn ir_ty(&self, ty: Ty) -> IrType {
+    fn ir_ty(&self, ty: &Ty) -> IrType {
         match self.resolve(ty) {
             Ty::Int => IrType::Int,
             Ty::Str => IrType::Str,
             Ty::Bool => IrType::Bool,
+            Ty::Array(elem) => IrType::Array(Box::new(self.ir_ty(&elem))),
             Ty::Unknown | Ty::Var(_) => IrType::Unknown,
         }
     }
 
-    fn describe(&self, ty: Ty) -> &'static str {
+    fn describe(&self, ty: &Ty) -> String {
         self.ir_ty(ty).describe()
+    }
+
+    /// Does `ty` contain the variable `var` (after resolving)? The
+    /// occurs check: binding `var` to a type containing itself
+    /// would need an infinite type.
+    fn occurs(&self, var: usize, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Var(v) => v == var,
+            Ty::Array(elem) => self.occurs(var, &elem),
+            _ => false,
+        }
     }
 
     /// Unify two types, binding variables as needed. `Unknown` is
     /// compatible with everything but never binds a variable — an
     /// unknown value carries no information, so it must not erase
-    /// information a later unification would provide. Returns `Err`
-    /// on a genuine conflict (two different concrete types).
-    fn try_unify(&mut self, a: Ty, b: Ty) -> Result<(), ()> {
+    /// information a later unification would provide.
+    fn try_unify(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyFail> {
         let a = self.resolve(a);
         let b = self.resolve(b);
-        match (a, b) {
+        match (&a, &b) {
             (x, y) if x == y => Ok(()),
-            (Ty::Var(i), t) | (t, Ty::Var(i)) if t != Ty::Unknown => {
-                self.vars[i] = Some(t);
+            (Ty::Array(x), Ty::Array(y)) => self.try_unify(x, y),
+            (Ty::Var(i), t) | (t, Ty::Var(i)) if *t != Ty::Unknown => {
+                if self.occurs(*i, t) {
+                    return Err(UnifyFail::Infinite);
+                }
+                self.vars[*i] = Some(t.clone());
                 Ok(())
             }
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(()),
-            _ => Err(()),
+            _ => Err(UnifyFail::Conflict),
         }
     }
 
-    /// `try_unify`, with the caller's message on conflict.
+    /// `try_unify`, with the caller's message on conflict. An
+    /// infinite type gets its own message, because the caller's
+    /// "expects X but found Y" would not explain it.
     fn unify_or(
         &mut self,
-        a: Ty,
-        b: Ty,
+        a: &Ty,
+        b: &Ty,
         line: usize,
         column: usize,
         msg: String,
     ) -> Result<(), Diagnostic> {
-        self.try_unify(a, b)
-            .map_err(|_| self.err(line, column, msg))
+        match self.try_unify(a, b) {
+            Ok(()) => Ok(()),
+            Err(UnifyFail::Conflict) => Err(self.err(line, column, msg)),
+            Err(UnifyFail::Infinite) => Err(self.err(
+                line,
+                column,
+                "this would need an infinite type: a value cannot be an array of itself (check the recursive call)",
+            )),
+        }
+    }
+
+    /// Replace quantified variables with fresh copies (instantiation
+    /// at a call site). Bound variables resolve first, so a
+    /// parameter the body pinned to `Array(Var)` instantiates to
+    /// `Array(fresh)` when the element variable is quantified.
+    fn substitute(&self, ty: &Ty, map: &HashMap<usize, Ty>) -> Ty {
+        match self.resolve(ty) {
+            Ty::Var(v) => map.get(&v).cloned().unwrap_or(Ty::Var(v)),
+            Ty::Array(elem) => Ty::Array(Box::new(self.substitute(&elem, map))),
+            t => t,
+        }
+    }
+
+    /// Instantiate a generalized signature for one call: every
+    /// quantified variable gets a fresh copy, so this call's types
+    /// are independent of every other call's.
+    fn instantiate(&mut self, sig: &FnSig) -> (Vec<Ty>, Ty) {
+        let mut map: HashMap<usize, Ty> = HashMap::new();
+        for v in &sig.quantified {
+            let fresh = self.fresh_var();
+            map.insert(*v, fresh);
+        }
+        let params = sig
+            .params
+            .iter()
+            .map(|p| self.substitute(p, &map))
+            .collect();
+        let ret = self.substitute(&sig.ret, &map);
+        (params, ret)
+    }
+
+    /// Generalize a function after its mutually-recursive group has
+    /// been checked: the variables in its signature that nothing
+    /// pinned down become quantified, to be freshened at each call.
+    fn generalize(&mut self, name: &str) {
+        let sig = self
+            .sigs
+            .get(name)
+            .expect("signatures exist for every function")
+            .clone();
+        let mut quantified: Vec<usize> = Vec::new();
+        for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
+            collect_unbound_vars(&self.resolve(ty), &mut quantified);
+        }
+        let sig = self
+            .sigs
+            .get_mut(name)
+            .expect("signatures exist for every function");
+        sig.quantified = quantified;
+        sig.generalized = true;
     }
 
     /// Check an expression, returning its HIR form and its type.
@@ -315,9 +468,9 @@ impl<'a> Checker<'a> {
                 Some((ty, _)) => Ok((
                     HirExpr::Var {
                         name: name.clone(),
-                        ty: self.ir_ty(*ty),
+                        ty: self.ir_ty(ty),
                     },
-                    *ty,
+                    ty.clone(),
                 )),
                 None => Err(self.err(
                     *line,
@@ -332,10 +485,10 @@ impl<'a> Checker<'a> {
                 let (value, ty) = self.check_expr(expr)?;
                 match op {
                     UnaryOp::Neg => {
-                        let desc = self.describe(ty);
+                        let desc = self.describe(&ty);
                         self.unify_or(
-                            ty,
-                            Ty::Int,
+                            &ty,
+                            &Ty::Int,
                             *line,
                             *column,
                             format!("cannot negate {} (only numbers can be negated with '-')", desc),
@@ -365,16 +518,16 @@ impl<'a> Checker<'a> {
                 match op {
                     // Arithmetic needs numbers on both sides.
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                        let ld = self.describe(lt);
-                        let rd = self.describe(rt);
+                        let ld = self.describe(&lt);
+                        let rd = self.describe(&rt);
                         let msg = format!(
                             "'{}' needs numbers on both sides (found {} and {})",
                             op_str(*op),
                             ld,
                             rd
                         );
-                        self.unify_or(lt, Ty::Int, *line, *column, msg.clone())?;
-                        self.unify_or(rt, Ty::Int, *line, *column, msg)?;
+                        self.unify_or(&lt, &Ty::Int, *line, *column, msg.clone())?;
+                        self.unify_or(&rt, &Ty::Int, *line, *column, msg)?;
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
@@ -386,14 +539,14 @@ impl<'a> Checker<'a> {
                         ))
                     }
                     // Equality needs the same type on both sides, and
-                    // only numbers and booleans can be compared: v0.4
-                    // still has no string comparison.
+                    // only numbers and booleans can be compared: v0.5
+                    // still has no string or array comparison.
                     BinOp::Eq | BinOp::Ne => {
-                        let ld = self.describe(lt);
-                        let rd = self.describe(rt);
+                        let ld = self.describe(&lt);
+                        let rd = self.describe(&rt);
                         self.unify_or(
-                            lt,
-                            rt,
+                            &lt,
+                            &rt,
                             *line,
                             *column,
                             format!(
@@ -403,15 +556,28 @@ impl<'a> Checker<'a> {
                                 rd
                             ),
                         )?;
-                        if self.resolve(lt) == Ty::Str {
-                            return Err(self.err(
-                                *line,
-                                *column,
-                                format!(
-                                    "v0.4 cannot compare strings with '{}' (only numbers and true/false)",
-                                    op_str(*op)
-                                ),
-                            ));
+                        match self.resolve(&lt) {
+                            Ty::Str => {
+                                return Err(self.err(
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "v0.5 cannot compare strings with '{}' (only numbers and true/false)",
+                                        op_str(*op)
+                                    ),
+                                ));
+                            }
+                            Ty::Array(_) => {
+                                return Err(self.err(
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "v0.5 cannot compare arrays with '{}' (compare elements or lengths instead)",
+                                        op_str(*op)
+                                    ),
+                                ));
+                            }
+                            _ => {}
                         }
                         Ok((
                             HirExpr::Bin {
@@ -425,16 +591,16 @@ impl<'a> Checker<'a> {
                     }
                     // Ordering needs numbers on both sides.
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let ld = self.describe(lt);
-                        let rd = self.describe(rt);
+                        let ld = self.describe(&lt);
+                        let rd = self.describe(&rt);
                         let msg = format!(
                             "'{}' needs numbers on both sides (found {} and {})",
                             op_str(*op),
                             ld,
                             rd
                         );
-                        self.unify_or(lt, Ty::Int, *line, *column, msg.clone())?;
-                        self.unify_or(rt, Ty::Int, *line, *column, msg)?;
+                        self.unify_or(&lt, &Ty::Int, *line, *column, msg.clone())?;
+                        self.unify_or(&rt, &Ty::Int, *line, *column, msg)?;
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
@@ -455,21 +621,21 @@ impl<'a> Checker<'a> {
                 column,
             } => {
                 let (cond_hir, cond_ty) = self.check_expr(cond)?;
-                let cond_desc = self.describe(cond_ty);
+                let cond_desc = self.describe(&cond_ty);
                 self.unify_or(
-                    cond_ty,
-                    Ty::Bool,
+                    &cond_ty,
+                    &Ty::Bool,
                     *line,
                     *column,
                     format!("'if' needs a true/false condition (found {})", cond_desc),
                 )?;
                 let (then_hir, then_ty) = self.check_expr(then_expr)?;
                 let (else_hir, else_ty) = self.check_expr(else_expr)?;
-                let td = self.describe(then_ty);
-                let ed = self.describe(else_ty);
+                let td = self.describe(&then_ty);
+                let ed = self.describe(&else_ty);
                 self.unify_or(
-                    then_ty,
-                    else_ty,
+                    &then_ty,
+                    &else_ty,
                     *line,
                     *column,
                     format!(
@@ -477,13 +643,13 @@ impl<'a> Checker<'a> {
                         td, ed
                     ),
                 )?;
-                let result_ty = self.resolve(then_ty);
+                let result_ty = self.resolve(&then_ty);
                 Ok((
                     HirExpr::If {
                         cond: Box::new(cond_hir),
                         then_expr: Box::new(then_hir),
                         else_expr: Box::new(else_hir),
-                        ty: self.ir_ty(result_ty),
+                        ty: self.ir_ty(&result_ty),
                     },
                     result_ty,
                 ))
@@ -529,84 +695,185 @@ impl<'a> Checker<'a> {
                     hir_args.push(hir_arg);
                     arg_tys.push(arg_ty);
                 }
-                // Check arguments against the callee's parameters.
-                // A parameter whose type the body pinned down must
-                // match (that is how `square("a")` is refused). A
-                // parameter the body left unconstrained is a free
-                // type variable: it accepts ANY argument type, and it
-                // is deliberately NOT bound here — binding it would
-                // make `fn id(x) => x` usable with only one type per
-                // program, which is the opposite of what "untyped"
-                // means. Instead, the call's result type is computed
-                // from the arguments below (a per-call substitution).
-                // Two parameters the body forced to be the same type
-                // (e.g. `x == y`) still need matching arguments.
-                let mut var_first_arg: HashMap<usize, (usize, Ty)> = HashMap::new();
-                for (i, (arg_ty, param_ty)) in arg_tys.iter().zip(sig.params.iter()).enumerate()
-                {
-                    match self.resolve(*param_ty) {
-                        Ty::Var(v) => {
-                            if let Some((j, first_ty)) = var_first_arg.get(&v) {
-                                let fd = self.describe(*first_ty);
-                                let ad = self.describe(*arg_ty);
-                                self.unify_or(
-                                    *arg_ty,
-                                    *first_ty,
-                                    *line,
-                                    *column,
-                                    format!(
-                                        "function '{}' needs arguments {} and {} to have the same type (found {} and {})",
-                                        name,
-                                        j + 1,
-                                        i + 1,
-                                        fd,
-                                        ad
-                                    ),
-                                )?;
-                            } else {
-                                var_first_arg.insert(v, (i, *arg_ty));
-                            }
-                        }
-                        Ty::Unknown => {}
-                        concrete => {
-                            let ad = self.describe(*arg_ty);
-                            let pd = self.describe(concrete);
-                            self.unify_or(
-                                *arg_ty,
-                                concrete,
-                                *line,
-                                *column,
-                                format!(
-                                    "argument to '{}' is {} but the function expects {}",
-                                    name, ad, pd
-                                ),
-                            )?;
-                        }
-                    }
-                }
-                // The call's result type: the callee's return type,
-                // with every still-unbound parameter variable
-                // replaced by the type of the argument it received
-                // at THIS call site. `id(42)` is a number,
-                // `id("hi")` is a string — same function, different
-                // call, different (correct) type.
-                let mut subst: HashMap<usize, Ty> = HashMap::new();
-                for (arg_ty, param_ty) in arg_tys.iter().zip(sig.params.iter()) {
-                    if let Ty::Var(v) = self.resolve(*param_ty) {
-                        subst.insert(v, *arg_ty);
-                    }
-                }
-                let ret_ty = match self.resolve(sig.ret) {
-                    Ty::Var(v) => subst.get(&v).copied().unwrap_or(Ty::Var(v)),
-                    t => t,
+                // A generalized callee is instantiated: its quantified
+                // variables get fresh copies, so `id(42)` is a number
+                // and `id("hi")` is a string — same function, different
+                // call, different (correct) type — while a parameter
+                // the body pinned down must match (`square("a")` is
+                // refused). A callee in the same mutually-recursive
+                // group is not generalized yet: unify with its
+                // signature directly, so constraints flow both ways
+                // and a caller's variables are pinned by what the
+                // callee's body demands. (Before v0.5, calls never
+                // bound the callee's variables, which let
+                // `fn f(x) => g(x)` + `fn g(y) => y * 2` accept
+                // `f("hi")`.)
+                let (param_tys, ret_ty) = if sig.generalized {
+                    self.instantiate(&sig)
+                } else {
+                    (sig.params.clone(), sig.ret.clone())
                 };
+                for (arg_ty, param_ty) in arg_tys.iter().zip(param_tys.iter()) {
+                    let ad = self.describe(arg_ty);
+                    let pd = self.describe(param_ty);
+                    self.unify_or(
+                        arg_ty,
+                        param_ty,
+                        *line,
+                        *column,
+                        format!(
+                            "argument to '{}' is {} but the function expects {}",
+                            name, ad, pd
+                        ),
+                    )?;
+                }
                 Ok((
                     HirExpr::Call {
                         name: name.clone(),
                         args: hir_args,
-                        ty: self.ir_ty(ret_ty),
+                        ty: self.ir_ty(&ret_ty),
                     },
                     ret_ty,
+                ))
+            }
+            Expr::ArrayLit { elems, .. } => {
+                let mut hir_elems = Vec::new();
+                let mut elem_ty: Option<Ty> = None;
+                for elem in elems {
+                    let (hir_elem, ty) = self.check_expr(elem)?;
+                    match &elem_ty {
+                        None => elem_ty = Some(ty),
+                        Some(expected) => {
+                            let ed = self.describe(expected);
+                            let ad = self.describe(&ty);
+                            let (el, ec) = expr_span(elem);
+                            self.unify_or(
+                                &ty,
+                                expected,
+                                el,
+                                ec,
+                                format!(
+                                    "array elements must all have the same type (found {} and {})",
+                                    ed, ad
+                                ),
+                            )?;
+                        }
+                    }
+                    hir_elems.push(hir_elem);
+                }
+                // An empty array's element type is a fresh variable:
+                // how the array is used pins it down.
+                let elem_ty = match elem_ty {
+                    Some(t) => t,
+                    None => self.fresh_var(),
+                };
+                let arr_ty = Ty::Array(Box::new(elem_ty));
+                Ok((
+                    HirExpr::ArrayLit {
+                        elems: hir_elems,
+                        ty: self.ir_ty(&arr_ty),
+                    },
+                    arr_ty,
+                ))
+            }
+            Expr::Index {
+                array,
+                index,
+                line,
+                column,
+            } => {
+                let (hir_array, array_ty) = self.check_expr(array)?;
+                let (hir_index, index_ty) = self.check_expr(index)?;
+                let id = self.describe(&index_ty);
+                self.unify_or(
+                    &index_ty,
+                    &Ty::Int,
+                    *line,
+                    *column,
+                    format!("an array index must be a number (found {})", id),
+                )?;
+                let elem_ty = match self.resolve(&array_ty) {
+                    Ty::Array(elem) => *elem,
+                    Ty::Var(v) => {
+                        // Indexing pins the value down as an array:
+                        // `fn first(a) => a[0]` makes `a` an array of
+                        // a still-free element type.
+                        let elem = self.fresh_var();
+                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        elem
+                    }
+                    Ty::Str => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "v0.5 cannot index a string (strings are whole values; len(s) gives the length)",
+                        ));
+                    }
+                    Ty::Unknown => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "cannot index a value of unknown type (nothing pinned its type down)",
+                        ));
+                    }
+                    other => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "cannot index {} (only arrays can be indexed with '[...]')",
+                                self.describe(&other)
+                            ),
+                        ));
+                    }
+                };
+                Ok((
+                    HirExpr::Index {
+                        array: Box::new(hir_array),
+                        index: Box::new(hir_index),
+                        ty: self.ir_ty(&elem_ty),
+                    },
+                    elem_ty,
+                ))
+            }
+            Expr::Len { value, line, column } => {
+                let (hir_value, ty) = self.check_expr(value)?;
+                let is_string = match self.resolve(&ty) {
+                    Ty::Array(_) => false,
+                    Ty::Str => true,
+                    Ty::Var(v) => {
+                        // Not pinned down yet: `len` treats the value
+                        // as an array, the same way indexing does.
+                        // (`len` of a value already known to be a
+                        // string still gives the string length.)
+                        let elem = self.fresh_var();
+                        self.vars[v] = Some(Ty::Array(Box::new(elem)));
+                        false
+                    }
+                    Ty::Unknown => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "len(...) needs an array or a string (found a value of unknown type)",
+                        ));
+                    }
+                    other => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "len(...) needs an array or a string (found {})",
+                                self.describe(&other)
+                            ),
+                        ));
+                    }
+                };
+                Ok((
+                    HirExpr::Len {
+                        value: Box::new(hir_value),
+                        is_string,
+                    },
+                    Ty::Int,
                 ))
             }
         }
@@ -653,7 +920,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Assign { name, value, line, column } => {
                 let (declared, mutable) = match self.env.get(name) {
-                    Some((ty, m)) => (*ty, *m),
+                    Some((ty, m)) => (ty.clone(), *m),
                     None => {
                         return Err(self.err(
                             *line,
@@ -676,17 +943,94 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
-                let dd = self.describe(declared);
-                let vd = self.describe(ty);
+                let dd = self.describe(&declared);
+                let vd = self.describe(&ty);
                 self.unify_or(
-                    ty,
-                    declared,
+                    &ty,
+                    &declared,
                     *line,
                     *column,
                     format!("'{}' is {} but this value is {}", name, dd, vd),
                 )?;
                 Ok(HirStmt::Assign {
                     name: name.clone(),
+                    value: hir_value,
+                })
+            }
+            Stmt::IndexAssign {
+                name,
+                index,
+                value,
+                line,
+                column,
+            } => {
+                let (declared, mutable) = match self.env.get(name) {
+                    Some((ty, m)) => (ty.clone(), *m),
+                    None => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "cannot assign to an element of '{}': it is not declared (declare it first with '{} := [...]')",
+                                name, name
+                            ),
+                        ))
+                    }
+                };
+                let (hir_index, index_ty) = self.check_expr(index)?;
+                let (hir_value, value_ty) = self.check_expr(value)?;
+                if !mutable {
+                    return Err(self.err(
+                        *line,
+                        *column,
+                        format!(
+                            "cannot assign to an element of '{}': '{}' is immutable (declared with 'let'; use '{} := [...]' or 'let mut {} = [...]' to make it mutable)",
+                            name, name, name, name
+                        ),
+                    ));
+                }
+                let id = self.describe(&index_ty);
+                self.unify_or(
+                    &index_ty,
+                    &Ty::Int,
+                    *line,
+                    *column,
+                    format!("an array index must be a number (found {})", id),
+                )?;
+                let elem_ty = match self.resolve(&declared) {
+                    Ty::Array(elem) => *elem,
+                    Ty::Var(v) => {
+                        let elem = self.fresh_var();
+                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        elem
+                    }
+                    other => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "'{}' is {} but only arrays have elements to assign",
+                                name,
+                                self.describe(&other)
+                            ),
+                        ));
+                    }
+                };
+                let ed = self.describe(&elem_ty);
+                let vd = self.describe(&value_ty);
+                self.unify_or(
+                    &value_ty,
+                    &elem_ty,
+                    *line,
+                    *column,
+                    format!(
+                        "elements of '{}' are {} but this value is {}",
+                        name, ed, vd
+                    ),
+                )?;
+                Ok(HirStmt::IndexAssign {
+                    name: name.clone(),
+                    index: hir_index,
                     value: hir_value,
                 })
             }
@@ -698,10 +1042,10 @@ impl<'a> Checker<'a> {
                 column,
             } => {
                 let (cond_hir, cond_ty) = self.check_expr(cond)?;
-                let cd = self.describe(cond_ty);
+                let cd = self.describe(&cond_ty);
                 self.unify_or(
-                    cond_ty,
-                    Ty::Bool,
+                    &cond_ty,
+                    &Ty::Bool,
                     *line,
                     *column,
                     format!("'if' needs a true/false condition (found {})", cd),
@@ -722,10 +1066,10 @@ impl<'a> Checker<'a> {
             }
             Stmt::While { cond, body, line, column } => {
                 let (cond_hir, cond_ty) = self.check_expr(cond)?;
-                let cd = self.describe(cond_ty);
+                let cd = self.describe(&cond_ty);
                 self.unify_or(
-                    cond_ty,
-                    Ty::Bool,
+                    &cond_ty,
+                    &Ty::Bool,
                     *line,
                     *column,
                     format!("'while' needs a true/false condition (found {})", cd),
@@ -741,13 +1085,33 @@ impl<'a> Checker<'a> {
             }
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;
-                if matches!(self.resolve(ty), Ty::Unknown | Ty::Var(_)) {
-                    let (line, column) = expr_span(expr);
-                    return Err(self.err(
-                        line,
-                        column,
-                        "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, or true/false instead)",
-                    ));
+                let (line, column) = expr_span(expr);
+                match self.resolve(&ty) {
+                    Ty::Unknown | Ty::Var(_) => {
+                        return Err(self.err(
+                            line,
+                            column,
+                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, or an array instead)",
+                        ));
+                    }
+                    Ty::Array(elem) => match self.resolve(&elem) {
+                        Ty::Unknown | Ty::Var(_) => {
+                            return Err(self.err(
+                                line,
+                                column,
+                                "cannot print an array whose element type is unknown (nothing pinned it down — put a value in it first, or print len(...) instead)",
+                            ));
+                        }
+                        Ty::Array(_) => {
+                            return Err(self.err(
+                                line,
+                                column,
+                                "v0.5 cannot print nested arrays (print the elements instead, e.g. print(a[0]))",
+                            ));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
                 Ok(HirStmt::Print { value: hir_value })
             }
@@ -766,7 +1130,7 @@ impl<'a> Checker<'a> {
         for (param, ty) in func.params.iter().zip(sig.params.iter()) {
             // Parameters are immutable: function bodies are single
             // expressions, so nothing can assign to them anyway.
-            self.env.insert(param.clone(), (*ty, false));
+            self.env.insert(param.clone(), (ty.clone(), false));
         }
         let body_expr = match &func.body {
             FnBody::Expr(e) => e,
@@ -782,11 +1146,11 @@ impl<'a> Checker<'a> {
             }
         };
         let (hir_expr, ret_ty) = self.check_expr(body_expr)?;
-        let rd = self.describe(ret_ty);
-        let sd = self.describe(sig.ret);
+        let rd = self.describe(&ret_ty);
+        let sd = self.describe(&sig.ret);
         self.unify_or(
-            ret_ty,
-            sig.ret,
+            &ret_ty,
+            &sig.ret,
             func.line,
             func.column,
             format!(
@@ -843,8 +1207,8 @@ fn op_str(op: BinOp) -> &'static str {
 }
 
 /// The line and column an expression came from, for diagnostics that
-/// point at a whole expression (today only: printing an
-/// unknown-typed value).
+/// point at a whole expression (printing an unknown-typed value, a
+/// mismatched array element).
 fn expr_span(expr: &Expr) -> (usize, usize) {
     match expr {
         Expr::IntLit { line, column, .. } => (*line, *column),
@@ -855,19 +1219,148 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Binary { line, column, .. } => (*line, *column),
         Expr::If { line, column, .. } => (*line, *column),
         Expr::Call { line, column, .. } => (*line, *column),
+        Expr::ArrayLit { line, column, .. } => (*line, *column),
+        Expr::Index { line, column, .. } => (*line, *column),
+        Expr::Len { line, column, .. } => (*line, *column),
     }
 }
 
+/// Collect the unbound variables in a resolved type, for
+/// generalization. (The type is resolved first, so every `Var`
+/// found here is unbound.)
+fn collect_unbound_vars(ty: &Ty, out: &mut Vec<usize>) {
+    match ty {
+        Ty::Var(v) => {
+            if !out.contains(v) {
+                out.push(*v);
+            }
+        }
+        Ty::Array(elem) => collect_unbound_vars(elem, out),
+        _ => {}
+    }
+}
+
+/// Collect the names of the functions an expression calls.
+fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Call { name, args, .. } => {
+            out.push(name.clone());
+            for arg in args {
+                collect_calls(arg, out);
+            }
+        }
+        Expr::Unary { expr, .. } => collect_calls(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_calls(left, out);
+            collect_calls(right, out);
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_calls(cond, out);
+            collect_calls(then_expr, out);
+            collect_calls(else_expr, out);
+        }
+        Expr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                collect_calls(elem, out);
+            }
+        }
+        Expr::Index { array, index, .. } => {
+            collect_calls(array, out);
+            collect_calls(index, out);
+        }
+        Expr::Len { value, .. } => collect_calls(value, out),
+        _ => {}
+    }
+}
+
+/// Group functions into mutually-recursive groups (strongly
+/// connected components of the call graph), ordered callees-first:
+/// a group is checked only after every group it calls, so when a
+/// body is checked, every callee outside its group is already
+/// generalized. Tarjan's algorithm; programs are tiny, so plain
+/// recursion is fine.
+fn callee_first_groups(
+    names: &[String],
+    edges: &HashMap<String, Vec<String>>,
+) -> Vec<Vec<String>> {
+    struct Tarjan<'a> {
+        edges: &'a HashMap<String, Vec<String>>,
+        index: HashMap<String, usize>,
+        lowlink: HashMap<String, usize>,
+        on_stack: std::collections::HashSet<String>,
+        stack: Vec<String>,
+        next_index: usize,
+        groups: Vec<Vec<String>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn visit(&mut self, v: &str) {
+            self.index.insert(v.to_string(), self.next_index);
+            self.lowlink.insert(v.to_string(), self.next_index);
+            self.next_index += 1;
+            self.stack.push(v.to_string());
+            self.on_stack.insert(v.to_string());
+            let callees = self.edges.get(v).cloned().unwrap_or_default();
+            for w in &callees {
+                if !self.index.contains_key(w) {
+                    self.visit(w);
+                    let low_v = self.lowlink[v];
+                    let low_w = self.lowlink[w];
+                    self.lowlink.insert(v.to_string(), low_v.min(low_w));
+                } else if self.on_stack.contains(w) {
+                    let low_v = self.lowlink[v];
+                    let idx_w = self.index[w];
+                    self.lowlink.insert(v.to_string(), low_v.min(idx_w));
+                }
+            }
+            if self.lowlink[v] == self.index[v] {
+                // v is the root of a group: pop it off the stack.
+                // Groups complete callees-first, because a callee's
+                // group finishes before its caller's does.
+                let mut group = Vec::new();
+                loop {
+                    let w = self.stack.pop().expect("stack holds the group");
+                    self.on_stack.remove(&w);
+                    let done = w == v;
+                    group.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                self.groups.push(group);
+            }
+        }
+    }
+    let mut tarjan = Tarjan {
+        edges,
+        index: HashMap::new(),
+        lowlink: HashMap::new(),
+        on_stack: std::collections::HashSet::new(),
+        stack: Vec::new(),
+        next_index: 0,
+        groups: Vec::new(),
+    };
+    for name in names {
+        if !tarjan.index.contains_key(name) {
+            tarjan.visit(name);
+        }
+    }
+    tarjan.groups
+}
+
 /// Typecheck an AST program and produce its HIR. Returns the
-/// diagnostics on the first problem found (v0.4 reports one error at
-/// a time, clearly, rather than a cascade of guesses).
+/// diagnostics on the first problem found (one error at a time,
+/// clearly, rather than a cascade of guesses).
 ///
 /// Checking order matters for inference: signatures first (fresh
-/// variables for every parameter and return), then each function body
-/// in definition order, then `main`. A call unifies its arguments
-/// with the callee's parameter variables, so by the time `main` is
-/// checked, every function's types are as pinned down as the program
-/// allows.
+/// variables for every parameter and return), then function bodies
+/// callees-first in mutually-recursive groups (generalizing each
+/// group after it is checked), then `main`. See the module docs for
+/// why callees-first is what makes inference sound.
 pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic>> {
     if prog.main_fn.name != "main" {
         return Err(vec![Diagnostic::new(
@@ -881,13 +1374,59 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
     for func in &prog.functions {
         let params = func.params.iter().map(|_| checker.fresh_var()).collect();
         let ret = checker.fresh_var();
-        checker.sigs.insert(func.name.clone(), FnSig { params, ret });
+        checker.sigs.insert(
+            func.name.clone(),
+            FnSig {
+                params,
+                ret,
+                quantified: Vec::new(),
+                generalized: false,
+            },
+        );
     }
-    let mut hir_functions = Vec::new();
+    // The call graph, restricted to defined functions (a call to an
+    // undefined function is reported when the body is checked).
+    let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
     for func in &prog.functions {
-        let hir_func = checker.check_function(func).map_err(|d| vec![d])?;
-        hir_functions.push(hir_func);
+        let mut callees = Vec::new();
+        if let FnBody::Expr(body) = &func.body {
+            collect_calls(body, &mut callees);
+        }
+        callees.retain(|c| checker.sigs.contains_key(c));
+        callees.sort();
+        callees.dedup();
+        edges.insert(func.name.clone(), callees);
     }
+    let by_name: HashMap<&str, &FnDef> = prog
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let mut hir_by_name: HashMap<String, HirFunction> = HashMap::new();
+    for group in callee_first_groups(&names, &edges) {
+        for name in &group {
+            let hir_func = checker
+                .check_function(by_name[name.as_str()])
+                .map_err(|d| vec![d])?;
+            hir_by_name.insert(name.clone(), hir_func);
+        }
+        for name in &group {
+            checker.generalize(name);
+        }
+    }
+    // HIR functions in definition order, `main` last — checking
+    // order is an inference detail, not something later passes
+    // should have to know about.
+    let mut hir_functions: Vec<HirFunction> = prog
+        .functions
+        .iter()
+        .map(|f| {
+            hir_by_name
+                .remove(&f.name)
+                .expect("every function was checked")
+        })
+        .collect();
     let main_hir = checker.check_main(&prog.main_fn).map_err(|d| vec![d])?;
     hir_functions.push(main_hir);
     Ok(HirModule {

@@ -785,13 +785,121 @@ expressions; recursion is allowed.
 
 ### Open items
 
-- Fresh-clone verification from GitHub (pending push — see the
-  commit/push record for the result).
-- Phone run: zyel is on his night shift (22:00–10:00 WIB); the phone
-  pull/build/test will happen when he is home, not tonight.
-- v0.5 scope is decided (ROADMAP.md): heap/collections + `borrow.rs`
-  (auto stack/drop, interactive trade-off decisions, reject unsafe)
-  + drop insertion in IR. `|>` + `?` + `match` sit after v0.5.
+- Fresh-clone verification from GitHub: **PASS** — cloned
+  `https://github.com/ZyeL13/grass` at `4ea9a17` into a fresh
+  directory, `./scripts/test.sh` printed `== All tests passed ==`
+  (82 Rust + 11 Go). The release build, `grass version`, letmut /
+  fib / fizzbuzz runs, and the immutable/column error checks in the
+  table above were verified in the main repo (same tree, same commit
+  content); they were not re-run inside the fresh clone.
+- Push record: snapshot `8a2c9a98` (25 files, incl.
+  `compiler/src/types.rs`, `examples/letmut.grass`, `ROADMAP.md`)
+  + exec-bit fix `4ea9a17` (GitHub `main` head). Local `main` is
+  `6ea95fc` (v0.4 code) plus this doc update (local only, rides the
+  next snapshot push).
+- Phone run: **confirmed 13 Dec 2026 ~10:33 WIB** — zyel pulled,
+  rebuilt (25.69s), `grass version` showed 0.4.0/0.4.0 and letmut
+  printed 2/20/42 on the phone.
+- v0.5 scope was split by zyel on 13 Dec 2026: collections first
+  (array + index + `len`), `borrow.rs` after the heap exists. See
+  §15. `|>` + `?` + `match` sit after that.
 - `Unknown`-typed print is still unreachable from `main` (see §13);
   if functions ever gain statements, that path becomes reachable and
   needs an end-to-end test.
+
+## 15. v0.5 — Collections: arrays on the heap (13 Dec 2026)
+
+### Scope decision
+
+The ROADMAP had v0.5 as heap/collections + `borrow.rs` together.
+Zyel split it on 13 Dec 2026 (tapped option, after confirming the
+phone on 0.4.0): **collections first** (array + index + `len`),
+`borrow.rs` after the heap exists to analyse. Built the same morning
+while zyel slept after his night shift.
+
+### What was built
+
+- **Syntax**: array literals `[1, 2, 3]` (empty `[]` allowed,
+  element type inferred from use), postfix indexing `a[0]` (binds
+  tightest; `a[0][1]` nested), index assignment `a[0] = ...`
+  (variables only), and the builtin `len(x)` — a keyword, so it can
+  never be shadowed; it measures arrays and strings. `len` of a
+  value whose type is not pinned yet treats it as an array, the same
+  way indexing does.
+- **Types**: `Ty::Array` / `IrType::Array` (recursive, so nested
+  arrays typecheck). Homogeneous elements, proved by unification.
+  Indexing pins a free variable to an array of a fresh element type,
+  so `fn first(a) => a[0]` is polymorphic in the element type.
+  Immutable arrays refuse element assignment, like immutable
+  variables refuse assignment. String/array comparison, string
+  indexing, `len` of a number, and printing nested or
+  unknown-element arrays are compile errors with exact columns.
+- **Inference soundness fix (the important one)**: v0.4 checked
+  function bodies in definition order and a call never bound the
+  callee's variables, so `fn f(x) => g(x)` + `fn g(y) => y * 2`
+  accepted `f("hi")` and printed a string pointer times two
+  (verified against the v0.4 binary before fixing: output
+  `195594583687188`, exit 0). Harmless-ish with numbers; with arrays
+  it would have been `a[0]` on a number — a segfault. v0.5 checks
+  bodies callees-first in mutually-recursive groups (Tarjan SCCs of
+  the call graph), generalizing each group after checking
+  (Hindley-Milner): unpinned variables are quantified and freshened
+  per call, pinned ones must match. The old ad-hoc per-call
+  substitution is gone. An occurs check refuses infinite types
+  (`fn f(a) => f([a])`). Regression tests pin both behaviours.
+- **Codegen**: arrays are heap blocks `[length, elem0, ...]` (i64
+  each) from `malloc`. Indexing and index-assignment are
+  bounds-checked with one unsigned comparison (a negative index is
+  a huge unsigned number); out of range calls a helper that prints
+  `grass: index 5 out of bounds (array length 3)` to stdout and
+  exits 1. `print` of an array emits `[elem, elem]` via a loop
+  whose counter is a block parameter. libc imports (`malloc`,
+  `strlen`, `putchar`, `exit`) and the bounds helper are declared
+  only when the IR needs them, so Hello World carries none of it.
+- **Example**: `examples/arrays.grass` (print, `len`, recursive sum,
+  in-place bubble sort) prints `[5, 2, 8, 1, 9, 3]`, `6`, `28`,
+  `[1, 2, 3, 5, 8, 9]`.
+
+### Micro-decisions
+
+- **Arrays leak in v0.5.** Nothing frees them; dropping arrives
+  with `borrow.rs`. Stated in README, ROADMAP, and codegen docs —
+  the cost is not hidden. `malloc` failure is likewise unchecked
+  (same class as the documented div-by-zero trap).
+- Bounds errors go to **stdout**, not stderr: same stream as
+  `print`, so output before the error stays in order, and no
+  platform `stderr` symbol import is needed on Bionic.
+- `print([])` is a compile error (element type unknown) rather
+  than printing `[]` by guessing; `print(len([]))` works.
+- Cranelift 0.138 API notes: memory ops take `MemFlagsData::new()`
+  (not `MemFlags::new()`), block-call arguments are
+  `BlockArg::Value(v)`, and the immediate arithmetic builders are
+  `imul_imm_s` / `iadd_imm_s` (the unsuffixed forms are deprecated).
+
+### Verification (VM, 13 Dec 2026)
+
+| Check | Result |
+|---|---|
+| `cargo test` (Rust) | **101 passed** (was 82; +19 new: 1 lexer, 5 parser, 13 end-to-end) |
+| `go vet` / `gofmt` | clean |
+| `go test` (Go CLI) | **11 passed** |
+| `./scripts/test.sh` | **PASS — 112 tests: 101 Rust + 11 Go** |
+| `cargo clippy --all-targets` | **0 warnings** |
+| Release build (`cargo build --release`) | `grassc v0.5.0` |
+| `grass version` | `grass 0.5.0` / `grassc 0.5.0` |
+| `grass run examples/arrays.grass` | `[5, 2, 8, 1, 9, 3]`, `6`, `28`, `[1, 2, 3, 5, 8, 9]` |
+| `grass run examples/fib.grass` | `55`, `610`, unchanged |
+| Bounds error | `a[5]` → `grass: index 5 out of bounds (array length 3)`, exit 1; `a[-1] = 9` likewise |
+| Type-hole regression | `f("hi")` → `argument to 'f' is a string but the function expects a number` at 3:19, exit 1 |
+| `cargo check --target aarch64-linux-android` | PASS |
+| `GOOS=android GOARCH=arm64 go build` | PASS, ARM aarch64 PIE, `/system/bin/linker64` |
+
+### Open items
+
+- Fresh-clone verification and push record: added after the push
+  (docs-only commit, rides the next snapshot push — same pattern
+  as §14).
+- Phone run: phone is on 0.4.0 (confirmed 13 Dec 2026); pull/build
+  of v0.5 waits for zyel.
+- Next: `borrow.rs` + drop insertion (arrays stop leaking), per
+  ROADMAP. `|>` + `?` + `match` after that.

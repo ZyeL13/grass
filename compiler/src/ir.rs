@@ -62,6 +62,18 @@ pub enum IrExpr {
         args: Vec<IrExpr>,
         ty: IrType,
     },
+    /// An array literal `[1, 2, 3]` (v0.5): codegen allocates it on
+    /// the heap. `ty` is the array type.
+    ArrayLit { elems: Vec<IrExpr>, ty: IrType },
+    /// Indexing `a[i]` (v0.5). `ty` is the element type; codegen
+    /// emits the bounds check.
+    Index {
+        array: Box<IrExpr>,
+        index: Box<IrExpr>,
+        ty: IrType,
+    },
+    /// The builtin `len(x)` (v0.5): array length or string length.
+    Len { value: Box<IrExpr>, is_string: bool },
 }
 
 impl IrExpr {
@@ -72,10 +84,13 @@ impl IrExpr {
             IrExpr::Int(_) => IrType::Int,
             IrExpr::Str(_) => IrType::Str,
             IrExpr::Bool(_) => IrType::Bool,
-            IrExpr::Var { ty, .. } => *ty,
+            IrExpr::Var { ty, .. } => ty.clone(),
             IrExpr::Neg(_) => IrType::Int,
-            IrExpr::Bin { ty, .. } => *ty,
-            IrExpr::Call { ty, .. } => *ty,
+            IrExpr::Bin { ty, .. } => ty.clone(),
+            IrExpr::Call { ty, .. } => ty.clone(),
+            IrExpr::ArrayLit { ty, .. } => ty.clone(),
+            IrExpr::Index { ty, .. } => ty.clone(),
+            IrExpr::Len { .. } => IrType::Int,
         }
     }
 }
@@ -96,7 +111,15 @@ pub enum IrInstr {
     },
     /// `slot = value`.
     Store { slot: usize, value: IrExpr },
-    /// `print(value)` — a number, a string, or true/false.
+    /// `a[i] = value` — assign to an array element (v0.5). `slot`
+    /// holds the array pointer; codegen emits the bounds check.
+    IndexAssign {
+        slot: usize,
+        index: IrExpr,
+        value: IrExpr,
+    },
+    /// `print(value)` — a number, a string, true/false, or an array
+    /// of those.
     Print { value: IrExpr },
     /// `if cond { then } else { else }`. An empty `else_body` means
     /// there was no `else`.
@@ -172,7 +195,7 @@ impl Lower {
                     .env
                     .get(name)
                     .expect("typechecker proved the variable exists");
-                IrExpr::Var { slot, ty: *ty }
+                IrExpr::Var { slot, ty: ty.clone() }
             }
             HirExpr::Neg(inner) => IrExpr::Neg(Box::new(self.lower_expr(inner, out))),
             HirExpr::Bin {
@@ -200,7 +223,7 @@ impl Lower {
                     op: ir_op,
                     left: Box::new(l),
                     right: Box::new(r),
-                    ty: *ty,
+                    ty: ty.clone(),
                 }
             }
             HirExpr::If {
@@ -225,13 +248,13 @@ impl Lower {
                     slot: temp,
                     value: else_ir,
                 });
-                out.push(IrInstr::Decl { slot: temp, ty: *ty });
+                out.push(IrInstr::Decl { slot: temp, ty: ty.clone() });
                 out.push(IrInstr::If {
                     cond: cond_ir,
                     then_body: then_out,
                     else_body: else_out,
                 });
-                IrExpr::Var { slot: temp, ty: *ty }
+                IrExpr::Var { slot: temp, ty: ty.clone() }
             }
             HirExpr::Call { name, args, ty } => {
                 let mut ir_args = Vec::new();
@@ -241,7 +264,33 @@ impl Lower {
                 IrExpr::Call {
                     name: name.clone(),
                     args: ir_args,
-                    ty: *ty,
+                    ty: ty.clone(),
+                }
+            }
+            HirExpr::ArrayLit { elems, ty } => {
+                let mut ir_elems = Vec::new();
+                for elem in elems {
+                    ir_elems.push(self.lower_expr(elem, out));
+                }
+                IrExpr::ArrayLit {
+                    elems: ir_elems,
+                    ty: ty.clone(),
+                }
+            }
+            HirExpr::Index { array, index, ty } => {
+                let ir_array = self.lower_expr(array, out);
+                let ir_index = self.lower_expr(index, out);
+                IrExpr::Index {
+                    array: Box::new(ir_array),
+                    index: Box::new(ir_index),
+                    ty: ty.clone(),
+                }
+            }
+            HirExpr::Len { value, is_string } => {
+                let ir_value = self.lower_expr(value, out);
+                IrExpr::Len {
+                    value: Box::new(ir_value),
+                    is_string: *is_string,
                 }
             }
         }
@@ -268,6 +317,19 @@ impl Lower {
                     .expect("typechecker proved the variable exists");
                 let ir = self.lower_expr(value, out);
                 out.push(IrInstr::Store { slot, value: ir });
+            }
+            HirStmt::IndexAssign { name, index, value } => {
+                let slot = *self
+                    .env
+                    .get(name)
+                    .expect("typechecker proved the variable exists");
+                let ir_index = self.lower_expr(index, out);
+                let ir_value = self.lower_expr(value, out);
+                out.push(IrInstr::IndexAssign {
+                    slot,
+                    index: ir_index,
+                    value: ir_value,
+                });
             }
             HirStmt::If {
                 cond,

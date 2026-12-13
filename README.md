@@ -1,4 +1,4 @@
-# Grass v0.4.0 — Types
+# Grass v0.5.0 — Collections
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -9,15 +9,15 @@ Compiler** — *"a language that asks before it assumes."*
 Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
-**v0.4 is the first version that knows its own types.** v0.3 proved
-the language can compose (functions). v0.4 splits the type system out
-of the IR into its own module (`compiler/src/types.rs`), producing a
-typed AST (HIR) where every expression already has a static type —
-and it makes variables immutable by default. No interactive dialog,
-no policy file, no ownership inference, no package manager, no LSP.
-Those come later — v0.4 is about the compiler understanding the
-program's types and its own rules, not about it reasoning over memory
-yet.
+**v0.5 is the first version with heap values.** v0.3 proved the
+language can compose (functions), v0.4 gave it a type system
+(`compiler/src/types.rs`, immutable-by-default variables). v0.5 adds
+**arrays**: literals, indexing, `len`, element assignment, and
+printing — allocated on the heap with `malloc`, bounds-checked at
+runtime. No interactive dialog, no policy file, no ownership
+inference or borrow checking yet, no package manager, no LSP. Those
+come later — v0.5 is collections first, on purpose: the borrow
+analysis needs something on the heap to reason about.
 
 ```grass
 fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
@@ -50,15 +50,38 @@ fn main() {
 }
 ```
 
-The v0.4 grammar is exactly this shape:
+Arrays (v0.5) are homogeneous and heap-allocated. `len` is a builtin
+keyword (it also measures strings). Indexing is bounds-checked: an
+out-of-range index prints `grass: index 5 out of bounds (array length
+3)` and exits with code 1 — it never reads arbitrary memory. An
+immutable array's elements cannot change either; `:=` / `let mut`
+arrays can be index-assigned. Arrays are not freed yet in v0.5 —
+dropping arrives with the borrow analysis, and that cost is stated,
+not hidden.
+
+```grass
+fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }
+
+fn main() {
+    a := [5, 2, 8, 1]
+    print(a)              // [5, 2, 8, 1]
+    print(sum_from(a, 0)) // 16
+    a[0] = 99
+    print(a)              // [99, 2, 8, 1]
+}
+```
+
+The v0.5 grammar is exactly this shape:
 
 ```text
 program     := fn_def+
 fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
-statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
+statement   := declaration | assignment | index_assignment
+             | if_stmt | while_stmt | print_stmt
 declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 assignment  := ident "=" expr
+index_assignment := ident "[" expr "]" "=" expr
 if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 while_stmt  := "while" expr "{" statement* "}"
 print_stmt  := "print" "(" expr ")" [";"]
@@ -67,20 +90,25 @@ if_expr     := "if" expr "{" expr "}" "else" ("if" ... | "{" expr "}")
 comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
 additive    := multiplicative (("+" | "-") multiplicative)*
 multiplicative := unary (("*" | "/" | "%") unary)*
-unary       := "-" unary | primary
-primary     := number | string | "true" | "false" | ident | call | "(" expr ")"
+unary       := "-" unary | postfix
+postfix     := primary ("[" expr "]")*
+primary     := number | string | "true" | "false" | ident | call
+             | array_literal | "len" "(" expr ")" | "(" expr ")"
+array_literal := "[" [expr ("," expr)*] "]"
 call        := ident "(" [expr ("," expr)*] ")"
 ```
 
-Values are 64-bit integers, strings, and booleans. Anything else is a
-clean diagnostic, not a crash. Deliberate v0.4 limits (each with a
-diagnostic, never a silent miscompile): no `&&`/`||`, no `break`,
-no string comparison, no chained comparisons (`a < b < c`), no type
-annotations, no block-bodied functions (only `main` has a block),
-division or remainder by zero traps at runtime. Type errors now point
-at the exact line *and* column (v0.4 fixed the old column-1
-limitation); the message always names the variable or operator
-involved.
+Values are 64-bit integers, strings, booleans, and arrays of those
+(nested arrays work; printing them does not — print the elements).
+Anything else is a clean diagnostic, not a crash. Deliberate v0.5
+limits (each with a diagnostic, never a silent miscompile): no
+`&&`/`||`, no `break`, no string or array comparison, no string
+indexing, no `push` (arrays have a fixed length), no chained
+comparisons (`a < b < c`), no type annotations, no block-bodied
+functions (only `main` has a block), division or remainder by zero
+traps at runtime, arrays are not freed yet. Type errors point at the
+exact line *and* column; the message always names the variable or
+operator involved.
 
 ## Architecture
 
@@ -185,25 +213,24 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.4
+## What is deliberately NOT in v0.5
 
 - Interactive compiler dialog / project policy file
-- Ownership inference, borrow checking, RC fallback
+- Ownership inference, borrow checking, RC fallback, freeing arrays
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
 - Type annotations, block-bodied functions, custom types, `&&`/`||`,
-  `break`, string comparison, `main:` as an entry point
-  (`fn main()` stays)
+  `break`, string/array comparison, string indexing, `push`, maps,
+  `main:` as an entry point (`fn main()` stays)
 - LLVM backend, optimisations (`opt-level = none` on purpose)
 
-Each of those is a later version. The v0.4 scope was chosen by zyel
-on 10 Dec 2026: types — split `types.rs` (HIR) out of the IR,
-immutable-by-default `let`/`mut` with `:=` kept as the `let mut`
-shorthand (option A), and accurate error columns. The wider "Grass
+Each of those is a later version. The v0.5 scope was chosen by zyel
+on 13 Dec 2026: collections first (array + index + `len`), with
+`borrow.rs` after the heap exists to analyse. The wider "Grass
 Native Expression v0" proposal (`=>` function bodies, `type`
 declarations, `|>` pipelines, `?` error propagation, `match`) is a
 roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
-§12–§14.
+§12–§15.
 
 ## Troubleshooting
 
@@ -212,7 +239,7 @@ roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
   the `grass` binary or on `PATH`. `GRASS_GRASSC=/path/to/grassc`
   overrides the search.
 - **A diagnostic with file + line + column** — that is the compiler
-  working as designed. Fix the exact token it points at; v0.4 only
+  working as designed. Fix the exact token it points at; v0.5 only
   accepts the grammar above. The message always names the variable or
   operator involved.
 - **Build killed halfway on Termux** — Android's phantom-process
@@ -237,6 +264,7 @@ grass/
 ├── examples/fib.grass    the v0.3 proof program (recursion + inference)
 ├── examples/functions.grass  everyday untyped functions
 ├── examples/letmut.grass  the v0.4 proof program (let / let mut / :=)
+├── examples/arrays.grass  the v0.5 proof program (arrays + bubble sort)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -264,7 +292,7 @@ grass/
 ./scripts/test.sh
 ```
 
-93 automated tests (82 Rust + 11 Go), run by that script:
+112 automated tests (101 Rust + 11 Go), run by that script:
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -288,7 +316,16 @@ grass/
   and mutual recursion (`even`/`odd`), `id` used with a number, a
   string, and true/false in one program, `let mut` and `:=` both
   assignable while `let` is not (`examples/letmut.grass` prints 2,
-  20, 42), a `while` condition that is itself an `if` value
+  20, 42), arrays end to end (literal, print, `len`, index,
+  index-assign, bubble sort, nested arrays, empty array, `first` at
+  two element types in one program), bounds errors as messages with
+  exit code 1 (positive and negative index), array type errors
+  (mixed elements, indexing a string or a number, `len` of a number,
+  index-assigning an immutable array, array equality, printing a
+  nested array), inference soundness (infinite type refused; a
+  caller defined before its callee is still type-checked against
+  what the callee demands), a `while` condition that is itself an
+  `if` value
   (re-evaluated every iteration), `-o hello.o` producing a runnable
   executable, and no intermediate object file left behind.
 - **Go** (`cmd/grass/main_test.go`): `grass run` / `grass check`
@@ -301,5 +338,5 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§14 for the audit
-follow-up and the v0.2/v0.3/v0.4 build records.
+come back silently. See `BUILD-REPORT.md` §8–§15 for the audit
+follow-up and the v0.2–v0.5 build records.

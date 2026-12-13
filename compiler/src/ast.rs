@@ -1,14 +1,16 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! v0.4 grammar (the whole language, for now):
+//! v0.5 grammar (the whole language, for now):
 //!
 //! ```text
 //! program     := fn_def+
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
 //!              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
-//! statement   := declaration | assignment | if_stmt | while_stmt | print_stmt
+//! statement   := declaration | assignment | index_assignment
+//!              | if_stmt | while_stmt | print_stmt
 //! declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 //! assignment  := ident "=" expr
+//! index_assignment := ident "[" expr "]" "=" expr
 //! if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 //! while_stmt  := "while" expr "{" statement* "}"
 //! print_stmt  := "print" "(" expr ")" [";"]
@@ -17,32 +19,39 @@
 //! comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
 //! additive    := multiplicative (("+" | "-") multiplicative)*
 //! multiplicative := unary (("*" | "/" | "%") unary)*
-//! unary       := "-" unary | primary
-//! primary     := number | string | "true" | "false" | ident | call | "(" expr ")"
+//! unary       := "-" unary | postfix
+//! postfix     := primary ("[" expr "]")*
+//! primary     := number | string | "true" | "false" | ident | call
+//!              | array_literal | "len" "(" expr ")" | "(" expr ")"
+//! array_literal := "[" [expr ("," expr)*] "]"
 //! call        := ident "(" [expr ("," expr)*] ")"
 //! ```
 //!
-//! Values are 64-bit integers, strings, and booleans. `if` is both a
-//! statement and an expression; `else if` chains work in both forms.
-//! Functions are untyped in v0.4: no annotations on parameters or
-//! return values — the typechecker infers them (see types.rs). A
-//! function's body is one expression after `=>`; only `main` has a
-//! block body. Functions may be defined before or after `main`, and
-//! may call each other, including recursively.
+//! Values are 64-bit integers, strings, booleans, and arrays (v0.5:
+//! `[1, 2, 3]`, indexed with `a[0]`, measured with the builtin
+//! `len(a)`; elements of a mutable array can be assigned with
+//! `a[0] = ...`). `if` is both a statement and an expression;
+//! `else if` chains work in both forms. Functions are untyped: no
+//! annotations on parameters or return values — the typechecker
+//! infers them (see types.rs). A function's body is one expression
+//! after `=>`; only `main` has a block body. Functions may be
+//! defined before or after `main`, and may call each other,
+//! including recursively.
 //!
 //! Variables are immutable by default (v0.4): `let x = ...` declares
-//! a variable that cannot be assigned to afterwards. `let mut x = ...`
-//! declares a mutable one, and `x := ...` is the shorthand for it
-//! (option A, decided 10 Dec 2026 — `:=` stays, and keeps its meaning
-//! as one of Grass's three visual keepers). Assigning to an immutable
-//! variable is a compile error. Every AST node carries `line` and
-//! `column`, so diagnostics point at the exact token (v0.4 fixes the
-//! v0.2/v0.3 limitation of type errors always pointing at column 1).
-//! What v0.4 deliberately does NOT have: `&&`/`||`, `break`, string
-//! comparison, type annotations, block-bodied functions, or `main:` as
-//! an entry point (`fn main()` stays). Every construct not in this
-//! grammar is rejected with a diagnostic that says what was expected,
-//! so the compiler never silently accepts a program it cannot compile
+//! a variable that cannot be assigned to afterwards — including its
+//! elements, if it holds an array. `let mut x = ...` declares a
+//! mutable one, and `x := ...` is the shorthand for it (option A,
+//! decided 10 Dec 2026 — `:=` stays, and keeps its meaning as one of
+//! Grass's three visual keepers). Assigning to an immutable variable
+//! is a compile error. Every AST node carries `line` and `column`,
+//! so diagnostics point at the exact token. What v0.5 deliberately
+//! does NOT have: `&&`/`||`, `break`, string comparison, array
+//! comparison, string indexing, `push`, type annotations,
+//! block-bodied functions, or `main:` as an entry point
+//! (`fn main()` stays). Every construct not in this grammar is
+//! rejected with a diagnostic that says what was expected, so the
+//! compiler never silently accepts a program it cannot compile
 //! correctly.
 
 use crate::diag::Diagnostic;
@@ -161,6 +170,30 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// An array literal: `[1, 2, 3]` (v0.5). All elements must have
+    /// the same type (the typechecker proves it). `[]` is allowed;
+    /// its element type is inferred from how it is used.
+    ArrayLit {
+        elems: Vec<Expr>,
+        line: usize,
+        column: usize,
+    },
+    /// Indexing: `a[i]` (v0.5). `line`/`column` point at the `[`.
+    /// The typechecker proves `array` is an array and `index` is a
+    /// number; the bounds check itself is at runtime.
+    Index {
+        array: Box<Expr>,
+        index: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
+    /// The builtin `len(x)` (v0.5): the length of an array or a
+    /// string. `len` is a keyword, so this can never be shadowed.
+    Len {
+        value: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// One statement.
@@ -180,6 +213,16 @@ pub enum Stmt {
     /// `x = <expr>` — assigns to a variable declared earlier.
     Assign {
         name: String,
+        value: Expr,
+        line: usize,
+        column: usize,
+    },
+    /// `a[i] = <expr>` — assigns to an element of an array variable
+    /// (v0.5). The variable must be mutable: an immutable array's
+    /// elements cannot change either.
+    IndexAssign {
+        name: String,
+        index: Expr,
         value: Expr,
         line: usize,
         column: usize,
@@ -225,6 +268,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::False => "'false'".to_string(),
         TokenKind::Let => "'let'".to_string(),
         TokenKind::Mut => "'mut'".to_string(),
+        TokenKind::Len => "'len'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -232,6 +276,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::RParen => "')'".to_string(),
         TokenKind::LBrace => "'{'".to_string(),
         TokenKind::RBrace => "'}'".to_string(),
+        TokenKind::LBracket => "'['".to_string(),
+        TokenKind::RBracket => "']'".to_string(),
         TokenKind::Semi => "';'".to_string(),
         TokenKind::Comma => "','".to_string(),
         TokenKind::ColonEq => "':='".to_string(),
@@ -330,7 +376,7 @@ impl<'a> Parser<'a> {
                 self.file,
                 1,
                 1,
-                "empty file: v0.4 expects 'fn main() { ... }'",
+                "empty file: v0.5 expects 'fn main() { ... }'",
             ));
         }
         let mut functions = Vec::new();
@@ -351,7 +397,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     1,
                     1,
-                    "no 'fn main' found: v0.4 needs exactly one 'fn main() { ... }' as the entry point",
+                    "no 'fn main' found: v0.5 needs exactly one 'fn main() { ... }' as the entry point",
                 ));
             }
         };
@@ -444,7 +490,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     name_tok.line,
                     name_tok.column,
-                    "'main' takes no parameters in v0.4 (write 'fn main() { ... }')",
+                    "'main' takes no parameters in v0.5 (write 'fn main() { ... }')",
                 ));
             }
             self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
@@ -456,7 +502,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     close_brace.line,
                     close_brace.column,
-                    "'main' is empty: v0.4 expects at least one statement",
+                    "'main' is empty: v0.5 expects at least one statement",
                 ));
             }
             Ok(FnDef {
@@ -510,7 +556,7 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Let) => self.parse_let(),
             Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
             _ => Err(self.err_here(format!(
-                "expected a statement but found {} (v0.4 statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'if ...', 'while ...', 'print(...)')",
+                "expected a statement but found {} (v0.5 statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'a[i] = ...', 'if ...', 'while ...', 'print(...)')",
                 self.found_desc()
             ))),
         }
@@ -588,8 +634,28 @@ impl<'a> Parser<'a> {
                     line: name_tok.line, column: name_tok.column,
                 })
             }
+            Some(TokenKind::LBracket) => {
+                // `a[i] = <expr>` — assign to an array element. Only a
+                // variable can be index-assigned (not `f()[0] = ...`):
+                // the variable is what mutability is checked against.
+                self.next(); // '['
+                let index = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket, "']' after the index")?;
+                self.expect(
+                    &TokenKind::Assign,
+                    "'=' after the index (to assign to the element)",
+                )?;
+                let value = self.parse_expr()?;
+                self.optional_semi();
+                Ok(Stmt::IndexAssign {
+                    name,
+                    index,
+                    value,
+                    line: name_tok.line, column: name_tok.column,
+                })
+            }
             _ => Err(self.err_here(format!(
-                "expected ':=' to declare '{}' or '=' to assign to it, but found {}",
+                "expected ':=' to declare '{}', '=' to assign to it, or '[...] =' to assign to an element, but found {}",
                 name,
                 self.found_desc()
             ))),
@@ -769,7 +835,24 @@ impl<'a> Parser<'a> {
                 line: minus_tok.line, column: minus_tok.column,
             });
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    /// Indexing binds tightest of all: `a[0] + 1` is `(a[0]) + 1`,
+    /// `-a[0]` is `-(a[0])`, and `a[0][1]` indexes a nested array.
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_primary()?;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+            let bracket_tok = self.next().unwrap().clone(); // '['
+            let index = self.parse_expr()?;
+            self.expect(&TokenKind::RBracket, "']' after the index")?;
+            expr = Expr::Index {
+                array: Box::new(expr),
+                index: Box::new(index),
+                line: bracket_tok.line, column: bracket_tok.column,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
@@ -838,12 +921,43 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen, "')' to close the parenthesised value")?;
                 Ok(expr)
             }
+            TokenKind::LBracket => {
+                // An array literal: `[1, 2, 3]`, or `[]` for empty.
+                let mut elems = Vec::new();
+                if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBracket)) {
+                    loop {
+                        elems.push(self.parse_expr()?);
+                        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "']' to close the array literal")?;
+                Ok(Expr::ArrayLit {
+                    elems,
+                    line: tok.line, column: tok.column,
+                })
+            }
+            TokenKind::Len => {
+                // The builtin `len(x)`. A keyword, so it is parsed
+                // here rather than as a call — it can never be a
+                // user function.
+                self.expect(&TokenKind::LParen, "'(' after 'len'")?;
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')' after the value in len(...)")?;
+                Ok(Expr::Len {
+                    value: Box::new(value),
+                    line: tok.line, column: tok.column,
+                })
+            }
             _ => Err(Diagnostic::new(
                 self.file,
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (v0.2 values: numbers, strings, true/false, variables, '(...)' , 'if ...')",
+                    "expected a value but found {} (v0.5 values: numbers, strings, true/false, variables, arrays '[...]', 'len(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),
@@ -1196,6 +1310,74 @@ mod tests {
         let d = parse_err("fn 42() { print(\"x\") }");
         assert!(d.message.contains("but found number '42'"), "{d:?}");
         assert_eq!((d.line, d.column), (1, 4));
+    }
+
+    #[test]
+    fn parses_array_literal_index_and_len() {
+        // v0.5: `[1, 2, 3]`, `a[0]`, `len(a)`.
+        let prog = parse_ok("fn main() { a := [1, 2, 3] print(a[0] + len(a)) }");
+        let body = main_block(&prog);
+        match &body[0] {
+            Stmt::Decl { value, .. } => match value {
+                Expr::ArrayLit { elems, .. } => assert_eq!(elems.len(), 3),
+                other => panic!("expected array literal, got {other:?}"),
+            },
+            other => panic!("expected declaration, got {other:?}"),
+        }
+        match &body[1] {
+            Stmt::Print { expr, .. } => match expr {
+                Expr::Binary { left, right, .. } => {
+                    assert!(matches!(&**left, Expr::Index { .. }));
+                    assert!(matches!(&**right, Expr::Len { .. }));
+                }
+                other => panic!("expected +, got {other:?}"),
+            },
+            other => panic!("expected print, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_empty_and_nested_arrays() {
+        let prog = parse_ok("fn main() { a := [] b := [[1], [2, 3]] print(b[1][0]) }");
+        let body = main_block(&prog);
+        match &body[0] {
+            Stmt::Decl { value, .. } => match value {
+                Expr::ArrayLit { elems, .. } => assert!(elems.is_empty()),
+                other => panic!("expected empty array, got {other:?}"),
+            },
+            other => panic!("expected declaration, got {other:?}"),
+        }
+        match &body[2] {
+            Stmt::Print { expr, .. } => match expr {
+                Expr::Index { array, .. } => {
+                    assert!(matches!(&**array, Expr::Index { .. }), "nested index");
+                }
+                other => panic!("expected index, got {other:?}"),
+            },
+            other => panic!("expected print, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_index_assignment() {
+        let prog = parse_ok("fn main() { a := [1, 2] a[0] = 9 }");
+        match &main_block(&prog)[1] {
+            Stmt::IndexAssign { name, .. } => assert_eq!(name, "a"),
+            other => panic!("expected index assignment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unclosed_array_literal() {
+        let d = parse_err("fn main() { a := [1, 2 }");
+        assert!(d.message.contains("']'"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_len_as_variable() {
+        // `len` is a keyword: it cannot name a variable.
+        let d = parse_err("fn main() { len := 5 }");
+        assert!(d.message.contains("expected a statement"), "{d:?}");
     }
 
     #[test]

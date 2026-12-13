@@ -1,0 +1,28 @@
+# Arrays in Grass v0.5 — literal, index, len, index-assign, print.
+# Run it: grass run examples/arrays.grass
+fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }
+
+fn main() {
+    a := [5, 2, 8, 1, 9, 3]
+    print(a)
+    print(len(a))
+    print(sum_from(a, 0))
+
+    # Bubble sort, in place: a is mutable (:=), so its elements can
+    # be assigned. An immutable array (let a = [...]) would refuse.
+    n := len(a)
+    i := 0
+    while i < n {
+        j := 0
+        while j + 1 < n - i {
+            if a[j] > a[j + 1] {
+                t := a[j]
+                a[j] = a[j + 1]
+                a[j + 1] = t
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    print(a)
+}

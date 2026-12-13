@@ -14,9 +14,16 @@
 //! compiles fast. LLVM is a later opt-in backend, not a v0 dependency.
 //!
 //! Values are uniformly 64-bit in generated code: integers are i64,
-//! booleans are i64 0/1, strings are pointers to NUL-terminated data.
-//! The IR carries each value's type, so codegen always knows which
-//! one it is looking at — it never guesses from the bits.
+//! booleans are i64 0/1, strings are pointers to NUL-terminated data,
+//! arrays (v0.5) are pointers to a heap block laid out as
+//! `[length, elem0, elem1, ...]` (one i64 each, allocated with
+//! `malloc`). The IR carries each value's type, so codegen always
+//! knows which one it is looking at — it never guesses from the
+//! bits. Indexing is bounds-checked: an out-of-range index calls a
+//! small helper that prints the index and the array length and exits
+//! with code 1, instead of reading arbitrary memory. Arrays are not
+//! freed yet in v0.5 — dropping is the borrow analysis's job, and it
+//! is not built yet; that cost is documented, not hidden.
 //!
 //! v0.3 functions: every Grass function is one Cranelift function.
 //! Parameters arrive as Cranelift block parameters and are stored
@@ -30,7 +37,7 @@ use std::path::Path;
 use std::process::Command;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{types, AbiParam, FuncRef, InstBuilder, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value};
+use cranelift_codegen::ir::{types, AbiParam, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
@@ -79,6 +86,14 @@ struct Emitter {
     funcs: HashMap<String, FuncRef>,
     puts_ref: FuncRef,
     printf_ref: Option<FuncRef>,
+    /// libc `malloc`, when the program builds an array (v0.5).
+    malloc_ref: Option<FuncRef>,
+    /// libc `strlen`, when the program measures a string (v0.5).
+    strlen_ref: Option<FuncRef>,
+    /// libc `putchar`, when the program prints an array (v0.5).
+    putchar_ref: Option<FuncRef>,
+    /// The bounds-error helper, when the program indexes (v0.5).
+    bounds_ref: Option<FuncRef>,
     /// Data objects for every string literal, by content — including
     /// the helper strings "%lld\n", "true" and "false" when they are
     /// needed. Sharing one object per distinct string keeps the
@@ -168,7 +183,86 @@ impl Emitter {
                 let call = builder.ins().call(func_ref, &arg_vals);
                 builder.inst_results(call)[0]
             }
+            IrExpr::ArrayLit { elems, .. } => {
+                // Elements first (they may call functions), then one
+                // malloc for [length, elem0, elem1, ...]. The block
+                // is never freed in v0.5 — dropping arrives with the
+                // borrow analysis; the leak is documented, not hidden.
+                let values: Vec<Value> = elems
+                    .iter()
+                    .map(|e| self.emit_expr(builder, module, e))
+                    .collect();
+                let size = builder
+                    .ins()
+                    .iconst(types::I64, ((elems.len() + 1) * 8) as i64);
+                let call = builder
+                    .ins()
+                    .call(self.malloc_ref.expect("malloc declared"), &[size]);
+                let ptr = builder.inst_results(call)[0];
+                let len_val = builder.ins().iconst(types::I64, elems.len() as i64);
+                builder.ins().store(MemFlagsData::new(), len_val, ptr, 0);
+                for (i, v) in values.iter().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::new(), *v, ptr, ((i + 1) * 8) as i32);
+                }
+                ptr
+            }
+            IrExpr::Index { array, index, .. } => {
+                let ptr = self.emit_expr(builder, module, array);
+                let idx = self.emit_expr(builder, module, index);
+                self.emit_bounds_check(builder, ptr, idx);
+                let offset = builder.ins().imul_imm_s(idx, 8);
+                let addr = builder.ins().iadd(ptr, offset);
+                builder.ins().load(types::I64, MemFlagsData::new(), addr, 8)
+            }
+            IrExpr::Len { value, is_string } => {
+                let v = self.emit_expr(builder, module, value);
+                if *is_string {
+                    let call = builder
+                        .ins()
+                        .call(self.strlen_ref.expect("strlen declared"), &[v]);
+                    builder.inst_results(call)[0]
+                } else {
+                    // The length is the first word of the array block.
+                    builder.ins().load(types::I64, MemFlagsData::new(), v, 0)
+                }
+            }
         }
+    }
+
+    /// Emit the runtime bounds check for `ptr[idx]`: if the index is
+    /// out of range, call the helper that prints it and exits. The
+    /// comparison is unsigned on purpose — a negative index becomes
+    /// a huge unsigned number, so one comparison catches both
+    /// `idx < 0` and `idx >= len`. Ends in the "ok" block, where the
+    /// caller continues.
+    fn emit_bounds_check(&mut self, builder: &mut FunctionBuilder, ptr: Value, idx: Value) {
+        let len = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 0);
+        let bad = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+        let err_block = builder.create_block();
+        let ok_block = builder.create_block();
+        builder.ins().brif(bad, err_block, &[], ok_block, &[]);
+        builder.switch_to_block(err_block);
+        builder.seal_block(err_block);
+        builder.ins().call(
+            self.bounds_ref.expect("bounds helper declared"),
+            &[idx, len],
+        );
+        // The helper exits the process, so this jump is never taken;
+        // it exists because the block needs a terminator.
+        builder.ins().jump(ok_block, &[]);
+        builder.switch_to_block(ok_block);
+        builder.seal_block(ok_block);
+    }
+
+    fn emit_putchar(&mut self, builder: &mut FunctionBuilder, ch: i64) {
+        let c = builder.ins().iconst(types::I32, ch);
+        builder
+            .ins()
+            .call(self.putchar_ref.expect("putchar declared"), &[c]);
     }
 
     /// Create the stack slot for `slot` (zero-initialised) and
@@ -253,10 +347,93 @@ impl Emitter {
                 let ptr = builder.ins().select(cond, true_ptr, false_ptr);
                 builder.ins().call(self.puts_ref, &[ptr]);
             }
+            IrType::Array(elem) => {
+                // `[elem, elem, ...]` plus a newline. The loop
+                // counter is a block parameter (SSA), so printing
+                // needs no stack slot of its own. Nested arrays and
+                // unknown element types are rejected by the
+                // typechecker before codegen ever runs.
+                let len = builder.ins().load(types::I64, MemFlagsData::new(), value, 0);
+                self.emit_putchar(builder, '[' as i64);
+                let header = builder.create_block();
+                let body = builder.create_block();
+                let exit = builder.create_block();
+                builder.append_block_param(header, types::I64);
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().jump(header, &[BlockArg::Value(zero)]);
+                builder.switch_to_block(header);
+                let i = builder.block_params(header)[0];
+                let cond = builder.ins().icmp(IntCC::SignedLessThan, i, len);
+                builder.ins().brif(cond, body, &[], exit, &[]);
+                builder.switch_to_block(body);
+                builder.seal_block(body);
+                // ", " before every element except the first.
+                let sep_block = builder.create_block();
+                let elem_block = builder.create_block();
+                let not_first = builder.ins().icmp_imm_s(IntCC::NotEqual, i, 0);
+                builder.ins().brif(not_first, sep_block, &[], elem_block, &[]);
+                builder.switch_to_block(sep_block);
+                builder.seal_block(sep_block);
+                self.emit_putchar(builder, ',' as i64);
+                self.emit_putchar(builder, ' ' as i64);
+                builder.ins().jump(elem_block, &[]);
+                builder.switch_to_block(elem_block);
+                builder.seal_block(elem_block);
+                let offset = builder.ins().imul_imm_s(i, 8);
+                let addr = builder.ins().iadd(value, offset);
+                let elem_val = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
+                self.emit_print_elem(builder, module, elem_val, &elem);
+                let next = builder.ins().iadd_imm_s(i, 1);
+                builder.ins().jump(header, &[BlockArg::Value(next)]);
+                // The header's back-edge predecessor (the jump just
+                // emitted) exists now, so it can be sealed.
+                builder.seal_block(header);
+                builder.switch_to_block(exit);
+                builder.seal_block(exit);
+                self.emit_putchar(builder, ']' as i64);
+                self.emit_putchar(builder, '\n' as i64);
+            }
             IrType::Unknown => {
                 // Unreachable: the typechecker rejects printing a
                 // value of unknown type before codegen ever runs.
                 unreachable!("typechecker must reject printing an unknown-typed value")
+            }
+        }
+    }
+
+    /// Print one array element, without a newline.
+    fn emit_print_elem(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        module: &mut ObjectModule,
+        value: Value,
+        elem_ty: &IrType,
+    ) {
+        match elem_ty {
+            IrType::Int => {
+                let fmt_ptr = self.string_ptr(builder, module, "%lld");
+                builder
+                    .ins()
+                    .call(self.printf_ref.expect("printf declared"), &[fmt_ptr, value]);
+            }
+            IrType::Str => {
+                let fmt_ptr = self.string_ptr(builder, module, "%s");
+                builder
+                    .ins()
+                    .call(self.printf_ref.expect("printf declared"), &[fmt_ptr, value]);
+            }
+            IrType::Bool => {
+                let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, value, 0);
+                let true_ptr = self.string_ptr(builder, module, "true");
+                let false_ptr = self.string_ptr(builder, module, "false");
+                let ptr = builder.ins().select(cond, true_ptr, false_ptr);
+                let fmt_ptr = self.string_ptr(builder, module, "%s");
+                builder
+                    .ins()
+                    .call(self.printf_ref.expect("printf declared"), &[fmt_ptr, ptr]);
+            }
+            IrType::Array(_) | IrType::Unknown => {
+                unreachable!("typechecker must reject printing nested or unknown-typed arrays")
             }
         }
     }
@@ -279,6 +456,20 @@ impl Emitter {
                     builder
                         .ins()
                         .stack_store(types::I64, v, stack_slot, 0);
+                }
+                IrInstr::IndexAssign { slot, index, value } => {
+                    let ptr = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*slot],
+                        0,
+                    );
+                    let idx = self.emit_expr(builder, module, index);
+                    self.emit_bounds_check(builder, ptr, idx);
+                    let v = self.emit_expr(builder, module, value);
+                    let offset = builder.ins().imul_imm_s(idx, 8);
+                    let addr = builder.ins().iadd(ptr, offset);
+                    builder.ins().store(MemFlagsData::new(), v, addr, 8);
                 }
                 IrInstr::Print { value } => {
                     let ty = value.ty();
@@ -346,47 +537,102 @@ impl Emitter {
     }
 }
 
+/// What the program needs from libc and the runtime helpers, found
+/// by scanning the IR before anything is declared — so a Hello
+/// World program does not carry `malloc` or the bounds helper it
+/// never uses.
+#[derive(Default)]
+struct Needs {
+    /// `printf("%lld\n", n)` — printing a number.
+    fmt_int: bool,
+    /// `printf("%lld", n)` — printing a number array element.
+    fmt_int_bare: bool,
+    /// `printf("%s", p)` — printing a string/boolean array element.
+    fmt_str_bare: bool,
+    /// The "true"/"false" strings — printing a boolean.
+    bool_strs: bool,
+    /// `malloc` — building an array.
+    malloc: bool,
+    /// `strlen` — measuring a string.
+    strlen: bool,
+    /// `putchar` — printing an array's brackets and separators.
+    putchar: bool,
+    /// The bounds-error helper — indexing an array.
+    bounds: bool,
+}
+
 /// Collect the string literals inside an expression (recursing into
-/// sub-expressions) into `strings`.
-fn collect_expr_strings(expr: &IrExpr, strings: &mut std::collections::HashSet<String>) {
+/// sub-expressions) into `strings`, and note what it needs.
+fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
     match expr {
         IrExpr::Str(s) => {
             strings.insert(s.clone());
         }
-        IrExpr::Neg(inner) => collect_expr_strings(inner, strings),
+        IrExpr::Neg(inner) => collect_expr(inner, strings, needs),
         IrExpr::Bin { left, right, .. } => {
-            collect_expr_strings(left, strings);
-            collect_expr_strings(right, strings);
+            collect_expr(left, strings, needs);
+            collect_expr(right, strings, needs);
         }
         IrExpr::Call { args, .. } => {
             for a in args {
-                collect_expr_strings(a, strings);
+                collect_expr(a, strings, needs);
             }
+        }
+        IrExpr::ArrayLit { elems, .. } => {
+            needs.malloc = true;
+            for e in elems {
+                collect_expr(e, strings, needs);
+            }
+        }
+        IrExpr::Index { array, index, .. } => {
+            needs.bounds = true;
+            collect_expr(array, strings, needs);
+            collect_expr(index, strings, needs);
+        }
+        IrExpr::Len { value, is_string } => {
+            if *is_string {
+                needs.strlen = true;
+            }
+            collect_expr(value, strings, needs);
         }
         _ => {}
     }
 }
 
-/// Collect every string literal in an instruction list, and whether
-/// any `print` prints a number (`need_fmt`) or a boolean (`need_bool`)
-/// — those two decide which helper strings ("%lld\n", "true",
-/// "false") get data objects. Recurses into nested blocks, so a
-/// `print` inside an `if` or a `while` is not missed.
-fn collect_strings_and_prints(
+/// Collect every string literal in an instruction list, and what
+/// the instructions need (see `Needs`). Recurses into nested
+/// blocks, so a `print` inside an `if` or a `while` is not missed.
+fn collect_instrs(
     instrs: &[IrInstr],
     strings: &mut std::collections::HashSet<String>,
-    need_fmt: &mut bool,
-    need_bool: &mut bool,
+    needs: &mut Needs,
 ) {
     for instr in instrs {
         match instr {
             IrInstr::Decl { .. } => {}
-            IrInstr::Store { value, .. } => collect_expr_strings(value, strings),
+            IrInstr::Store { value, .. } => collect_expr(value, strings, needs),
+            IrInstr::IndexAssign { index, value, .. } => {
+                needs.bounds = true;
+                collect_expr(index, strings, needs);
+                collect_expr(value, strings, needs);
+            }
             IrInstr::Print { value } => {
-                collect_expr_strings(value, strings);
+                collect_expr(value, strings, needs);
                 match value.ty() {
-                    IrType::Int => *need_fmt = true,
-                    IrType::Bool => *need_bool = true,
+                    IrType::Int => needs.fmt_int = true,
+                    IrType::Bool => needs.bool_strs = true,
+                    IrType::Array(elem) => {
+                        needs.putchar = true;
+                        match *elem {
+                            IrType::Int => needs.fmt_int_bare = true,
+                            IrType::Str => needs.fmt_str_bare = true,
+                            IrType::Bool => {
+                                needs.fmt_str_bare = true;
+                                needs.bool_strs = true;
+                            }
+                            IrType::Array(_) | IrType::Unknown => {}
+                        }
+                    }
                     IrType::Str | IrType::Unknown => {}
                 }
             }
@@ -395,18 +641,18 @@ fn collect_strings_and_prints(
                 then_body,
                 else_body,
             } => {
-                collect_expr_strings(cond, strings);
-                collect_strings_and_prints(then_body, strings, need_fmt, need_bool);
-                collect_strings_and_prints(else_body, strings, need_fmt, need_bool);
+                collect_expr(cond, strings, needs);
+                collect_instrs(then_body, strings, needs);
+                collect_instrs(else_body, strings, needs);
             }
             IrInstr::While {
                 cond_instrs,
                 cond,
                 body,
             } => {
-                collect_strings_and_prints(cond_instrs, strings, need_fmt, need_bool);
-                collect_expr_strings(cond, strings);
-                collect_strings_and_prints(body, strings, need_fmt, need_bool);
+                collect_instrs(cond_instrs, strings, needs);
+                collect_expr(cond, strings, needs);
+                collect_instrs(body, strings, needs);
             }
         }
     }
@@ -441,10 +687,22 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cranelift object builder: {}", e))?;
     let mut module = ObjectModule::new(builder);
 
-    // --- Declare the libc functions we call.
-    // `puts` prints a string plus a newline: exactly what v0's
-    // `print` of a string means. It lives in libc, so it is an
-    // Import: the linker resolves it, we never implement it.
+    // --- Scan the IR first: which strings exist, and what the
+    // program needs from libc (see `Needs`). A function's return
+    // expression can hold strings and arrays too.
+    let mut string_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut needs = Needs::default();
+    for func in &ir.functions {
+        collect_instrs(&func.body, &mut string_set, &mut needs);
+        if let Some(ret) = &func.ret {
+            collect_expr(ret, &mut string_set, &mut needs);
+        }
+    }
+
+    // --- Declare the libc functions we call. They live in libc, so
+    // they are Imports: the linker resolves them, we never implement
+    // them. `puts` prints a string plus a newline: exactly what
+    // `print` of a string means.
     let mut puts_sig = Signature::new(call_conv);
     puts_sig.params.push(AbiParam::new(pointer_ty));
     puts_sig.returns.push(AbiParam::new(types::I32));
@@ -463,6 +721,62 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     let printf_id = module
         .declare_function("printf", Linkage::Import, &printf_sig)
         .map_err(|e| format!("declare printf: {}", e))?;
+
+    // The v0.5 libc functions, declared only when the program needs
+    // them: `malloc` builds arrays, `strlen` measures strings,
+    // `putchar` prints array brackets, `exit` ends the process from
+    // the bounds-error helper.
+    let declare_libc = |module: &mut ObjectModule,
+                        name: &str,
+                        params: &[Type],
+                        returns: &[Type]|
+     -> Result<cranelift_module::FuncId, String> {
+        let mut sig = Signature::new(call_conv);
+        for p in params {
+            sig.params.push(AbiParam::new(*p));
+        }
+        for r in returns {
+            sig.returns.push(AbiParam::new(*r));
+        }
+        module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| format!("declare {}: {}", name, e))
+    };
+    let malloc_id = if needs.malloc {
+        Some(declare_libc(&mut module, "malloc", &[types::I64], &[pointer_ty])?)
+    } else {
+        None
+    };
+    let strlen_id = if needs.strlen {
+        Some(declare_libc(&mut module, "strlen", &[pointer_ty], &[types::I64])?)
+    } else {
+        None
+    };
+    let putchar_id = if needs.putchar {
+        Some(declare_libc(&mut module, "putchar", &[types::I32], &[types::I32])?)
+    } else {
+        None
+    };
+    let exit_id = if needs.bounds {
+        Some(declare_libc(&mut module, "exit", &[types::I32], &[])?)
+    } else {
+        None
+    };
+    // The bounds-error helper (defined below, once the strings
+    // exist): `grass.bounds_error(index, length)` prints the index
+    // and the array length, then exits with code 1.
+    let mut bounds_sig = Signature::new(call_conv);
+    bounds_sig.params.push(AbiParam::new(types::I64));
+    bounds_sig.params.push(AbiParam::new(types::I64));
+    let bounds_id = if needs.bounds {
+        Some(
+            module
+                .declare_function("grass.bounds_error", Linkage::Local, &bounds_sig)
+                .map_err(|e| format!("declare bounds helper: {}", e))?,
+        )
+    } else {
+        None
+    };
 
     // --- Declare every Grass function BEFORE defining any of them,
     // so calls work in every direction: recursion, mutual recursion,
@@ -494,25 +808,25 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     }
 
     // --- One data object per distinct string literal, plus the
-    // helper strings printing needs ("%lld\n", "true", "false").
+    // helper strings printing and the bounds helper need.
     // Collection is by content, so the order codegen emits in does
-    // not matter — every use looks its string up by value. A
-    // function's return expression can hold strings too.
-    let mut string_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut need_fmt = false;
-    let mut need_bool = false;
-    for func in &ir.functions {
-        collect_strings_and_prints(&func.body, &mut string_set, &mut need_fmt, &mut need_bool);
-        if let Some(ret) = &func.ret {
-            collect_expr_strings(ret, &mut string_set);
-        }
-    }
-    if need_fmt {
+    // not matter — every use looks its string up by value.
+    if needs.fmt_int {
         string_set.insert("%lld\n".to_string());
     }
-    if need_bool {
+    if needs.fmt_int_bare {
+        string_set.insert("%lld".to_string());
+    }
+    if needs.fmt_str_bare {
+        string_set.insert("%s".to_string());
+    }
+    if needs.bool_strs {
         string_set.insert("true".to_string());
         string_set.insert("false".to_string());
+    }
+    if needs.bounds {
+        string_set.insert("grass: index %lld out of bounds".to_string());
+        string_set.insert(" (array length %lld)\n".to_string());
     }
     let mut string_names: Vec<String> = string_set.into_iter().collect();
     string_names.sort();
@@ -522,11 +836,47 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         defined.insert(text.clone(), id);
     }
 
-    // --- Define each function: parameters into slots, body, return.
-    // The frontend needs to know the target's calling convention and
-    // pointer width; the module already knows both.
+    // --- Define the bounds-error helper, if the program indexes.
+    // It prints to stdout (the same stream as `print`, so output
+    // before the error stays in order) and exits with code 1.
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
+    if let (Some(bounds_id), Some(exit_id)) = (bounds_id, exit_id) {
+        ctx.func.signature = bounds_sig.clone();
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let printf_ref = module.declare_func_in_func(printf_id, builder.func);
+            let exit_ref = module.declare_func_in_func(exit_id, builder.func);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let args = builder.block_params(entry).to_vec();
+            let (index, len) = (args[0], args[1]);
+            for (fmt, value) in [
+                ("grass: index %lld out of bounds", index),
+                (" (array length %lld)\n", len),
+            ] {
+                let data_id = defined[fmt];
+                let local = module.declare_data_in_func(data_id, builder.func);
+                let fmt_ptr = builder.ins().symbol_value(pointer_ty, local);
+                builder.ins().call(printf_ref, &[fmt_ptr, value]);
+            }
+            let one = builder.ins().iconst(types::I32, 1);
+            builder.ins().call(exit_ref, &[one]);
+            // `exit` never returns; the return exists because the
+            // block needs a terminator.
+            builder.ins().return_(&[]);
+            builder.finalize(frontend_config);
+        }
+        module
+            .define_function(bounds_id, &mut ctx)
+            .map_err(|e| format!("define bounds helper: {}", e))?;
+        module.clear_context(&mut ctx);
+    }
+
+    // --- Define each function: parameters into slots, body, return.
     for ir_func in &ir.functions {
         ctx.func.signature = func_sigs[&ir_func.name].clone();
         let mut func_ctx = FunctionBuilderContext::new();
@@ -543,6 +893,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 funcs: func_refs,
                 puts_ref,
                 printf_ref: Some(printf_ref),
+                malloc_ref: malloc_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                strlen_ref: strlen_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                putchar_ref: putchar_id
+                    .map(|id| module.declare_func_in_func(id, builder.func)),
+                bounds_ref: bounds_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strings: defined.clone(),
                 pointer_ty,
             };

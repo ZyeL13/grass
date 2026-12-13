@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v0.3.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v0.5.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -19,8 +19,8 @@ Prinsip yang mengikat semua tahap:
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
 
-Status per 10 Des 2026 (v0.4.0, phone masih jalan 0.3.0 — pull
-v0.4 menunggu zyel pulang shift malam):
+Status per 13 Des 2026 (v0.5.0 collections selesai di repo; phone
+sudah jalan 0.4.0 sejak 13 Des 10:33 WIB, pull v0.5 menunggu zyel):
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -28,7 +28,7 @@ v0.4 menunggu zyel pulang shift malam):
 | 2 | Lexer & Tokenizer | ⚠️ Separuh (tanpa INDENT/DEDENT — sengaja) |
 | 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, tanpa error recovery) |
 | 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
-| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ❌ Belum sama sekali (target v0.5) |
+| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ⚠️ Heap/collections ✅ sejak v0.5 (array); borrow.rs ❌ belum (berikutnya) |
 | 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; tanpa drop insertion) |
 | 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, diagnostik tanpa kode/snippet/saran) |
 
@@ -102,14 +102,19 @@ emoticon `:)` / `:(` (diusulkan dan ditolak malam yang sama).
 
 ## 5. Ownership, Borrowing & Memory Strategy Analyzer (`compiler/src/borrow.rs`) — ❌ Belum
 
-**Target v0.5** — setelah heap/collections ada. Saat ini tidak ada
-file `borrow.rs`, tidak ada pelacakan lifetime/kepemilikan, tidak ada
-drop otomatis, tidak ada penolakan dangling/mut-aliasing/use-after-move.
-Wajar: sejauh ini semua value masih i64 uniform dan string masih data
-statis — belum ada yang dialokasikan di heap, jadi belum ada yang bisa
-di-borrow-check.
+**Heap/collections ✅ sejak v0.5 (13 Des 2026):** array literal
+`[1, 2, 3]`, indexing `a[0]` (bounds-check runtime dengan pesan
+error, bukan crash), builtin `len(a)`, index-assignment `a[0] = ...`
+(hanya array mutable), print array. Array dialokasikan di heap via
+`malloc` dengan layout `[length, elem0, ...]` dan **belum di-free**
+— biayanya dinyatakan terang-terangan, bukan disembunyikan.
 
-**Yang dikerjakan di v0.5:**
+**borrow.rs ❌ belum** — itu langkah berikutnya, sekarang setelah
+heap-nya benar-benar ada untuk dianalisis. Belum ada file
+`borrow.rs`, pelacakan lifetime/kepemilikan, drop otomatis, atau
+penolakan dangling/mut-aliasing/use-after-move.
+
+**Yang dikerjakan di borrow.rs (versi berikutnya):**
 
 - **Otomatis jika aman:** variabel lokal yang tidak lolos keluar scope
   dialokasikan di stack atau di-drop otomatis di akhir blok.
@@ -130,9 +135,9 @@ dengan stack slot per fungsi).
 **Yang belum ada:**
 
 - **CFG/SSA.** IR saat ini bukan Control Flow Graph / SSA form.
-- **Penyisipan drop/dealokasi deterministik.** Belum ada yang perlu
-  di-drop (lihat tahap 5); penyisipan ini datang bersama v0.5,
-  berdasarkan hasil analisis borrow.
+- **Penyisipan drop/dealokasi deterministik.** Sejak v0.5 array
+  hidup di heap dan belum di-free; penyisipan drop datang bersama
+  `borrow.rs`, berdasarkan hasil analisis borrow.
 
 ## 7. Native Codegen & Diagnostic Engine (`codegen.rs` & `diag.rs`) — ⚠️ Separuh besar
 
@@ -151,12 +156,17 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
 
 ## Rencana versi
 
-- **v0.4 — Types.** ✅ SELESAI 10 Des 2026 (93 tes, phone belum
-  pull — menunggu zyel pulang shift malam). Fokus khusus: pisahkan
-  `types.rs` (HIR + immutable-by-default `let`/`mut` + kolom error
-  akurat). Diputuskan 10 Des 2026.
-- **v0.5 — Heap & Ownership.** Collections (map/array) + `borrow.rs`
-  (tahap 5) + penyisipan drop di IR (tahap 6). Diputuskan 10 Des 2026.
+- **v0.4 — Types.** ✅ SELESAI 10 Des 2026 (93 tes; phone jalan
+  0.4.0 sejak 13 Des 2026). Fokus khusus: pisahkan `types.rs` (HIR +
+  immutable-by-default `let`/`mut` + kolom error akurat).
+  Diputuskan 10 Des 2026.
+- **v0.5 — Collections.** ✅ SELESAI 13 Des 2026 (112 tes, phone
+  belum pull). Array + index + `len` + index-assignment + print
+  array, heap via `malloc`, bounds-check runtime. Scope dipecah oleh
+  zyel 13 Des 2026: collections dulu, `borrow.rs` menyusul.
+- **Berikutnya — Ownership.** `borrow.rs` (tahap 5) + penyisipan
+  drop di IR (tahap 6): array berhenti bocor, compiler mulai
+  menolak yang tidak terbukti aman dan bertanya saat ada trade-off.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

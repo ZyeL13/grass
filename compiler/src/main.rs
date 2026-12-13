@@ -24,11 +24,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0.4)\n\
+        "grassc {VERSION} — Grass compiler core (v0.5)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -865,6 +865,261 @@ mod tests {
             }
             other => panic!("expected Compile, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn arrays_end_to_end() {
+        // v0.5: literal, print, len, index, index-assign, arrays as
+        // function arguments, and `first` at two element types in
+        // one program (generalization + instantiation).
+        let dir = test_dir("arrays");
+        let input = write_source(
+            &dir,
+            "arrays.grass",
+            "fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }\n\
+             fn first(a) => a[0]\n\
+             fn main() {\n\
+             \x20   a := [5, 2, 8, 1]\n\
+             \x20   print(a)\n\
+             \x20   print(len(a))\n\
+             \x20   print(sum_from(a, 0))\n\
+             \x20   print(first(a))\n\
+             \x20   print(first([\"x\", \"y\"]))\n\
+             \x20   a[0] = 99\n\
+             \x20   print(a)\n\
+             \x20   print(len(\"hello\"))\n\
+             \x20   print([true, false])\n\
+             }\n",
+        );
+        let output = dir.join("arrays");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "[5, 2, 8, 1]\n4\n16\n5\nx\n[99, 2, 8, 1]\n5\n[true, false]\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn array_bubble_sort() {
+        // v0.5: while loops + index assignment sort an array in
+        // place.
+        let dir = test_dir("bubble-sort");
+        let input = write_source(
+            &dir,
+            "sort.grass",
+            "fn main() {\n\
+             \x20   a := [5, 2, 8, 1, 9, 3]\n\
+             \x20   n := len(a)\n\
+             \x20   i := 0\n\
+             \x20   while i < n {\n\
+             \x20       j := 0\n\
+             \x20       while j + 1 < n - i {\n\
+             \x20           if a[j] > a[j + 1] {\n\
+             \x20               t := a[j]\n\
+             \x20               a[j] = a[j + 1]\n\
+             \x20               a[j + 1] = t\n\
+             \x20           }\n\
+             \x20           j = j + 1\n\
+             \x20       }\n\
+             \x20       i = i + 1\n\
+             \x20   }\n\
+             \x20   print(a)\n\
+             }\n",
+        );
+        let output = dir.join("sort");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("[1, 2, 3, 5, 8, 9]\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_arrays_and_empty_array() {
+        let dir = test_dir("nested-arrays");
+        let input = write_source(
+            &dir,
+            "nested.grass",
+            "fn main() {\n\
+             \x20   a := [[1, 2], [3]]\n\
+             \x20   print(a[0][1])\n\
+             \x20   print(len(a[0]))\n\
+             \x20   e := []\n\
+             \x20   print(len(e))\n\
+             }\n",
+        );
+        let output = dir.join("nested");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("2\n2\n0\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn array_bounds_error_is_a_message_not_a_crash() {
+        // v0.5: an out-of-range index prints the index and the array
+        // length and exits 1 — it does not read arbitrary memory.
+        let dir = test_dir("bounds");
+        let input = write_source(
+            &dir,
+            "oob.grass",
+            "fn main() {\n    a := [1, 2, 3]\n    print(a[5])\n}\n",
+        );
+        let output = dir.join("oob");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "grass: index 5 out of bounds (array length 3)\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn array_negative_index_error() {
+        let dir = test_dir("bounds-negative");
+        let input = write_source(
+            &dir,
+            "oob.grass",
+            "fn main() {\n    a := [1, 2, 3]\n    a[-1] = 9\n}\n",
+        );
+        let output = dir.join("oob");
+        assert!(compile_file(&input, &output, false).is_ok());
+        let (stdout, code) = run_binary(&output);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "grass: index -1 out of bounds (array length 3)\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_mixed_array_elements() {
+        let dir = test_dir("mixed-array");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    a := [1, \"two\"]\n    print(a)\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("mixed array must fail");
+        assert!(
+            diags[0].message.contains("same type"),
+            "{diags:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_index_string_and_number() {
+        let dir = test_dir("index-non-array");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    s := \"hi\"\n    print(s[0])\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("indexing a string must fail");
+        assert!(diags[0].message.contains("cannot index a string"), "{diags:?}");
+        let input = write_source(
+            &dir,
+            "bad2.grass",
+            "fn main() {\n    x := 5\n    print(x[0])\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("indexing a number must fail");
+        assert!(diags[0].message.contains("cannot index a number"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_len_of_number() {
+        let dir = test_dir("len-number");
+        let input = write_source(&dir, "bad.grass", "fn main() { print(len(42)) }\n");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("len of a number must fail");
+        assert!(diags[0].message.contains("len(...) needs"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_index_assign_immutable() {
+        // v0.5: an immutable array's elements cannot change either.
+        let dir = test_dir("index-assign-immutable");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    let a = [1, 2]\n    a[0] = 9\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false)
+            .expect_err("index-assign to let array must fail");
+        assert!(diags[0].message.contains("immutable"), "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (3, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_array_equality() {
+        let dir = test_dir("array-eq");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    print([1] == [1])\n}\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("array == must fail");
+        assert!(diags[0].message.contains("cannot compare arrays"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_print_nested_array() {
+        let dir = test_dir("print-nested");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    print([[1]])\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false)
+            .expect_err("printing a nested array must fail");
+        assert!(diags[0].message.contains("nested arrays"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_infinite_type() {
+        // `f([a])` would need `a` to be an array of itself, forever:
+        // the occurs check refuses it instead of looping.
+        let dir = test_dir("infinite-type");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn f(a) => f([a])\nfn main() { print(f(1)) }\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("infinite type must fail");
+        assert!(diags[0].message.contains("infinite type"), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_caller_defined_before_callee_is_still_checked() {
+        // Inference soundness regression: before v0.5, bodies were
+        // checked in definition order and a call to a not-yet-checked
+        // function did not constrain the caller's variables, so this
+        // compiled and printed a string pointer times two. Checking
+        // callees first (and generalizing) closes the hole.
+        let dir = test_dir("type-hole");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn f(x) => g(x)\nfn g(y) => y * 2\nfn main() { print(f(\"hi\")) }\n",
+        );
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("f(\"hi\") must fail");
+        assert!(
+            diags[0].message.contains("expects a number"),
+            "{diags:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

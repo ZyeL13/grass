@@ -30,6 +30,10 @@ pub enum TokenKind {
     /// The keyword `mut` (v0.4: `let mut x = ...` declares a mutable
     /// variable — the same as `x := ...`).
     Mut,
+    /// The keyword `len` (v0.5: the builtin `len(x)` — the length of
+    /// an array or a string). A keyword, not an identifier, so it can
+    /// never be shadowed by a variable or function of the same name.
+    Len,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -47,6 +51,10 @@ pub enum TokenKind {
     LBrace,
     /// `}`
     RBrace,
+    /// `[` — opens an array literal (`[1, 2, 3]`) or an index (`a[0]`).
+    LBracket,
+    /// `]`
+    RBracket,
     /// `;` — optional after a statement, accepted for comfort.
     Semi,
     /// `,` — separates parameters and call arguments.
@@ -157,6 +165,22 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
             '}' => {
                 tokens.push(Token {
                     kind: TokenKind::RBrace,
+                    line,
+                    column: col,
+                });
+                advance!();
+            }
+            '[' => {
+                tokens.push(Token {
+                    kind: TokenKind::LBracket,
+                    line,
+                    column: col,
+                });
+                advance!();
+            }
+            ']' => {
+                tokens.push(Token {
+                    kind: TokenKind::RBracket,
                     line,
                     column: col,
                 });
@@ -335,6 +359,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "false" => TokenKind::False,
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,
+                    "len" => TokenKind::Len,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -348,7 +373,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (v0.3 understands identifiers, numbers, string literals, ( ) {{ }} ; , # comments, and := = == != < <= > >= + - * / % =>)", c),
+                    format!("unexpected character '{}' (v0.5 understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , # comments, and := = == != < <= > >= + - * / % =>)", c),
                 ));
             }
         }
@@ -508,6 +533,32 @@ mod tests {
                 TokenKind::Ident("y".to_string()),
                 TokenKind::Assign,
                 TokenKind::Number("2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_brackets_and_len_keyword() {
+        // v0.5: `[`/`]` are tokens and `len` is a keyword.
+        let toks = lex("test.grass", "a := [1, 2]\nprint(len(a))").unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::ColonEq,
+                TokenKind::LBracket,
+                TokenKind::Number("1".to_string()),
+                TokenKind::Comma,
+                TokenKind::Number("2".to_string()),
+                TokenKind::RBracket,
+                TokenKind::Print,
+                TokenKind::LParen,
+                TokenKind::Len,
+                TokenKind::LParen,
+                TokenKind::Ident("a".to_string()),
+                TokenKind::RParen,
+                TokenKind::RParen,
             ]
         );
     }
