@@ -1,4 +1,4 @@
-# Grass v0.9.0 — Block Functions
+# Grass v0.10.0 — Diagnostics & Formatter
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -101,6 +101,12 @@ fn main() {
 }
 ```
 
+Diagnostics & formatter (v0.10): errors show the source line
+with a caret under the column. `grass fmt file.grass` reindents by
+brace depth (4 spaces), trims trailing space, collapses blank
+lines; `grass fmt --check` verifies without writing. Line content
+is otherwise untouched.
+
 Block functions (v0.9): `fn name(params) { ... return expr }`
 alongside one-line `=>` bodies. Every path must return (checked),
 parameters are mutable, owned locals drop at the return after the
@@ -127,7 +133,7 @@ until a policy exists. The compiler core (`grassc`) never prompts:
 it reports decisions as JSON and the Go CLI renders the dialogue —
 see `examples/dialog.grass`.
 
-The v0.9 grammar is exactly this shape:
+The v0.10 grammar is exactly this shape:
 
 ```text
 program     := fn_def+
@@ -162,7 +168,7 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.9
+Anything else is a clean diagnostic, not a crash. Deliberate v0.10
 limits (each with a diagnostic, never a silent miscompile): no
 no string or array comparison, no string
 indexing, no chained
@@ -276,7 +282,7 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.9
+## What is deliberately NOT in v0.10
 
 - RC fallback, user-facing `clone()`, freeing nested array elements
 - More decision kinds (v0.7 asks about ambiguous ownership only)
@@ -360,7 +366,7 @@ grass/
 ./scripts/test.sh
 ```
 
-148 automated tests (135 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+149 automated tests (135 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

@@ -202,8 +202,10 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   (148 tes). Setiap jalur wajib return (dicek), parameter mutable,
   local owned di-drop di return setelah nilai disimpan, provenance
   return gabung ke summary yang sama. Detail: BUILD-REPORT §20.
-- **Berikutnya (jalur v1.0.0):** v0.10 diagnostik snippet +
-  `grass fmt`, lalu v1.0.0 audit + freeze grammar.
+- **v0.10 — Diagnostik + formatter.** ✅ SELESAI 13 Des 2026
+  (149 tes). Error menampilkan baris sumber + caret; `grass fmt`
+  [--check] reindent per kedalaman kurung. Detail: BUILD-REPORT §21.
+- **Berikutnya:** v1.0.0 audit + freeze grammar.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

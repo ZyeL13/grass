@@ -1226,3 +1226,16 @@ i64 fallthrough for block functions.
 Verified: 148 tests (135 Rust + 13 Go; 2 stale tests updated for
 the new legality), clippy 0 warnings. Example
 `examples/blockfn.grass`: negative/zero/positive/10.
+
+## 21. v0.10.0 — Diagnostics & formatter (13 Dec 2026)
+
+Go CLI renders the offending source line with a caret under the
+diagnostic column. `grass fmt [--check] file.grass`: reindent by
+brace depth (4 spaces, braces in strings/comments ignored), trim
+trailing space, collapse 2+ blank lines, single final newline;
+line content otherwise untouched (conservative by design).
+Usage header no longer says v0.6.
+
+Verified: 149 tests (135 Rust + 14 Go, 1 new formatter test
+including brace-in-string), snippet + fmt + fmt --check exercised
+by hand. Grammar unchanged from v0.9.

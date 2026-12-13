@@ -430,3 +430,17 @@ func TestRunSignalExitCode(t *testing.T) {
 		t.Fatalf("exit code %d, want 128+signal:\n%s", code, out)
 	}
 }
+
+func TestFormatGrass(t *testing.T) {
+	src := "fn main() {\n        x := 1\n\n\nprint(x)   \n}\n"
+	want := "fn main() {\n    x := 1\n\n    print(x)\n}\n"
+	if got := formatGrass(src); got != want {
+		t.Errorf("formatGrass = %q, want %q", got, want)
+	}
+	// Braces in strings/comments do not change depth.
+	src2 := "fn main() {\nprint(\"} # {\")\nprint(1)\n}\n"
+	want2 := "fn main() {\n    print(\"} # {\")\n    print(1)\n}\n"
+	if got := formatGrass(src2); got != want2 {
+		t.Errorf("formatGrass strings = %q, want %q", got, want2)
+	}
+}

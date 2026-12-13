@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "0.9.0"
+const version = "0.10.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -46,19 +46,20 @@ type decision struct {
 }
 
 func usage() string {
-	return `grass ` + version + ` — Grass toolchain (v0.6)
+	return `grass ` + version + ` — Grass toolchain
 
 Usage:
   grass run <file.grass>            compile and run the program
   grass build <file.grass> [-o out] compile to a native executable
   grass check <file.grass>          check only, do not leave a binary behind
+  grass fmt [--check] <file.grass>   format a source file in place
   grass version                      show versions of grass and grassc
 
 Ownership trade-offs (v0.7): --interactive asks and records the
 answer in grass.policy next to the source; --strict refuses to
 assume without a policy. Default (auto) chooses safely and says so.
 
-v0.6 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):
+Grammar sketch (full grammar in README):
   fn square(x) => x * x     // a function: no types, body is one expression
   fn main() {
       x := 40 + 2            // declare mutable (64-bit integer)
@@ -242,15 +243,127 @@ func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
 	return true
 }
 
-// printDiagnostics renders diagnostics the way a human reads them.
+// printDiagnostics renders diagnostics the way a human reads them,
+// with the offending source line and a caret under the column (v0.10).
 func printDiagnostics(diags []diagnostic) {
 	for _, d := range diags {
 		if d.Line > 0 {
 			fmt.Fprintf(os.Stderr, "%s:%d:%d: error: %s\n", d.File, d.Line, d.Column, d.Message)
+			if src, err := os.ReadFile(d.File); err == nil {
+				lines := strings.Split(string(src), "\n")
+				if d.Line <= len(lines) {
+					text := strings.TrimRight(lines[d.Line-1], " \t\r")
+					fmt.Fprintf(os.Stderr, "  %s\n", text)
+					col := d.Column
+					if col < 1 {
+						col = 1
+					}
+					fmt.Fprintf(os.Stderr, "  %s^\n", strings.Repeat(" ", col-1))
+				}
+			}
 		} else {
 			fmt.Fprintf(os.Stderr, "%s: error: %s\n", d.File, d.Message)
 		}
 	}
+}
+
+// formatGrass is the v0.10 formatter: reindent by brace depth
+// (4 spaces), trim trailing space, collapse 2+ blank lines, end
+// with one newline. Line content is otherwise untouched — strings
+// and comments are never rewritten. Braces inside strings/comments
+// do not count.
+func formatGrass(src string) string {
+	var out []string
+	depth := 0
+	blank := false
+	for _, raw := range strings.Split(src, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			if !blank && len(out) > 0 {
+				out = append(out, "")
+			}
+			blank = true
+			continue
+		}
+		blank = false
+		opens, closes := braceDelta(line)
+		indent := depth
+		if strings.HasPrefix(line, "}") {
+			indent = depth - 1
+		}
+		if indent < 0 {
+			indent = 0
+		}
+		out = append(out, strings.Repeat("    ", indent)+line)
+		depth += opens - closes
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	for len(out) > 0 && out[len(out)-1] == "" {
+		out = out[:len(out)-1]
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func braceDelta(line string) (opens, closes int) {
+	inStr := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inStr {
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '#':
+			return opens, closes
+		case '{':
+			opens++
+		case '}':
+			closes++
+		}
+	}
+	return opens, closes
+}
+
+func cmdFmt(args []string) int {
+	check := false
+	var files []string
+	for _, a := range args {
+		if a == "--check" {
+			check = true
+		} else {
+			files = append(files, a)
+		}
+	}
+	if len(files) != 1 {
+		fmt.Fprint(os.Stderr, "usage: grass fmt [--check] <file.grass>\n")
+		return 2
+	}
+	src, err := os.ReadFile(files[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return 1
+	}
+	formatted := formatGrass(string(src))
+	if check {
+		if formatted != string(src) {
+			fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", files[0], files[0])
+			return 1
+		}
+		return 0
+	}
+	if err := os.WriteFile(files[0], []byte(formatted), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 // compile compiles and, on failure, prints diagnostics and reports false.
@@ -443,6 +556,8 @@ func run(args []string) int {
 		return cmdBuild(args[1:])
 	case "check":
 		return cmdCheck(args[1:])
+	case "fmt":
+		return cmdFmt(args[1:])
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":
