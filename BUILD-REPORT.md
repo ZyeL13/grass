@@ -896,10 +896,140 @@ while zyel slept after his night shift.
 
 ### Open items
 
-- Fresh-clone verification and push record: added after the push
-  (docs-only commit, rides the next snapshot push — same pattern
-  as §14).
-- Phone run: phone is on 0.4.0 (confirmed 13 Dec 2026); pull/build
-  of v0.5 waits for zyel.
-- Next: `borrow.rs` + drop insertion (arrays stop leaking), per
-  ROADMAP. `|>` + `?` + `match` after that.
+- Fresh-clone verification from GitHub: **PASS** — cloned
+  `https://github.com/ZyeL13/grass` at `e018e393` into a fresh
+  directory, `./scripts/test.sh` printed `== All tests passed ==`
+  (101 Rust + 11 Go). The release build, `grass version`, arrays /
+  fib runs, bounds-error and type-hole checks in the table above
+  were verified in the main repo (same tree, same commit content);
+  they were not re-run inside the fresh clone.
+- Push record: snapshot `69225a97` (26 files, incl.
+  `examples/arrays.grass`; carried local docs commit `7004520`
+  content too) + exec-bit fix `e018e393` (GitHub `main` head).
+  Local `main` is `0f2c5ab` (v0.5 code) plus this doc update
+  (local only, rides the next snapshot push).
+- Phone run: **confirmed** — phone runs 0.5.0 since 13 Dec 2026
+  ~11:10 WIB (zyel pulled, rebuilt, `examples/arrays.grass` printed
+  `[5, 2, 8, 1, 9, 3]`, `6`, `28`, `[1, 2, 3, 5, 8, 9]` on the phone).
+- Next: `borrow.rs` + drop insertion (arrays stop leaking) — done
+  in v0.6, §16 below.
+
+## 16. v0.6 — Ownership: borrow.rs v1, moves and drops (13 Dec 2026)
+
+### Scope decision
+
+Zyel chose the scope on 13 Dec 2026 11:33 WIB (tapped option, on his
+day off): **borrow.rs v1 — ownership + drop, arrays stop leaking**;
+the interactive dialog later. Rationale recorded in ROADMAP: the
+dialog needs real strategies to choose between, and those need the
+ownership foundation first. (Same chat: `Cargo.toml`/`Cargo.lock`
+cannot be renamed — fixed Cargo names; Grass's own future manifest
+name is zyel's to choose.)
+
+### What was built
+
+New module `compiler/src/borrow.rs` (~900 lines), a pass between the
+typechecker and lowering: HIR in, rewritten HIR out (drops and moves
+explicit), or diagnostics. Grammar unchanged — ownership is analysis,
+not syntax.
+
+- **Move semantics.** Every array has one owner. `b := a` moves;
+  using `a` afterwards is a compile error at the exact column naming
+  the new owner (`cannot use 'a': its array was moved to 'b' ...`).
+  Reassigning revives. Numbers/strings/booleans still copy.
+- **Borrows.** `len(a)`, `a[0]`, `print(a)`, and arguments to
+  functions that only look are borrows. An element (`row := m[0]`)
+  is borrowed from its array, never owned, so reassigning `row`
+  cannot free `m`'s element.
+- **Function summaries.** Per parameter: borrow / consumed (stored
+  in the result, `fn wrap(x) => [x]`) / may-return (`fn id(x) => x`)
+  / both; per result: fresh / borrowed / aliases these parameters /
+  alias-anything (the conservative seed for recursive groups).
+  Computed callees-first over mutually-recursive groups (the
+  typechecker's Tarjan grouping, now shared), widening to a fixpoint.
+  So `print(id(b))` borrows `b` but `c := id(b)` moves it, and a
+  recursive `grow(a, n)` that may return its argument moves the
+  argument when the result is stored.
+- **Drops.** Owned arrays are freed at the end of `main` (reverse
+  declaration order), on reassignment (`drop_old`), each iteration
+  for loop-body declarations, and at statement end for temporaries
+  (`print([1, 2])`, `len([1, 2])`, condition temporaries each
+  iteration). Moving nulls the source slot and `free(NULL)` is a
+  no-op, so a drop is safe on every control-flow path — including
+  move-in-one-branch, which is a maybe-moved error to *use* but
+  never a double-free to drop.
+- **Flow analysis.** Branch joins widen (live/moved → maybe-moved;
+  owned/borrowed → ambiguous, not dropped); loops iterate to a
+  fixpoint, diagnostics collected only on the final pass. A variable
+  declared inside a branch/loop and used after is an error
+  (`may not be initialized`) for arrays.
+- **IR/codegen.** `IrExpr::MoveVar` (load + null slot),
+  `IrInstr::Drop` / `NullSlot`, owned temporaries lowered to temp
+  slots freed at statement/condition end (mark-scoped, so an inner
+  construct never frees an enclosing temporary early), all slots
+  created and zeroed at function entry (a drop before the first
+  declaration frees NULL; a loop declaration no longer zeroes the
+  previous pointer before dropping it), libc `free` declared only
+  when the program drops something.
+- **Example:** `examples/ownership.grass` — move, revive, borrow
+  through `id`, move through `id`, borrowed element, 100k-iteration
+  loop declaration, temporary.
+
+### Bugs found by adversarial testing (all fixed before release)
+
+1. **Recursive fresh argument freed early.** `grow([7], n - 1)`
+   wrapped `[7]` as an owned temporary because the summary said the
+   parameter was borrowed; the frame freed it before the caller used
+   the returned pointer (garbage output). Fix: an argument the callee
+   may return (`Returned` usage) is never an owned temporary; if the
+   result is only borrowed, the call itself is the temporary.
+2. **Provenance gated on resolved type.** Inside a polymorphic body
+   `first(a) => a[0]` has element type Unknown, so the result looked
+   non-array and the summary said "fresh" — the caller owned (and
+   later freed) `m`'s element. Fix: provenance never gates on the
+   resolved type; consumption effects gate on whether the variable
+   actually holds an array.
+3. **Fresh conflated with non-array.** `print(square(7))` wrapped
+   the number 49 as an owned temporary and freed it (segfault). Fix:
+   `RetProv::NonArray` is distinct from `Fresh`; the alias-result
+   provenance seeds from the join identity, so `id(42)` stays a
+   number.
+
+### Honest v1 limits (leaks, never unsoundness)
+
+- Elements of a dropped nested array are not freed (outer block
+  only); replacing an element leaks the old element.
+- A variable that owns on one branch and borrows on another
+  (ambiguous) is not dropped.
+- An `if` value fresh on one branch and a moved variable on the
+  other leaks conservatively; recursive summaries assume the result
+  may alias any parameter.
+- No interactive dialog, no policy file, no RC, no `clone()` yet —
+  where a trade-off exists, v1 picks the safe answer and states the
+  cost here and in the README.
+
+### Verification (VM, 13 Dec 2026)
+
+| Check | Result |
+|---|---|
+| `cargo test` (Rust) | **114 passed** (was 101; +13 ownership end-to-end/error tests) |
+| `go vet` / `gofmt` | clean |
+| `go test` (Go CLI) | **11 passed** |
+| `./scripts/test.sh` | **PASS — 125 tests: 114 Rust + 11 Go** |
+| `cargo clippy --all-targets` | **0 warnings** |
+| Release build | `grassc 0.6.0` |
+| `grass version` | `grass 0.6.0` / `grassc 0.6.0` |
+| `grass run examples/ownership.grass` | `[1, 2, 3]`, `[9, 9]`, `[1, 2, 3]` ×3, `[1, 2]`, `[3, 4]`, `4999950000`, `[7, 8, 9]` |
+| `grass run examples/arrays.grass` | unchanged: `[5, 2, 8, 1, 9, 3]`, `6`, `28`, `[1, 2, 3, 5, 8, 9]` |
+| Use-after-move | `cannot use 'a': its array was moved to 'b' ...` at 4:11, exit 1 |
+| `cargo check --target aarch64-linux-android` | PASS |
+| `GOOS=android GOARCH=arm64 go build` | PASS, ARM aarch64 PIE, `/system/bin/linker64` |
+
+### Open items
+
+- Fresh-clone verification and push record: filled in after the
+  snapshot push, below.
+- Phone run: phone is on 0.5.0 (confirmed 13 Dec 2026); pull/build
+  of v0.6 waits for zyel (day off today, morning shift Mon 14 Dec).
+- Next scope undecided: interactive dialog + policy file, `push` /
+  `for` QoL, or the parked JSON/HTTP/verifier arc.

@@ -1,4 +1,4 @@
-# Grass v0.5.0 — Collections
+# Grass v0.6.0 — Ownership
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -9,15 +9,16 @@ Compiler** — *"a language that asks before it assumes."*
 Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
-**v0.5 is the first version with heap values.** v0.3 proved the
+**v0.6 is the first version that frees memory.** v0.3 proved the
 language can compose (functions), v0.4 gave it a type system
-(`compiler/src/types.rs`, immutable-by-default variables). v0.5 adds
-**arrays**: literals, indexing, `len`, element assignment, and
-printing — allocated on the heap with `malloc`, bounds-checked at
-runtime. No interactive dialog, no policy file, no ownership
-inference or borrow checking yet, no package manager, no LSP. Those
-come later — v0.5 is collections first, on purpose: the borrow
-analysis needs something on the heap to reason about.
+(`compiler/src/types.rs`, immutable-by-default variables), v0.5 put
+arrays on the heap. v0.6 adds **ownership** (`compiler/src/borrow.rs`):
+every array has exactly one owner, the compiler inserts the `free`
+calls, and using an array after giving it away is a compile error —
+Rust-style safety, inferred, with no annotations and no garbage
+collector. No interactive dialog or policy file yet: v0.6 picks the
+safe conservative answer where a trade-off exists, and states the
+cost. The dialog comes when there are strategies to choose between.
 
 ```grass
 fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
@@ -55,9 +56,24 @@ keyword (it also measures strings). Indexing is bounds-checked: an
 out-of-range index prints `grass: index 5 out of bounds (array length
 3)` and exits with code 1 — it never reads arbitrary memory. An
 immutable array's elements cannot change either; `:=` / `let mut`
-arrays can be index-assigned. Arrays are not freed yet in v0.5 —
-dropping arrives with the borrow analysis, and that cost is stated,
-not hidden.
+arrays can be index-assigned.
+
+Ownership (v0.6): every array has exactly one owner. `b := a`
+*moves* the array — `a` is empty afterwards, and using it is a
+compile error that names where the array went (`cannot use 'a': its
+array was moved to 'b'`). Assigning `a` a new array revives it.
+Looking at an array does not take it: `len(a)`, `a[0]`, `print(a)`,
+and passing it to a function that only looks are *borrows*. Storing
+a call result that may be the argument itself (`c := id(b)`) moves
+it; an element (`row := m[0]`) is borrowed from its array, never
+owned. Owned arrays are freed at the end of `main`, on reassignment,
+each loop iteration for loop-declared arrays, and at statement end
+for temporaries like `print([1, 2])`. Numbers, strings and booleans
+still copy freely. Honest limits, stated not hidden: elements of a
+dropped nested array are not freed yet (only the outer block), and
+a variable that owns on one branch and borrows on another is not
+dropped — a possible leak in rare cases, never a double-free. See
+`examples/ownership.grass`.
 
 ```grass
 fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }
@@ -71,7 +87,7 @@ fn main() {
 }
 ```
 
-The v0.5 grammar is exactly this shape:
+The v0.6 grammar is exactly this shape (unchanged from v0.5 — ownership is analysis, not syntax):
 
 ```text
 program     := fn_def+
@@ -100,13 +116,14 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v0.5
+Anything else is a clean diagnostic, not a crash. Deliberate v0.6
 limits (each with a diagnostic, never a silent miscompile): no
 `&&`/`||`, no `break`, no string or array comparison, no string
 indexing, no `push` (arrays have a fixed length), no chained
 comparisons (`a < b < c`), no type annotations, no block-bodied
 functions (only `main` has a block), division or remainder by zero
-traps at runtime, arrays are not freed yet. Type errors point at the
+traps at runtime, nested array elements are not freed yet. Type and
+ownership errors point at the
 exact line *and* column; the message always names the variable or
 operator involved.
 
@@ -124,7 +141,7 @@ GO  ·  grass CLI            cmd/grass/        (Go 1.27)
     |    grassc compile <file> -o <out> --diagnostics-json
     v
 RUST · grassc               compiler/         (Rust 1.100.1)
-    |  lexer -> parser -> AST -> types (HIR) -> IR
+    |  lexer -> parser -> AST -> types (HIR) -> borrow -> IR
     |  Cranelift codegen -> object file -> link with `cc`
     v
 Native executable (puts "Hello, Grass")
@@ -213,10 +230,10 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v0.5
+## What is deliberately NOT in v0.6
 
 - Interactive compiler dialog / project policy file
-- Ownership inference, borrow checking, RC fallback, freeing arrays
+- RC fallback, `clone()`, freeing nested array elements
 - Package manager, modules, imports
 - LSP / formatter / `grass test`
 - Type annotations, block-bodied functions, custom types, `&&`/`||`,
@@ -224,13 +241,13 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
   `main:` as an entry point (`fn main()` stays)
 - LLVM backend, optimisations (`opt-level = none` on purpose)
 
-Each of those is a later version. The v0.5 scope was chosen by zyel
-on 13 Dec 2026: collections first (array + index + `len`), with
-`borrow.rs` after the heap exists to analyse. The wider "Grass
+Each of those is a later version. The v0.6 scope was chosen by zyel
+on 13 Dec 2026: `borrow.rs` v1 — ownership + drop, arrays stop
+leaking — with the interactive dialog after. The wider "Grass
 Native Expression v0" proposal (`=>` function bodies, `type`
 declarations, `|>` pipelines, `?` error propagation, `match`) is a
 roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
-§12–§15.
+§12–§16.
 
 ## Troubleshooting
 
@@ -265,6 +282,7 @@ grass/
 ├── examples/functions.grass  everyday untyped functions
 ├── examples/letmut.grass  the v0.4 proof program (let / let mut / :=)
 ├── examples/arrays.grass  the v0.5 proof program (arrays + bubble sort)
+├── examples/ownership.grass  the v0.6 proof program (moves, borrows, drops)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -278,6 +296,7 @@ grass/
 │       ├── lexer.rs     source text -> tokens (+ lexer tests)
 │       ├── ast.rs       tokens -> AST (parser) (+ parser tests)
 │       ├── types.rs     AST -> typecheck + HIR (inference, let/mut)
+│       ├── borrow.rs    HIR -> ownership analysis (moves, drops)
 │       ├── ir.rs        HIR -> Grass IR (slots + lowering)
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
 │       └── diag.rs      diagnostics (human + JSON)
@@ -292,7 +311,7 @@ grass/
 ./scripts/test.sh
 ```
 
-112 automated tests (101 Rust + 11 Go), run by that script:
+125 automated tests (114 Rust + 11 Go), run by that script:
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -324,7 +343,14 @@ grass/
   index-assigning an immutable array, array equality, printing a
   nested array), inference soundness (infinite type refused; a
   caller defined before its callee is still type-checked against
-  what the callee demands), a `while` condition that is itself an
+  what the callee demands), ownership (move and revive, use-after-move
+  naming the new owner at the exact column, borrow vs move through
+  `id`, borrowed elements surviving reassignment, `wrap` consuming
+  its argument, loop declarations dropping the previous iteration,
+  temporaries freed, recursive results aliasing their argument,
+  maybe-moved in a branch, declared-in-branch used after, moving
+  twice into one literal, index-assigning a moved array, numbers
+  still copying), a `while` condition that is itself an
   `if` value
   (re-evaluated every iteration), `-o hello.o` producing a runnable
   executable, and no intermediate object file left behind.
@@ -338,5 +364,5 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§15 for the audit
-follow-up and the v0.2–v0.5 build records.
+come back silently. See `BUILD-REPORT.md` §8–§16 for the audit
+follow-up and the v0.2–v0.6 build records.

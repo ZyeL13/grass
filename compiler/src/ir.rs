@@ -15,6 +15,11 @@
 //! `While` carry their bodies as nested instruction lists, and
 //! `While` carries the instructions that compute its condition,
 //! because the condition is re-evaluated on every iteration.
+//!
+//! Since v0.6 the HIR arriving here has been through ownership
+//! analysis (`borrow.rs`): moves, drops and owned temporaries are
+//! explicit, and lowering turns them into `MoveVar` reads, `Drop`
+//! instructions and temporary slots freed at statement end.
 
 use std::collections::HashMap;
 
@@ -47,6 +52,10 @@ pub enum IrExpr {
     Bool(bool),
     /// A variable's stack slot, with the type it was declared as.
     Var { slot: usize, ty: IrType },
+    /// A consuming read of a variable's slot (v0.6 move): load the
+    /// pointer, then null the slot so the variable's drop frees
+    /// nothing — ownership has moved to the consumer.
+    MoveVar { slot: usize, ty: IrType },
     Neg(Box<IrExpr>),
     Bin {
         op: IrBinOp,
@@ -85,6 +94,7 @@ impl IrExpr {
             IrExpr::Str(_) => IrType::Str,
             IrExpr::Bool(_) => IrType::Bool,
             IrExpr::Var { ty, .. } => ty.clone(),
+            IrExpr::MoveVar { ty, .. } => ty.clone(),
             IrExpr::Neg(_) => IrType::Int,
             IrExpr::Bin { ty, .. } => ty.clone(),
             IrExpr::Call { ty, .. } => ty.clone(),
@@ -121,6 +131,13 @@ pub enum IrInstr {
     /// `print(value)` — a number, a string, true/false, or an array
     /// of those.
     Print { value: IrExpr },
+    /// Free the array pointer in a slot (v0.6 drop). The slot holds
+    /// NULL if the array was moved away; `free(NULL)` is a no-op.
+    Drop { slot: usize },
+    /// Null a slot (v0.6): ownership moved through a call whose
+    /// result was stored elsewhere, so this variable must not free
+    /// the array at its drop.
+    NullSlot { slot: usize },
     /// `if cond { then } else { else }`. An empty `else_body` means
     /// there was no `else`.
     If {
@@ -166,6 +183,9 @@ struct Lower {
     /// Reset for every function; slots are per-function.
     env: HashMap<String, usize>,
     next_slot: usize,
+    /// Temporary slots holding owned temporaries (v0.6) that must be
+    /// freed at the end of the enclosing statement or condition.
+    pending_drops: Vec<usize>,
 }
 
 impl Lower {
@@ -173,7 +193,34 @@ impl Lower {
         Lower {
             env: HashMap::new(),
             next_slot: 0,
+            pending_drops: Vec::new(),
         }
+    }
+
+    /// Emit drops for pending owned temporaries added since `mark`,
+    /// newest first. The mark matters: a temporary created by an
+    /// enclosing expression must not be freed by an inner
+    /// construct's flush — its value is not consumed yet.
+    fn flush_drops(&mut self, mark: usize, out: &mut Vec<IrInstr>) {
+        for slot in self.pending_drops.drain(mark..).rev() {
+            out.push(IrInstr::Drop { slot });
+        }
+    }
+
+    /// If owned temporaries were created since `mark`, materialise
+    /// `value` into a slot first so their drops can run after it is
+    /// computed but before it is consumed (a condition, a return
+    /// value).
+    fn materialise(&mut self, mark: usize, value: IrExpr, out: &mut Vec<IrInstr>) -> IrExpr {
+        if self.pending_drops.len() == mark {
+            return value;
+        }
+        let ty = value.ty();
+        let slot = self.alloc_slot();
+        out.push(IrInstr::Decl { slot, ty: ty.clone() });
+        out.push(IrInstr::Store { slot, value });
+        self.flush_drops(mark, out);
+        IrExpr::Var { slot, ty }
     }
 
     fn alloc_slot(&mut self) -> usize {
@@ -190,12 +237,28 @@ impl Lower {
             HirExpr::Int(value) => IrExpr::Int(*value),
             HirExpr::Str(value) => IrExpr::Str(value.clone()),
             HirExpr::Bool(value) => IrExpr::Bool(*value),
-            HirExpr::Var { name, ty } => {
+            HirExpr::Var { name, ty, mv, .. } => {
                 let slot = *self
                     .env
                     .get(name)
                     .expect("typechecker proved the variable exists");
-                IrExpr::Var { slot, ty: ty.clone() }
+                if *mv {
+                    IrExpr::MoveVar { slot, ty: ty.clone() }
+                } else {
+                    IrExpr::Var { slot, ty: ty.clone() }
+                }
+            }
+            HirExpr::OwnedTemp(inner) => {
+                // A fresh array nobody owns: store it in a temporary
+                // slot and free it when the enclosing statement (or
+                // condition) finishes.
+                let ty = inner.ty();
+                let ir = self.lower_expr(inner, out);
+                let slot = self.alloc_slot();
+                out.push(IrInstr::Decl { slot, ty: ty.clone() });
+                out.push(IrInstr::Store { slot, value: ir });
+                self.pending_drops.push(slot);
+                IrExpr::Var { slot, ty }
             }
             HirExpr::Neg(inner) => IrExpr::Neg(Box::new(self.lower_expr(inner, out))),
             HirExpr::Bin {
@@ -232,22 +295,29 @@ impl Lower {
                 else_expr,
                 ty,
             } => {
+                let mark = self.pending_drops.len();
                 let cond_ir = self.lower_expr(cond, out);
+                let cond_ir = self.materialise(mark, cond_ir, out);
                 // Each branch lowers into its own list, so a nested
                 // `if` value inside a branch lands inside that branch.
+                // Owned temporaries created inside a branch are freed
+                // inside that branch, after its value is stored.
+                let temp = self.alloc_slot();
+                let mark = self.pending_drops.len();
                 let mut then_out = Vec::new();
                 let then_ir = self.lower_expr(then_expr, &mut then_out);
-                let mut else_out = Vec::new();
-                let else_ir = self.lower_expr(else_expr, &mut else_out);
-                let temp = self.alloc_slot();
                 then_out.push(IrInstr::Store {
                     slot: temp,
                     value: then_ir,
                 });
+                self.flush_drops(mark, &mut then_out);
+                let mut else_out = Vec::new();
+                let else_ir = self.lower_expr(else_expr, &mut else_out);
                 else_out.push(IrInstr::Store {
                     slot: temp,
                     value: else_ir,
                 });
+                self.flush_drops(mark, &mut else_out);
                 out.push(IrInstr::Decl { slot: temp, ty: ty.clone() });
                 out.push(IrInstr::If {
                     cond: cond_ir,
@@ -298,27 +368,69 @@ impl Lower {
 
     /// Lower one statement, appending its instructions to `out`.
     fn lower_stmt(&mut self, stmt: &HirStmt, out: &mut Vec<IrInstr>) {
+        let mark = self.pending_drops.len();
         match stmt {
-            HirStmt::Decl { name, value, .. } => {
+            HirStmt::Decl {
+                name,
+                value,
+                drop_old,
+                ..
+            } => {
                 // The declared type comes from the HIR, not the
                 // lowered value — they agree, but reading it here
                 // keeps `HirExpr::ty` honest.
                 let ty = value.ty();
-                let ir = self.lower_expr(value, out);
                 let slot = self.alloc_slot();
                 self.env.insert(name.clone(), slot);
+                let ir = self.lower_expr(value, out);
+                // A declaration inside a loop body re-executes: drop
+                // the previous iteration's array. The new value is
+                // materialised first, because computing it may read
+                // (or move) the very slot being dropped.
+                let ir = if *drop_old {
+                    let temp = self.alloc_slot();
+                    out.push(IrInstr::Decl { slot: temp, ty: ty.clone() });
+                    out.push(IrInstr::Store { slot: temp, value: ir });
+                    out.push(IrInstr::Drop { slot });
+                    IrExpr::Var { slot: temp, ty: ty.clone() }
+                } else {
+                    ir
+                };
                 out.push(IrInstr::Decl { slot, ty });
                 out.push(IrInstr::Store { slot, value: ir });
             }
-            HirStmt::Assign { name, value } => {
+            HirStmt::Assign {
+                name,
+                value,
+                drop_old,
+            } => {
                 let slot = *self
                     .env
                     .get(name)
                     .expect("typechecker proved the variable exists");
                 let ir = self.lower_expr(value, out);
+                // Drop the old array before storing the new one,
+                // materialising the new value first: `a = wrap(a)`
+                // moves `a` while computing the right-hand side, so
+                // by drop time the slot is already NULL.
+                let ir = if *drop_old {
+                    let ty = ir.ty();
+                    let temp = self.alloc_slot();
+                    out.push(IrInstr::Decl { slot: temp, ty: ty.clone() });
+                    out.push(IrInstr::Store { slot: temp, value: ir });
+                    out.push(IrInstr::Drop { slot });
+                    IrExpr::Var { slot: temp, ty }
+                } else {
+                    ir
+                };
                 out.push(IrInstr::Store { slot, value: ir });
             }
-            HirStmt::IndexAssign { name, index, value } => {
+            HirStmt::IndexAssign {
+                name,
+                index,
+                value,
+                ..
+            } => {
                 let slot = *self
                     .env
                     .get(name)
@@ -337,6 +449,7 @@ impl Lower {
                 else_body,
             } => {
                 let cond_ir = self.lower_expr(cond, out);
+                let cond_ir = self.materialise(mark, cond_ir, out);
                 let mut then_out = Vec::new();
                 for s in then_body {
                     self.lower_stmt(s, &mut then_out);
@@ -354,10 +467,12 @@ impl Lower {
             HirStmt::While { cond, body } => {
                 // The condition is lowered into its own list, because
                 // it is re-evaluated on every iteration: if the
-                // condition contains an `if` value, its temporary
-                // must be re-set each time around the loop.
+                // condition contains an `if` value or an owned
+                // temporary, it must be re-set (and re-freed) each
+                // time around the loop.
                 let mut cond_out = Vec::new();
                 let cond_ir = self.lower_expr(cond, &mut cond_out);
+                let cond_ir = self.materialise(mark, cond_ir, &mut cond_out);
                 let mut body_out = Vec::new();
                 for s in body {
                     self.lower_stmt(s, &mut body_out);
@@ -372,7 +487,23 @@ impl Lower {
                 let ir = self.lower_expr(value, out);
                 out.push(IrInstr::Print { value: ir });
             }
+            HirStmt::Drop { name } => {
+                let slot = *self
+                    .env
+                    .get(name)
+                    .expect("borrow analysis only drops declared variables");
+                out.push(IrInstr::Drop { slot });
+            }
+            HirStmt::MoveNull { name } => {
+                let slot = *self
+                    .env
+                    .get(name)
+                    .expect("borrow analysis only nulls declared variables");
+                out.push(IrInstr::NullSlot { slot });
+            }
         }
+        // Owned temporaries created by this statement die with it.
+        self.flush_drops(mark, out);
     }
 
     /// Lower one HIR function: parameters get slots first (in
@@ -381,6 +512,7 @@ impl Lower {
     fn lower_function(&mut self, func: &HirFunction) -> IrFunction {
         self.env.clear();
         self.next_slot = 0;
+        self.pending_drops.clear();
         let mut param_slots = Vec::new();
         for param in &func.params {
             let slot = self.alloc_slot();
@@ -395,7 +527,13 @@ impl Lower {
                 }
                 None
             }
-            HirBody::Expr(expr) => Some(self.lower_expr(expr, &mut body)),
+            HirBody::Expr(expr) => {
+                let ret = self.lower_expr(expr, &mut body);
+                // Owned temporaries in the body (`len([1, 2])`) are
+                // freed before returning, after the return value is
+                // materialised.
+                Some(self.materialise(0, ret, &mut body))
+            }
         };
         IrFunction {
             name: func.name.clone(),

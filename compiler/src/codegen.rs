@@ -88,6 +88,8 @@ struct Emitter {
     printf_ref: Option<FuncRef>,
     /// libc `malloc`, when the program builds an array (v0.5).
     malloc_ref: Option<FuncRef>,
+    /// libc `free`, when the program drops an array (v0.6).
+    free_ref: Option<FuncRef>,
     /// libc `strlen`, when the program measures a string (v0.5).
     strlen_ref: Option<FuncRef>,
     /// libc `putchar`, when the program prints an array (v0.5).
@@ -124,6 +126,18 @@ impl Emitter {
                 builder
                     .ins()
                     .stack_load(types::I64, types::I64, self.slots[*slot], 0)
+            }
+            IrExpr::MoveVar { slot, .. } => {
+                // A move (v0.6): take the pointer, null the slot so
+                // the variable's drop frees nothing.
+                let v = builder
+                    .ins()
+                    .stack_load(types::I64, types::I64, self.slots[*slot], 0);
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder
+                    .ins()
+                    .stack_store(types::I64, zero, self.slots[*slot], 0);
+                v
             }
             IrExpr::Neg(inner) => {
                 let v = self.emit_expr(builder, module, inner);
@@ -265,21 +279,22 @@ impl Emitter {
             .call(self.putchar_ref.expect("putchar declared"), &[c]);
     }
 
-    /// Create the stack slot for `slot` (zero-initialised) and
-    /// remember it. Used by `Decl` and by parameter setup; slots are
-    /// always created in increasing order, so a resize is safe.
-    fn create_slot(&mut self, builder: &mut FunctionBuilder, slot: usize) -> StackSlot {
-        let stack_slot =
-            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0));
-        if self.slots.len() <= slot {
-            self.slots.resize(slot + 1, stack_slot);
-        }
-        self.slots[slot] = stack_slot;
+    /// Create every stack slot up front and zero it (v0.6). Slots
+    /// used to be created and zeroed by `Decl` as it executed; with
+    /// drops, a slot must hold NULL before its first declaration
+    /// executes (a drop frees whatever is there, and `free(NULL)`
+    /// is a no-op), and a declaration inside a loop must not zero
+    /// the previous iteration's pointer before dropping it.
+    fn create_slots(&mut self, builder: &mut FunctionBuilder, count: usize) {
         let zero = builder.ins().iconst(types::I64, 0);
-        builder
-            .ins()
-            .stack_store(types::I64, zero, stack_slot, 0);
-        stack_slot
+        for _ in 0..count {
+            let stack_slot = builder
+                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0));
+            builder
+                .ins()
+                .stack_store(types::I64, zero, stack_slot, 0);
+            self.slots.push(stack_slot);
+        }
     }
 
     /// Store an incoming argument into a parameter's stack slot.
@@ -290,10 +305,9 @@ impl Emitter {
         slot: usize,
         arg: Value,
     ) {
-        let stack_slot = self.create_slot(builder, slot);
         builder
             .ins()
-            .stack_store(types::I64, arg, stack_slot, 0);
+            .stack_store(types::I64, arg, self.slots[slot], 0);
     }
 
     /// Convert a boolean Cranelift value to i64 0/1. (Cranelift 0.138
@@ -447,8 +461,26 @@ impl Emitter {
     ) {
         for instr in instrs {
             match instr {
-                IrInstr::Decl { slot, .. } => {
-                    self.create_slot(builder, *slot);
+                IrInstr::Decl { .. } => {
+                    // Slots are created and zeroed at function entry
+                    // (v0.6); a declaration is just the store after it.
+                }
+                IrInstr::Drop { slot } => {
+                    let ptr = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*slot],
+                        0,
+                    );
+                    builder
+                        .ins()
+                        .call(self.free_ref.expect("free declared"), &[ptr]);
+                }
+                IrInstr::NullSlot { slot } => {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder
+                        .ins()
+                        .stack_store(types::I64, zero, self.slots[*slot], 0);
                 }
                 IrInstr::Store { slot, value } => {
                     let v = self.emit_expr(builder, module, value);
@@ -553,6 +585,8 @@ struct Needs {
     bool_strs: bool,
     /// `malloc` — building an array.
     malloc: bool,
+    /// `free` — dropping an array (v0.6).
+    free: bool,
     /// `strlen` — measuring a string.
     strlen: bool,
     /// `putchar` — printing an array's brackets and separators.
@@ -610,6 +644,8 @@ fn collect_instrs(
     for instr in instrs {
         match instr {
             IrInstr::Decl { .. } => {}
+            IrInstr::Drop { .. } => needs.free = true,
+            IrInstr::NullSlot { .. } => {}
             IrInstr::Store { value, .. } => collect_expr(value, strings, needs),
             IrInstr::IndexAssign { index, value, .. } => {
                 needs.bounds = true;
@@ -675,6 +711,88 @@ fn define_string(
         .define_data(data_id, &data_desc)
         .map_err(|e| format!("define string data: {}", e))?;
     Ok(data_id)
+}
+
+/// How many stack slots a function needs: one past the highest slot
+/// index mentioned anywhere in its IR (v0.6 creates them all at
+/// entry, zeroed).
+fn slot_count(func: &crate::ir::IrFunction) -> usize {
+    fn expr_max(expr: &IrExpr, max: &mut usize) {
+        match expr {
+            IrExpr::Var { slot, .. } | IrExpr::MoveVar { slot, .. } => {
+                *max = (*max).max(slot + 1);
+            }
+            IrExpr::Neg(inner) => expr_max(inner, max),
+            IrExpr::Bin { left, right, .. } => {
+                expr_max(left, max);
+                expr_max(right, max);
+            }
+            IrExpr::Call { args, .. } => {
+                for a in args {
+                    expr_max(a, max);
+                }
+            }
+            IrExpr::ArrayLit { elems, .. } => {
+                for e in elems {
+                    expr_max(e, max);
+                }
+            }
+            IrExpr::Index { array, index, .. } => {
+                expr_max(array, max);
+                expr_max(index, max);
+            }
+            IrExpr::Len { value, .. } => expr_max(value, max),
+            _ => {}
+        }
+    }
+    fn instrs_max(instrs: &[IrInstr], max: &mut usize) {
+        for instr in instrs {
+            match instr {
+                IrInstr::Decl { slot, .. }
+                | IrInstr::Drop { slot }
+                | IrInstr::NullSlot { slot } => {
+                    *max = (*max).max(slot + 1);
+                }
+                IrInstr::Store { slot, value } => {
+                    *max = (*max).max(slot + 1);
+                    expr_max(value, max);
+                }
+                IrInstr::IndexAssign { slot, index, value } => {
+                    *max = (*max).max(slot + 1);
+                    expr_max(index, max);
+                    expr_max(value, max);
+                }
+                IrInstr::Print { value } => expr_max(value, max),
+                IrInstr::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    expr_max(cond, max);
+                    instrs_max(then_body, max);
+                    instrs_max(else_body, max);
+                }
+                IrInstr::While {
+                    cond_instrs,
+                    cond,
+                    body,
+                } => {
+                    instrs_max(cond_instrs, max);
+                    expr_max(cond, max);
+                    instrs_max(body, max);
+                }
+            }
+        }
+    }
+    let mut max = 0;
+    for slot in &func.params {
+        max = max.max(slot + 1);
+    }
+    instrs_max(&func.body, &mut max);
+    if let Some(ret) = &func.ret {
+        expr_max(ret, &mut max);
+    }
+    max
 }
 
 /// Lower the IR module to a Cranelift object file at `obj_path`.
@@ -744,6 +862,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     };
     let malloc_id = if needs.malloc {
         Some(declare_libc(&mut module, "malloc", &[types::I64], &[pointer_ty])?)
+    } else {
+        None
+    };
+    let free_id = if needs.free {
+        Some(declare_libc(&mut module, "free", &[pointer_ty], &[])?)
     } else {
         None
     };
@@ -894,6 +1017,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 puts_ref,
                 printf_ref: Some(printf_ref),
                 malloc_ref: malloc_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                free_ref: free_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strlen_ref: strlen_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 putchar_ref: putchar_id
                     .map(|id| module.declare_func_in_func(id, builder.func)),
@@ -908,6 +1032,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.switch_to_block(entry);
             builder.seal_block(entry);
             let args = builder.block_params(entry).to_vec();
+            emitter.create_slots(&mut builder, slot_count(ir_func));
             for (i, slot) in ir_func.params.iter().enumerate() {
                 emitter.define_param_slot(&mut builder, *slot, args[i]);
             }

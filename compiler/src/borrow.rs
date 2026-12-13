@@ -1,0 +1,1099 @@
+//! Ownership, borrowing and drop analysis (v0.6) — ROADMAP stage 5.
+//!
+//! WHY this file exists: v0.5 put arrays on the heap and never freed
+//! them. This pass proves who owns every array, inserts the `free`
+//! calls (drops), and rejects programs that would use an array after
+//! giving it away. It runs on the HIR (typed, named) between the
+//! typechecker and lowering, and returns a rewritten HIR with drops
+//! and moves made explicit. No interactive dialog yet: where a
+//! trade-off exists, v0.6 picks the safe conservative answer and the
+//! cost (a possible leak, never a crash) is documented, not hidden.
+//!
+//! The model, in one paragraph: every array has exactly one owner.
+//! Declaring `b := a` *moves* the array from `a` to `b`; using `a`
+//! afterwards is a compile error until `a` is assigned a new array.
+//! Reading an array without taking it — `len(a)`, `a[0]`, `print(a)`,
+//! passing it to a function that only looks — is a *borrow* and
+//! changes nothing. Owned arrays are freed at the end of `main`, on
+//! reassignment, and (for temporaries like `print([1, 2])`) at the
+//! end of the statement. Moving nulls the source slot, and
+//! `free(NULL)` is a no-op, so a drop is safe on every control-flow
+//! path even when a move happened in only one branch.
+//!
+//! Functions get a *summary*: for each parameter, whether the
+//! function borrows it, consumes it (stores it inside the returned
+//! value), or may return it directly (`fn id(x) => x`); and whether
+//! the result is fresh, borrowed (an element, `fn first(a) => a[0]`),
+//! or aliases some parameters. Summaries are computed callees-first
+//! over mutually-recursive groups, widening until stable — the same
+//! grouping the typechecker uses. A recursive function's result is
+//! conservatively assumed to alias its parameters unless the group
+//! proves otherwise by widening from that assumption... it cannot
+//! narrow, so recursion stays conservative: the caller moves the
+//! argument when it stores the result. That can leak in rare cases;
+//! it can never double-free.
+//!
+//! Honest v0.6 limits (leaks, never unsoundness): elements of a
+//! dropped nested array are not freed (only the outer block);
+//! a variable that owns on one branch and borrows on another is not
+//! dropped; an `if` value that is fresh on one branch and a moved
+//! variable on the other leaks the fresh array's would-be owner slot
+//! accounting conservatively. Each is a place the interactive
+//! compiler will later ask instead of assume.
+
+use std::collections::HashMap;
+
+use crate::diag::Diagnostic;
+use crate::types::{
+    callee_first_groups, HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType,
+};
+
+/// Where an array value came from — its provenance. The analysis
+/// tracks this for every array-valued expression so it knows what
+/// consuming the value means: freeing it later, moving a variable,
+/// or leaving it alone because somebody else owns it.
+#[derive(Debug, Clone, PartialEq)]
+enum Prov {
+    /// Not an array (number, string, boolean): untracked, copies.
+    NonArray,
+    /// Newly allocated here: whoever consumes it owns it.
+    Fresh,
+    /// Exactly this variable's array, read directly.
+    Var(String),
+    /// Borrowed from inside something else (an array element, or a
+    /// function's borrowed result). The source variable, when known.
+    /// Borrowed values are never freed by the borrower.
+    Borrowed(Option<String>),
+    /// A call result that may alias one of these variables' arrays
+    /// (the function may return its argument). Consuming it moves
+    /// those variables.
+    AliasVars(Vec<String>),
+}
+
+/// Join two provenances at a control-flow merge (the branches of an
+/// `if` value). Widening only: the result must cover both.
+fn join_prov(a: Prov, b: Prov) -> Prov {
+    use Prov::*;
+    match (a, b) {
+        (NonArray, x) | (x, NonArray) => x,
+        (Fresh, Fresh) => Fresh,
+        (Fresh, Borrowed(s)) | (Borrowed(s), Fresh) => Borrowed(s),
+        (Fresh, Var(v)) | (Var(v), Fresh) => AliasVars(vec![v]),
+        (Fresh, AliasVars(vs)) | (AliasVars(vs), Fresh) => AliasVars(vs),
+        (Var(x), Var(y)) => {
+            if x == y {
+                Var(x)
+            } else {
+                AliasVars(vec![x, y])
+            }
+        }
+        (Var(v), AliasVars(mut vs)) | (AliasVars(mut vs), Var(v)) => {
+            if !vs.contains(&v) {
+                vs.push(v);
+            }
+            AliasVars(vs)
+        }
+        (AliasVars(mut xs), AliasVars(ys)) => {
+            for y in ys {
+                if !xs.contains(&y) {
+                    xs.push(y);
+                }
+            }
+            AliasVars(xs)
+        }
+        (Borrowed(x), Borrowed(y)) => Borrowed(if x == y { x } else { None }),
+        // Moving the variable covers the borrowed case too: the
+        // consumer takes the whole structure, element included.
+        (Var(v), Borrowed(_)) | (Borrowed(_), Var(v)) => AliasVars(vec![v]),
+        (AliasVars(vs), Borrowed(_)) | (Borrowed(_), AliasVars(vs)) => AliasVars(vs),
+    }
+}
+
+/// How a function uses one parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Usage {
+    /// Only looks at it (`len`, index, print, pass to a borrower).
+    Borrow,
+    /// Stores it inside the returned value (`fn wrap(x) => [x]`):
+    /// the caller moves the argument into the call.
+    Consumed,
+    /// May return it directly (`fn id(x) => x`): the caller borrows
+    /// the argument, and moves it only if it stores the result.
+    Returned,
+    /// Both, depending on the branch (`if c { [a] } else { a }`):
+    /// the caller moves the argument into the call, and the result
+    /// may alias it.
+    ConsumedOrReturned,
+}
+
+fn join_usage(a: Usage, b: Usage) -> Usage {
+    use Usage::*;
+    match (a, b) {
+        (Borrow, x) | (x, Borrow) => x,
+        (ConsumedOrReturned, _) | (_, ConsumedOrReturned) => ConsumedOrReturned,
+        (Consumed, Consumed) => Consumed,
+        (Returned, Returned) => Returned,
+        (Consumed, Returned) | (Returned, Consumed) => ConsumedOrReturned,
+    }
+}
+
+/// What a function's result aliases.
+#[derive(Debug, Clone, PartialEq)]
+enum RetProv {
+    /// Not an array: nothing to own or free.
+    NonArray,
+    /// A fresh array: the caller owns it.
+    Fresh,
+    /// Borrowed from inside an argument (an element): the caller
+    /// must not free it.
+    Borrowed,
+    /// May be exactly one of these parameters, returned directly.
+    AliasParams(Vec<usize>),
+    /// May alias any parameter, or be borrowed: the conservative
+    /// assumption for recursive functions.
+    AliasAny,
+}
+
+fn join_ret(a: RetProv, b: RetProv) -> RetProv {
+    use RetProv::*;
+    match (a, b) {
+        (NonArray, x) | (x, NonArray) => x,
+        (Fresh, x) | (x, Fresh) => x,
+        (AliasAny, _) | (_, AliasAny) => AliasAny,
+        (Borrowed, Borrowed) => Borrowed,
+        (AliasParams(mut xs), AliasParams(ys)) => {
+            for y in ys {
+                if !xs.contains(&y) {
+                    xs.push(y);
+                }
+            }
+            AliasParams(xs)
+        }
+        (Borrowed, AliasParams(_)) | (AliasParams(_), Borrowed) => AliasAny,
+    }
+}
+
+/// One function's ownership summary.
+#[derive(Debug, Clone, PartialEq)]
+struct Summary {
+    usage: Vec<Usage>,
+    ret: RetProv,
+}
+
+/// Whether a variable's array is still usable here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MoveState {
+    Live,
+    Moved,
+    /// Moved on some path (a branch, a loop iteration): using it
+    /// here might read a nulled slot, so it is an error too.
+    MaybeMoved,
+}
+
+/// Whether a variable owns its array (and must drop it) or borrows
+/// it (and must not).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Own {
+    Owned,
+    Borrowed,
+    /// Owned on one path, borrowed on another: not dropped (the
+    /// owned path leaks; freeing could free a borrowed array).
+    Ambiguous,
+}
+
+/// What the analysis knows about one variable at one program point.
+#[derive(Debug, Clone, PartialEq)]
+struct VarState {
+    /// Arrays are tracked; numbers/strings/booleans copy freely.
+    /// Parameters are conservatively `true`: a parameter may be an
+    /// array at some call sites, and the summary must cover those.
+    is_array: bool,
+    /// Declared on every path to here. A variable declared inside a
+    /// branch or loop body is not definitely initialized after it.
+    init: bool,
+    moved: MoveState,
+    own: Own,
+    /// Where the array went, for the error message, when known.
+    moved_to: Option<String>,
+}
+
+type State = HashMap<String, VarState>;
+
+/// Join two states at a control-flow merge. Widening only, which is
+/// what makes the loop fixpoint terminate.
+fn join_state(a: &State, b: &State) -> State {
+    let mut out = State::new();
+    for (name, x) in a {
+        match b.get(name) {
+            Some(y) => {
+                out.insert(
+                    name.clone(),
+                    VarState {
+                        is_array: x.is_array || y.is_array,
+                        init: x.init && y.init,
+                        moved: match (x.moved, y.moved) {
+                            (MoveState::Live, MoveState::Live) => MoveState::Live,
+                            (MoveState::Moved, MoveState::Moved) => MoveState::Moved,
+                            _ => MoveState::MaybeMoved,
+                        },
+                        own: if x.own == y.own { x.own } else { Own::Ambiguous },
+                        moved_to: if x.moved_to == y.moved_to {
+                            x.moved_to.clone()
+                        } else {
+                            None
+                        },
+                    },
+                );
+            }
+            None => {
+                // Declared on only one path: not definitely
+                // initialized after the merge.
+                let mut only = x.clone();
+                only.init = false;
+                out.insert(name.clone(), only);
+            }
+        }
+    }
+    for (name, y) in b {
+        if !a.contains_key(name) {
+            let mut only = y.clone();
+            only.init = false;
+            out.insert(name.clone(), only);
+        }
+    }
+    out
+}
+
+/// Is this expression's value consumed (stored somewhere owning) or
+/// only looked at?
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pos {
+    Owning,
+    Borrowing,
+    /// An argument the callee may return directly. Like borrowing
+    /// (the variable is not moved), except a fresh array here is
+    /// NOT an owned temporary: it may come back as the result, and
+    /// freeing it at statement end would free the caller's value.
+    /// If the result is only borrowed (`print(id([1]))`), the call
+    /// itself is wrapped as the temporary instead.
+    ReturnedArg,
+}
+
+struct Analyzer<'a> {
+    file: &'a str,
+    summaries: HashMap<String, Summary>,
+    diags: Vec<Diagnostic>,
+    /// Diagnostics are only collected on the final pass; fixpoint
+    /// warm-up iterations would report the same error repeatedly,
+    /// and with narrower state than the final one.
+    collect: bool,
+    /// Variables whose slot must be nulled after the current
+    /// statement because a call result aliasing them was consumed.
+    pending_nulls: Vec<String>,
+    /// Inside a function body: how each parameter has been used so
+    /// far. `None` in `main`.
+    usage: Option<HashMap<String, Usage>>,
+    /// Declaration order in `main`, for end-of-main drops in reverse.
+    decl_order: Vec<String>,
+}
+
+impl<'a> Analyzer<'a> {
+    fn diag(&mut self, line: usize, column: usize, message: String) {
+        if self.collect {
+            self.diags.push(Diagnostic::new(self.file, line, column, message));
+        }
+    }
+
+    /// Check a variable use: definitely initialized, not moved.
+    fn check_usable(&mut self, name: &str, line: usize, column: usize, state: &State) {
+        let Some(v) = state.get(name) else { return };
+        if !v.is_array {
+            return;
+        }
+        if !v.init {
+            self.diag(
+                line,
+                column,
+                format!(
+                    "'{}' may not be initialized here: it is declared inside a branch or loop (declare it before the branch or loop, then assign inside)",
+                    name
+                ),
+            );
+            return;
+        }
+        match v.moved {
+            MoveState::Live => {}
+            MoveState::Moved => {
+                let message = match &v.moved_to {
+                    Some(to) => format!(
+                        "cannot use '{}': its array was moved to {} (use that instead, or assign '{}' a new array first)",
+                        name, to, name
+                    ),
+                    None => format!(
+                        "cannot use '{}': its array was moved (assign '{}' a new array first)",
+                        name, name
+                    ),
+                };
+                self.diag(line, column, message);
+            }
+            MoveState::MaybeMoved => {
+                self.diag(
+                    line,
+                    column,
+                    format!(
+                        "cannot use '{}': its array may have been moved in a branch or loop (assign '{}' a new array first)",
+                        name, name
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Record that consuming `prov` takes ownership: alias variables
+    /// are moved (their slots nulled after the statement, or their
+    /// parameter usage recorded inside a function). A direct `Var`
+    /// was already moved by the read itself (`mv` flag); here it
+    /// only records parameter usage.
+    fn consume_prov(&mut self, prov: &Prov, state: &mut State, target: &str) {
+        match prov {
+            Prov::Var(name) => {
+                if let Some(usage) = &mut self.usage {
+                    let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
+                    *entry = join_usage(*entry, Usage::Consumed);
+                }
+            }
+            Prov::AliasVars(vars) => {
+                for name in vars {
+                    // Numbers copy: consuming a call result that
+                    // aliases a number variable moves nothing. (In a
+                    // function body every parameter counts as a
+                    // possible array, so summaries stay conservative.)
+                    if !state.get(name).map(|v| v.is_array).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(v) = state.get_mut(name) {
+                        v.moved = MoveState::Moved;
+                        v.moved_to = Some(target.to_string());
+                    }
+                    if let Some(usage) = &mut self.usage {
+                        let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
+                        *entry = join_usage(*entry, Usage::Consumed);
+                    } else if !self.pending_nulls.contains(name) {
+                        self.pending_nulls.push(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Analyse one expression, returning its rewritten form and its
+    /// provenance. `target` names where a consumed array goes, for
+    /// error messages ("'b'", "an element of 'a'", "function 'f'").
+    fn expr(
+        &mut self,
+        expr: &HirExpr,
+        pos: Pos,
+        state: &mut State,
+        target: &str,
+    ) -> (HirExpr, Prov) {
+        let (rewritten, prov) = match expr {
+            HirExpr::Int(v) => (HirExpr::Int(*v), Prov::NonArray),
+            HirExpr::Str(s) => (HirExpr::Str(s.clone()), Prov::NonArray),
+            HirExpr::Bool(b) => (HirExpr::Bool(*b), Prov::NonArray),
+            HirExpr::Var {
+                name,
+                ty,
+                line,
+                column,
+                ..
+            } => {
+                self.check_usable(name, *line, *column, state);
+                let is_array = state.get(name).map(|v| v.is_array).unwrap_or(false);
+                let mut mv = false;
+                if is_array && pos == Pos::Owning {
+                    // A move: lowering loads the pointer and nulls
+                    // the slot, so the end-of-main drop frees
+                    // nothing and the new owner frees it once.
+                    mv = true;
+                    if let Some(v) = state.get_mut(name) {
+                        v.moved = MoveState::Moved;
+                        v.moved_to = Some(target.to_string());
+                    }
+                }
+                let prov = if is_array {
+                    Prov::Var(name.clone())
+                } else {
+                    Prov::NonArray
+                };
+                (
+                    HirExpr::Var {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        line: *line,
+                        column: *column,
+                        mv,
+                    },
+                    prov,
+                )
+            }
+            HirExpr::Neg(inner) => {
+                let (inner, _) = self.expr(inner, Pos::Borrowing, state, target);
+                (HirExpr::Neg(Box::new(inner)), Prov::NonArray)
+            }
+            HirExpr::Bin {
+                op,
+                left,
+                right,
+                ty,
+            } => {
+                let (left, _) = self.expr(left, Pos::Borrowing, state, target);
+                let (right, _) = self.expr(right, Pos::Borrowing, state, target);
+                (
+                    HirExpr::Bin {
+                        op: *op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        ty: ty.clone(),
+                    },
+                    Prov::NonArray,
+                )
+            }
+            HirExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+                ty,
+            } => {
+                let (cond, _) = self.expr(cond, Pos::Borrowing, state, target);
+                // Branches are owning positions: the branch value
+                // becomes the `if` value, so a variable read there
+                // is moved (and maybe-moved after the merge).
+                let mut then_state = state.clone();
+                let (then_expr, then_prov) =
+                    self.expr(then_expr, Pos::Owning, &mut then_state, target);
+                let mut else_state = state.clone();
+                let (else_expr, else_prov) =
+                    self.expr(else_expr, Pos::Owning, &mut else_state, target);
+                *state = join_state(&then_state, &else_state);
+                (
+                    HirExpr::If {
+                        cond: Box::new(cond),
+                        then_expr: Box::new(then_expr),
+                        else_expr: Box::new(else_expr),
+                        ty: ty.clone(),
+                    },
+                    join_prov(then_prov, else_prov),
+                )
+            }
+            HirExpr::Call { name, args, ty } => {
+                let summary = self
+                    .summaries
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(Summary {
+                        usage: vec![Usage::Borrow; args.len()],
+                        ret: RetProv::AliasAny,
+                    });
+                let mut rewritten_args = Vec::new();
+                let mut arg_provs = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let usage = summary.usage.get(i).copied().unwrap_or(Usage::Borrow);
+                    let arg_pos = match usage {
+                        Usage::Consumed | Usage::ConsumedOrReturned => Pos::Owning,
+                        Usage::Borrow => Pos::Borrowing,
+                        Usage::Returned => Pos::ReturnedArg,
+                    };
+                    let (arg, prov) =
+                        self.expr(arg, arg_pos, state, &format!("function '{}'", name));
+                    if arg_pos == Pos::Owning {
+                        self.consume_prov(&prov, state, &format!("function '{}'", name));
+                    }
+                    rewritten_args.push(arg);
+                    arg_provs.push(prov);
+                }
+                // Provenance does not gate on the resolved type:
+                // inside a polymorphic body the result type may
+                // still be Unknown, but the aliasing is real. The
+                // effects of consuming it gate on whether the
+                // variables involved actually hold arrays.
+                let prov = {
+                    match &summary.ret {
+                        RetProv::NonArray => Prov::NonArray,
+                        RetProv::Fresh => Prov::Fresh,
+                        RetProv::Borrowed => {
+                            let source = arg_provs.iter().find_map(|p| match p {
+                                Prov::Var(v) => Some(v.clone()),
+                                Prov::Borrowed(s) => s.clone(),
+                                _ => None,
+                            });
+                            Prov::Borrowed(source)
+                        }
+                        RetProv::AliasParams(idxs) => {
+                            // Seed with the join identity: if every
+                            // aliased argument is a number, the
+                            // result is a number, not a fresh array
+                            // to free.
+                            let mut prov = Prov::NonArray;
+                            for i in idxs {
+                                if let Some(arg_prov) = arg_provs.get(*i) {
+                                    // A direct variable read becomes an
+                                    // alias: the slot is nulled after
+                                    // the statement if consumed, not
+                                    // before the call.
+                                    let mapped = match arg_prov {
+                                        Prov::Var(v) => Prov::AliasVars(vec![v.clone()]),
+                                        other => other.clone(),
+                                    };
+                                    prov = join_prov(prov, mapped);
+                                }
+                            }
+                            prov
+                        }
+                        RetProv::AliasAny => {
+                            let mut prov = Prov::Borrowed(None);
+                            for arg_prov in &arg_provs {
+                                let mapped = match arg_prov {
+                                    Prov::Var(v) => Prov::AliasVars(vec![v.clone()]),
+                                    other => other.clone(),
+                                };
+                                prov = join_prov(prov, mapped);
+                            }
+                            prov
+                        }
+                    }
+                };
+                (
+                    HirExpr::Call {
+                        name: name.clone(),
+                        args: rewritten_args,
+                        ty: ty.clone(),
+                    },
+                    prov,
+                )
+            }
+            HirExpr::ArrayLit { elems, ty } => {
+                let mut rewritten = Vec::new();
+                for elem in elems {
+                    let (elem, prov) = self.expr(elem, Pos::Owning, state, "an array element");
+                    self.consume_prov(&prov, state, "an array element");
+                    rewritten.push(elem);
+                }
+                (
+                    HirExpr::ArrayLit {
+                        elems: rewritten,
+                        ty: ty.clone(),
+                    },
+                    Prov::Fresh,
+                )
+            }
+            HirExpr::Index { array, index, ty } => {
+                let (array, base_prov) = self.expr(array, Pos::Borrowing, state, target);
+                let (index, _) = self.expr(index, Pos::Borrowing, state, target);
+                // An element is borrowed from its array, whatever
+                // the element type resolved to (Unknown inside a
+                // polymorphic body). If it turns out to be a number,
+                // the borrowed provenance is harmless: numbers copy.
+                let source = match &base_prov {
+                    Prov::Var(v) => Some(v.clone()),
+                    Prov::Borrowed(s) => s.clone(),
+                    _ => None,
+                };
+                let prov = Prov::Borrowed(source);
+                (
+                    HirExpr::Index {
+                        array: Box::new(array),
+                        index: Box::new(index),
+                        ty: ty.clone(),
+                    },
+                    prov,
+                )
+            }
+            HirExpr::Len { value, is_string } => {
+                let (value, _) = self.expr(value, Pos::Borrowing, state, target);
+                (
+                    HirExpr::Len {
+                        value: Box::new(value),
+                        is_string: *is_string,
+                    },
+                    Prov::NonArray,
+                )
+            }
+            HirExpr::OwnedTemp(_) => {
+                unreachable!("OwnedTemp is inserted by this pass, never present in its input")
+            }
+        };
+        // A fresh array in a borrowing position is an owned
+        // temporary: nobody else will free it, so lowering frees it
+        // at the end of the enclosing statement.
+        if pos == Pos::Borrowing && prov == Prov::Fresh {
+            (HirExpr::OwnedTemp(Box::new(rewritten)), prov)
+        } else {
+            (rewritten, prov)
+        }
+    }
+
+    /// Ownership a variable gets from storing a value of this
+    /// provenance.
+    fn own_of(prov: &Prov) -> Own {
+        match prov {
+            Prov::Borrowed(_) => Own::Borrowed,
+            _ => Own::Owned,
+        }
+    }
+
+    /// Analyse a statement list, threading the state through.
+    fn stmts(&mut self, stmts: &[HirStmt], state: &mut State) -> Vec<HirStmt> {
+        let mut out = Vec::new();
+        for stmt in stmts {
+            out.extend(self.stmt(stmt, state));
+        }
+        out
+    }
+
+    /// Analyse one statement. Returns the rewritten statement(s):
+    /// usually one, plus any `MoveNull`s the statement's consumed
+    /// call results require after it.
+    fn stmt(&mut self, stmt: &HirStmt, state: &mut State) -> Vec<HirStmt> {
+        let pending_before = self.pending_nulls.len();
+        let mut out = match stmt {
+            HirStmt::Decl { name, value, mutable, .. } => {
+                if !self.decl_order.contains(name) {
+                    self.decl_order.push(name.clone());
+                }
+                // A declaration inside a loop body re-executes: the
+                // previous iteration's array must be dropped before
+                // the new one is stored. The state at this point
+                // (after the loop fixpoint) knows whether a previous
+                // value may exist and be owned.
+                let drop_old = state
+                    .get(name)
+                    .map(|v| v.is_array && v.own == Own::Owned)
+                    .unwrap_or(false);
+                let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
+                self.consume_prov(&prov, state, &format!("'{}'", name));
+                state.insert(
+                    name.clone(),
+                    VarState {
+                        is_array: matches!(value.ty(), IrType::Array(_)),
+                        init: true,
+                        moved: MoveState::Live,
+                        own: Self::own_of(&prov),
+                        moved_to: None,
+                    },
+                );
+                vec![HirStmt::Decl {
+                    name: name.clone(),
+                    value,
+                    mutable: *mutable,
+                    drop_old,
+                }]
+            }
+            HirStmt::Assign { name, value, .. } => {
+                let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
+                // `a = id(a)` is a no-op move: the array comes back
+                // to the same owner. Anything wider is consumed
+                // conservatively (and may leak, never double-free).
+                let identity = matches!(&prov, Prov::AliasVars(vars) if vars.len() == 1 && vars[0] == *name);
+                let prov_vars: Vec<String> = match &prov {
+                    Prov::Var(v) => vec![v.clone()],
+                    Prov::AliasVars(vs) => vs.clone(),
+                    _ => Vec::new(),
+                };
+                if !identity {
+                    self.consume_prov(&prov, state, &format!("'{}'", name));
+                }
+                let drop_old = state
+                    .get(name)
+                    .map(|v| {
+                        v.is_array && v.own == Own::Owned && !prov_vars.contains(name)
+                    })
+                    .unwrap_or(false);
+                state.insert(
+                    name.clone(),
+                    VarState {
+                        is_array: matches!(value.ty(), IrType::Array(_)),
+                        init: true,
+                        moved: MoveState::Live,
+                        own: Self::own_of(&prov),
+                        moved_to: None,
+                    },
+                );
+                vec![HirStmt::Assign {
+                    name: name.clone(),
+                    value,
+                    drop_old,
+                }]
+            }
+            HirStmt::IndexAssign {
+                name,
+                index,
+                value,
+                line,
+                column,
+            } => {
+                self.check_usable(name, *line, *column, state);
+                let (index, _) = self.expr(index, Pos::Borrowing, state, target_unused());
+                let (value, prov) = self.expr(
+                    value,
+                    Pos::Owning,
+                    state,
+                    &format!("an element of '{}'", name),
+                );
+                self.consume_prov(&prov, state, &format!("an element of '{}'", name));
+                vec![HirStmt::IndexAssign {
+                    name: name.clone(),
+                    index,
+                    value,
+                    line: *line,
+                    column: *column,
+                }]
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (cond, _) = self.expr(cond, Pos::Borrowing, state, target_unused());
+                // Moves the condition consumed take effect before
+                // either branch runs.
+                let cond_nulls: Vec<HirStmt> = self
+                    .pending_nulls
+                    .drain(pending_before..)
+                    .map(|name| HirStmt::MoveNull { name })
+                    .collect();
+                let mut then_state = state.clone();
+                let mut then_out = cond_nulls.clone();
+                then_out.extend(self.stmts(then_body, &mut then_state));
+                let mut else_state = state.clone();
+                let mut else_out = cond_nulls;
+                else_out.extend(self.stmts(else_body, &mut else_state));
+                *state = join_state(&then_state, &else_state);
+                vec![HirStmt::If {
+                    cond,
+                    then_body: then_out,
+                    else_body: else_out,
+                }]
+            }
+            HirStmt::While { cond, body } => {
+                // Fixpoint: the state at the loop head is the join
+                // of entering and coming around again. Warm-up
+                // iterations do not collect diagnostics; the final
+                // pass, with the widest state, does — and produces
+                // the rewritten loop.
+                let collect = self.collect;
+                let mut head = state.clone();
+                let (cond_out, body_out, after, cond_null_names) = loop {
+                    self.collect = false;
+                    let mut cond_state = head.clone();
+                    let (_, _) =
+                        self.expr(cond, Pos::Borrowing, &mut cond_state, target_unused());
+                    let cond_nulls: Vec<HirStmt> = self
+                        .pending_nulls
+                        .drain(pending_before..)
+                        .map(|name| HirStmt::MoveNull { name })
+                        .collect();
+                    let mut body_state = cond_state.clone();
+                    let mut body_out = cond_nulls.clone();
+                    body_out.extend(self.stmts(body, &mut body_state));
+                    let joined = join_state(&head, &body_state);
+                    if joined == head {
+                        // Stable: one final pass that collects
+                        // diagnostics and keeps its rewriting.
+                        self.collect = collect;
+                        let mut cond_state = head.clone();
+                        let (cond, _) =
+                            self.expr(cond, Pos::Borrowing, &mut cond_state, target_unused());
+                        let cond_null_names: Vec<String> =
+                            self.pending_nulls.drain(pending_before..).collect();
+                        let cond_nulls: Vec<HirStmt> = cond_null_names
+                            .iter()
+                            .map(|name| HirStmt::MoveNull { name: name.clone() })
+                            .collect();
+                        let mut body_state = cond_state.clone();
+                        let mut body_out = cond_nulls;
+                        body_out.extend(self.stmts(body, &mut body_state));
+                        break (cond, body_out, cond_state, cond_null_names);
+                    }
+                    head = joined;
+                };
+                self.collect = collect;
+                *state = after;
+                // The condition's moves also take effect on the
+                // exit path, where the body never runs again.
+                let mut out = vec![HirStmt::While {
+                    cond: cond_out,
+                    body: body_out,
+                }];
+                out.extend(
+                    cond_null_names
+                        .into_iter()
+                        .map(|name| HirStmt::MoveNull { name }),
+                );
+                out
+            }
+            HirStmt::Print { value } => {
+                let (value, _) = self.expr(value, Pos::Borrowing, state, target_unused());
+                vec![HirStmt::Print { value }]
+            }
+            HirStmt::Drop { .. } | HirStmt::MoveNull { .. } => {
+                unreachable!("Drop/MoveNull are inserted by this pass, never present in its input")
+            }
+        };
+        // Null the slots of variables a consumed call result aliased.
+        let nulls: Vec<HirStmt> = self
+            .pending_nulls
+            .drain(pending_before..)
+            .map(|name| HirStmt::MoveNull { name })
+            .collect();
+        out.extend(nulls);
+        out
+    }
+
+    /// Analyse one `=>` function body under the current summaries,
+    /// returning the rewritten body and the summary it implies.
+    fn function_body(&mut self, func: &HirFunction) -> (HirExpr, Summary) {
+        let HirBody::Expr(body) = &func.body else {
+            unreachable!("only main has a block body, and main gets no summary")
+        };
+        let mut state = State::new();
+        for param in &func.params {
+            state.insert(
+                param.clone(),
+                VarState {
+                    is_array: true,
+                    init: true,
+                    moved: MoveState::Live,
+                    own: Own::Borrowed,
+                    moved_to: None,
+                },
+            );
+        }
+        self.usage = Some(HashMap::new());
+        let (rewritten, prov) = self.expr(body, Pos::Owning, &mut state, "the caller");
+        let usage_map = self.usage.take().unwrap_or_default();
+        self.pending_nulls.clear();
+        let ret = match &prov {
+            Prov::NonArray => RetProv::NonArray,
+            Prov::Fresh => RetProv::Fresh,
+            Prov::Borrowed(_) => RetProv::Borrowed,
+            Prov::Var(name) => match func.params.iter().position(|p| p == name) {
+                Some(i) => RetProv::AliasParams(vec![i]),
+                None => RetProv::Borrowed,
+            },
+            Prov::AliasVars(vars) => {
+                let idxs: Vec<usize> = vars
+                    .iter()
+                    .filter_map(|v| func.params.iter().position(|p| p == v))
+                    .collect();
+                if idxs.is_empty() {
+                    RetProv::Borrowed
+                } else {
+                    RetProv::AliasParams(idxs)
+                }
+            }
+        };
+        let mut usage: Vec<Usage> = func
+            .params
+            .iter()
+            .map(|p| usage_map.get(p).copied().unwrap_or(Usage::Borrow))
+            .collect();
+        if let RetProv::AliasParams(idxs) = &ret {
+            for i in idxs {
+                usage[*i] = join_usage(usage[*i], Usage::Returned);
+            }
+        }
+        (rewritten, Summary { usage, ret })
+    }
+}
+
+/// The `target` argument only feeds error messages; borrowing
+/// positions never move anything, so they pass this.
+fn target_unused() -> &'static str {
+    "another variable"
+}
+
+/// Collect the names a HIR expression calls (for the call graph).
+fn collect_calls(expr: &HirExpr, out: &mut Vec<String>) {
+    match expr {
+        HirExpr::Call { name, args, .. } => {
+            out.push(name.clone());
+            for arg in args {
+                collect_calls(arg, out);
+            }
+        }
+        HirExpr::Neg(inner) | HirExpr::OwnedTemp(inner) => collect_calls(inner, out),
+        HirExpr::Bin { left, right, .. } => {
+            collect_calls(left, out);
+            collect_calls(right, out);
+        }
+        HirExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_calls(cond, out);
+            collect_calls(then_expr, out);
+            collect_calls(else_expr, out);
+        }
+        HirExpr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                collect_calls(elem, out);
+            }
+        }
+        HirExpr::Index { array, index, .. } => {
+            collect_calls(array, out);
+            collect_calls(index, out);
+        }
+        HirExpr::Len { value, .. } => collect_calls(value, out),
+        _ => {}
+    }
+}
+
+/// Run ownership/drop analysis over a typechecked module. On success
+/// returns the rewritten module (drops and moves explicit); on
+/// failure, the diagnostics (use-after-move and friends).
+pub fn analyze(file: &str, module: HirModule) -> Result<HirModule, Vec<Diagnostic>> {
+    let names: Vec<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.name != "main")
+        .map(|f| f.name.clone())
+        .collect();
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    for func in &module.functions {
+        if func.name == "main" {
+            continue;
+        }
+        let mut calls = Vec::new();
+        if let HirBody::Expr(body) = &func.body {
+            collect_calls(body, &mut calls);
+        }
+        calls.retain(|c| names.contains(c));
+        edges.insert(func.name.clone(), calls);
+    }
+    let groups = callee_first_groups(&names, &edges);
+
+    // Initial summaries: parameters borrowed; results fresh, except
+    // in recursive groups, where the result is conservatively
+    // assumed to alias a parameter (widening can never narrow it
+    // back, which is exactly the sound direction).
+    let mut summaries: HashMap<String, Summary> = HashMap::new();
+    for group in &groups {
+        let recursive = group.len() > 1
+            || edges
+                .get(&group[0])
+                .map(|calls| calls.contains(&group[0]))
+                .unwrap_or(false);
+        for name in group {
+            let func = module
+                .functions
+                .iter()
+                .find(|f| &f.name == name)
+                .expect("group names come from the module");
+            summaries.insert(
+                name.clone(),
+                Summary {
+                    usage: vec![Usage::Borrow; func.params.len()],
+                    ret: if recursive {
+                        RetProv::AliasAny
+                    } else {
+                        RetProv::NonArray
+                    },
+                },
+            );
+        }
+    }
+
+    let mut analyzer = Analyzer {
+        file,
+        summaries,
+        diags: Vec::new(),
+        collect: false,
+        pending_nulls: Vec::new(),
+        usage: None,
+        decl_order: Vec::new(),
+    };
+
+    // Widen summaries group by group, callees first. Updating a
+    // summary mid-iteration only ever widens what peers imply, so
+    // the fixpoint is the same either way.
+    for group in &groups {
+        loop {
+            let mut changed = false;
+            for name in group {
+                let func = module
+                    .functions
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .expect("group names come from the module");
+                let (_, implied) = analyzer.function_body(func);
+                let current = analyzer
+                    .summaries
+                    .get_mut(name)
+                    .expect("summary exists");
+                let widened = Summary {
+                    usage: current
+                        .usage
+                        .iter()
+                        .zip(&implied.usage)
+                        .map(|(a, b)| join_usage(*a, *b))
+                        .collect(),
+                    ret: join_ret(current.ret.clone(), implied.ret),
+                };
+                if widened != *current {
+                    *current = widened;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Final pass: rewrite every function with stable summaries,
+    // collecting diagnostics; then analyse `main` and append its
+    // drops.
+    analyzer.collect = true;
+    let mut functions = Vec::new();
+    for func in &module.functions {
+        if func.name == "main" {
+            let HirBody::Block(stmts) = &func.body else {
+                unreachable!("main has a block body")
+            };
+            let mut state = State::new();
+            let mut body = analyzer.stmts(stmts, &mut state);
+            // Drop owned arrays in reverse declaration order. The
+            // slot is NULL if the array was moved away, so the drop
+            // is safe on every path; borrowed and ambiguous arrays
+            // are not dropped (see module docs).
+            for name in analyzer.decl_order.iter().rev() {
+                if let Some(v) = state.get(name) {
+                    if v.is_array && v.own == Own::Owned {
+                        body.push(HirStmt::Drop { name: name.clone() });
+                    }
+                }
+            }
+            functions.push(HirFunction {
+                name: func.name.clone(),
+                params: func.params.clone(),
+                body: HirBody::Block(body),
+            });
+        } else {
+            let (body, _) = analyzer.function_body(func);
+            functions.push(HirFunction {
+                name: func.name.clone(),
+                params: func.params.clone(),
+                body: HirBody::Expr(body),
+            });
+        }
+    }
+
+    if analyzer.diags.is_empty() {
+        Ok(HirModule { functions })
+    } else {
+        Err(analyzer.diags)
+    }
+}

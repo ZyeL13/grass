@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v0.5.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v0.6.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -19,8 +19,8 @@ Prinsip yang mengikat semua tahap:
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
 
-Status per 13 Des 2026 (v0.5.0 collections selesai di repo; phone
-sudah jalan 0.4.0 sejak 13 Des 10:33 WIB, pull v0.5 menunggu zyel):
+Status per 13 Des 2026 (v0.6.0 ownership selesai di repo; phone
+sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.6 menunggu zyel):
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -28,8 +28,8 @@ sudah jalan 0.4.0 sejak 13 Des 10:33 WIB, pull v0.5 menunggu zyel):
 | 2 | Lexer & Tokenizer | ⚠️ Separuh (tanpa INDENT/DEDENT — sengaja) |
 | 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, tanpa error recovery) |
 | 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
-| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ⚠️ Heap/collections ✅ sejak v0.5 (array); borrow.rs ❌ belum (berikutnya) |
-| 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; tanpa drop insertion) |
+| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ✅ borrow.rs v1 sejak v0.6 (move/drop/use-after-move; dialog interaktif + RC belum) |
+| 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; drop insertion ✅ sejak v0.6) |
 | 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, diagnostik tanpa kode/snippet/saran) |
 
 ---
@@ -100,32 +100,39 @@ program).
 Ditolak: `:=` sebagai shorthand `let` immutable, dan `:=` diganti
 emoticon `:)` / `:(` (diusulkan dan ditolak malam yang sama).
 
-## 5. Ownership, Borrowing & Memory Strategy Analyzer (`compiler/src/borrow.rs`) — ❌ Belum
+## 5. Ownership, Borrowing & Memory Strategy Analyzer (`compiler/src/borrow.rs`) — ✅ v1 sejak v0.6
 
 **Heap/collections ✅ sejak v0.5 (13 Des 2026):** array literal
 `[1, 2, 3]`, indexing `a[0]` (bounds-check runtime dengan pesan
 error, bukan crash), builtin `len(a)`, index-assignment `a[0] = ...`
 (hanya array mutable), print array. Array dialokasikan di heap via
-`malloc` dengan layout `[length, elem0, ...]` dan **belum di-free**
-— biayanya dinyatakan terang-terangan, bukan disembunyikan.
+`malloc` dengan layout `[length, elem0, ...]`.
 
-**borrow.rs ❌ belum** — itu langkah berikutnya, sekarang setelah
-heap-nya benar-benar ada untuk dianalisis. Belum ada file
-`borrow.rs`, pelacakan lifetime/kepemilikan, drop otomatis, atau
-penolakan dangling/mut-aliasing/use-after-move.
+**borrow.rs v1 ✅ sejak v0.6 (13 Des 2026):** setiap array punya
+satu pemilik. `b := a` memindahkan kepemilikan (move); memakai `a`
+setelahnya adalah compile error yang menyebut array-nya pindah ke
+mana, di baris:kolom yang tepat. Melihat array (`len`, index,
+`print`, argumen fungsi yang hanya melihat) adalah borrow dan tidak
+mengambil apa-apa. Fungsi diringkas (summary per parameter:
+borrow / consumed / may-return) supaya `c := id(b)` memindahkan `b`
+tapi `print(id(b))` tidak, dan elemen (`row := m[0]`) adalah
+pinjaman, bukan milik. Array milik di-free di akhir `main`, saat
+reassignment, tiap iterasi loop untuk deklarasi di dalam loop, dan
+di akhir statement untuk temporary (`print([1, 2])`). Move
+men-null-kan slot sumber dan `free(NULL)` adalah no-op, jadi drop
+aman di semua jalur kontrol. Batas jujur v1: elemen array bersarang
+belum di-free (hanya blok luar), dan variabel yang memiliki di satu
+branch tapi meminjam di branch lain tidak di-drop — kemungkinan
+leak di kasus langka, tidak pernah double-free.
 
-**Yang dikerjakan di borrow.rs (versi berikutnya):**
+**Yang belum (versi berikutnya):**
 
-- **Otomatis jika aman:** variabel lokal yang tidak lolos keluar scope
-  dialokasikan di stack atau di-drop otomatis di akhir blok.
 - **Minta keputusan jika ada trade-off:** nilai yang dibagi ke banyak
-  pemilik atau ukurannya dinamis di heap — compiler menolak kompilasi
-  implisit dan meminta developer memilih eksplisit (misal `clone()`,
-  `ref`, atau smart pointer `rc`/`arc`). Ini nyambung ke identitas
-  Interactive Compiler Grass ("asks before it assumes").
-- **Tolak jika tidak terbukti aman:** dangling reference, mutability
-  aliasing (dua referensi mutable bersamaan), dan use-after-move
-  ditolak sebelum masuk codegen.
+  pemilik atau ukurannya dinamis di heap — compiler meminta
+  developer memilih eksplisit (misal `clone()`, `ref`, atau smart
+  pointer `rc`/`arc`). Ini nyambung ke identitas Interactive
+  Compiler Grass ("asks before it assumes"). Dialog butuh strategi
+  nyata untuk dipilih; v1 membangun fondasi ownership-nya dulu.
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 
@@ -135,9 +142,9 @@ dengan stack slot per fungsi).
 **Yang belum ada:**
 
 - **CFG/SSA.** IR saat ini bukan Control Flow Graph / SSA form.
-- **Penyisipan drop/dealokasi deterministik.** Sejak v0.5 array
-  hidup di heap dan belum di-free; penyisipan drop datang bersama
-  `borrow.rs`, berdasarkan hasil analisis borrow.
+- **Penyisipan drop/dealokasi deterministik ✅ sejak v0.6:**
+  `borrow.rs` menyisipkan drop/move eksplisit ke HIR, lowering
+  mengubahnya jadi instruksi `Drop`/`MoveVar` di IR.
 
 ## 7. Native Codegen & Diagnostic Engine (`codegen.rs` & `diag.rs`) — ⚠️ Separuh besar
 
@@ -160,13 +167,19 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   0.4.0 sejak 13 Des 2026). Fokus khusus: pisahkan `types.rs` (HIR +
   immutable-by-default `let`/`mut` + kolom error akurat).
   Diputuskan 10 Des 2026.
-- **v0.5 — Collections.** ✅ SELESAI 13 Des 2026 (112 tes, phone
-  belum pull). Array + index + `len` + index-assignment + print
-  array, heap via `malloc`, bounds-check runtime. Scope dipecah oleh
-  zyel 13 Des 2026: collections dulu, `borrow.rs` menyusul.
-- **Berikutnya — Ownership.** `borrow.rs` (tahap 5) + penyisipan
-  drop di IR (tahap 6): array berhenti bocor, compiler mulai
-  menolak yang tidak terbukti aman dan bertanya saat ada trade-off.
+- **v0.5 — Collections.** ✅ SELESAI 13 Des 2026 (112 tes; phone
+  jalan 0.5.0 sejak 13 Des 11:10 WIB). Array + index + `len` +
+  index-assignment + print array, heap via `malloc`, bounds-check
+  runtime. Scope dipecah oleh zyel 13 Des 2026: collections dulu,
+  `borrow.rs` menyusul.
+- **v0.6 — Ownership.** ✅ SELESAI 13 Des 2026 (125 tes, phone belum
+  pull). `borrow.rs` v1 (tahap 5) + penyisipan drop di IR (tahap 6):
+  array berhenti bocor, use-after-move ditolak dengan pesan yang
+  menyebut pemilik baru. Dipilih zyel 13 Des 2026 11:33 WIB;
+  dialog interaktif menyusul setelah fondasi ownership berdiri.
+- **Berikutnya — belum diputuskan.** Kandidat: dialog interaktif +
+  policy file (identitas Grass), `push`/`for` (QoL collections),
+  atau lanjut arc JSON/HTTP/verifier yang diparkir.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

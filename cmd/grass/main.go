@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -33,7 +33,7 @@ type diagnosticsDoc struct {
 }
 
 func usage() string {
-	return `grass ` + version + ` — Grass toolchain (v0.5)
+	return `grass ` + version + ` — Grass toolchain (v0.6)
 
 Usage:
   grass run <file.grass>            compile and run the program
@@ -41,7 +41,7 @@ Usage:
   grass check <file.grass>          check only, do not leave a binary behind
   grass version                      show versions of grass and grassc
 
-v0.5 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):
+v0.6 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):
   fn square(x) => x * x     // a function: no types, body is one expression
   fn main() {
       x := 40 + 2            // declare mutable (64-bit integer)

@@ -13,6 +13,7 @@
 //! (or prints an empty diagnostics list in JSON mode).
 
 mod ast;
+mod borrow;
 mod codegen;
 mod diag;
 mod ir;
@@ -24,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.6.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v0.5)\n\
+        "grassc {VERSION} — Grass compiler core (v0.6)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -111,10 +112,13 @@ fn compile_file(input: &Path, output: &Path, as_json: bool) -> Result<(), Vec<Di
     let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
-    // 4. Lower HIR to Grass IR (ir.rs: names -> stack slots).
+    // 4. Ownership analysis (borrow.rs: moves, drops, use-after-move
+    //    errors). The rewritten HIR has every free made explicit.
+    let hir_module = borrow::analyze(&display, hir_module)?;
+    // 5. Lower HIR to Grass IR (ir.rs: names -> stack slots).
     let ir_module = ir::lower(&hir_module);
-    // 4. Cranelift: IR -> object file.
-    // 5. Link: object file -> executable.
+    // 6. Cranelift: IR -> object file.
+    // 7. Link: object file -> executable.
     let obj_path = object_path_for(output);
     // Defensive guard: the object path must never be the output path.
     // `object_path_for` makes this unreachable by construction; if it
@@ -1120,6 +1124,194 @@ mod tests {
             "{diags:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    // ---- v0.6 ownership (borrow.rs) ----
+
+    fn compile_and_run(name: &str, src: &str) -> (String, i32) {
+        let dir = test_dir(name);
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let result = run_binary(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    fn compile_error(name: &str, src: &str) -> Vec<Diagnostic> {
+        let dir = test_dir(name);
+        let input = write_source(&dir, "bad.grass", src);
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        diags
+    }
+
+    #[test]
+    fn move_and_revive() {
+        // `b := a` moves; reassigning `a` revives it. Both arrays
+        // are dropped once at the end of main (a double-free would
+        // abort in libc, so a clean exit is evidence).
+        let (stdout, code) = compile_and_run(
+            "move-revive",
+            "fn main() {\n    a := [1, 2, 3]\n    b := a\n    print(b)\n    a = [9, 9]\n    print(a)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1, 2, 3]\n[9, 9]\n");
+    }
+
+    #[test]
+    fn error_use_after_move() {
+        let diags = compile_error(
+            "use-after-move",
+            "fn main() {\n    a := [1, 2]\n    b := a\n    print(a)\n}\n",
+        );
+        assert!(
+            diags[0].message.contains("cannot use 'a': its array was moved to 'b'"),
+            "{diags:?}"
+        );
+        assert_eq!((diags[0].line, diags[0].column), (4, 11));
+    }
+
+    #[test]
+    fn borrow_through_id_then_move_through_id() {
+        // print(id(b)) borrows; c := id(b) moves, because the stored
+        // result may be b's array itself.
+        let (stdout, code) = compile_and_run(
+            "id-borrow-move",
+            "fn id(x) => x\nfn main() {\n    b := [1, 2, 3]\n    print(id(b))\n    print(b)\n    c := id(b)\n    print(c)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1, 2, 3]\n[1, 2, 3]\n[1, 2, 3]\n");
+        let diags = compile_error(
+            "id-move-use",
+            "fn id(x) => x\nfn main() {\n    b := [1]\n    c := id(b)\n    print(b)\n}\n",
+        );
+        assert!(diags[0].message.contains("moved to 'c'"), "{diags:?}");
+    }
+
+    #[test]
+    fn element_is_borrowed_not_owned() {
+        // row borrows m[0]: m stays usable, and reassigning row
+        // must not free m's element.
+        let (stdout, code) = compile_and_run(
+            "elem-borrow",
+            "fn first(a) => a[0]\nfn main() {\n    m := [[1], [2]]\n    row := first(m)\n    row = [9]\n    print(row)\n    print(m[0])\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9]\n[1]\n");
+    }
+
+    #[test]
+    fn wrap_consumes_its_argument() {
+        let (stdout, code) = compile_and_run(
+            "wrap-consume",
+            "fn wrap(x) => [x]\nfn main() {\n    c := [1, 2, 3]\n    w := wrap(c)\n    print(w[0])\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1, 2, 3]\n");
+        let diags = compile_error(
+            "wrap-use-after",
+            "fn wrap(x) => [x]\nfn main() {\n    c := [1]\n    w := wrap(c)\n    print(c)\n}\n",
+        );
+        assert!(
+            diags[0].message.contains("moved to function 'wrap'"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn loop_declaration_drops_previous_iteration() {
+        let (stdout, code) = compile_and_run(
+            "loop-decl-drop",
+            "fn main() {\n    i := 0\n    total := 0\n    while i < 100000 {\n        t := [i, i + 1]\n        total = total + t[0]\n        i = i + 1\n    }\n    print(total)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "4999950000\n");
+    }
+
+    #[test]
+    fn temporaries_are_freed() {
+        let (stdout, code) = compile_and_run(
+            "temps",
+            "fn id(x) => x\nfn main() {\n    print([7, 8, 9])\n    print(len([1, 2]))\n    print(id([1, 2]))\n    i := 0\n    while i < len([1, 2, 3]) {\n        i = i + 1\n    }\n    print(i)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[7, 8, 9]\n2\n[1, 2]\n3\n");
+    }
+
+    #[test]
+    fn recursive_result_aliases_argument() {
+        // grow may return its argument (or a fresh array): storing
+        // the result moves the argument, and a fresh argument
+        // passed recursively must not be freed by the caller frame.
+        let (stdout, code) = compile_and_run(
+            "grow",
+            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    a := [1]\n    b := grow(a, 2)\n    print(b)\n    c := grow([5], 0)\n    print(c)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[7]\n[5]\n");
+        let diags = compile_error(
+            "grow-use-after",
+            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    a := [1]\n    b := grow(a, 2)\n    print(a)\n}\n",
+        );
+        assert!(diags[0].message.contains("moved to 'b'"), "{diags:?}");
+    }
+
+    #[test]
+    fn error_maybe_moved_in_branch() {
+        let diags = compile_error(
+            "maybe-moved",
+            "fn main() {\n    a := [1]\n    c := true\n    if c {\n        b := a\n        print(b)\n    }\n    print(a)\n}\n",
+        );
+        assert!(
+            diags[0].message.contains("may have been moved in a branch or loop"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn error_declared_in_branch_used_after() {
+        let diags = compile_error(
+            "decl-branch",
+            "fn main() {\n    c := true\n    if c {\n        a := [1]\n    }\n    print(a)\n}\n",
+        );
+        assert!(
+            diags[0].message.contains("may not be initialized"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn error_move_twice_in_one_literal() {
+        let diags = compile_error(
+            "dup",
+            "fn dup(a) => [a, a]\nfn main() { print(len(dup([1]))) }\n",
+        );
+        assert!(
+            diags[0].message.contains("moved to an array element"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn error_index_assign_into_moved_array() {
+        let diags = compile_error(
+            "index-assign-moved",
+            "fn main() {\n    a := [1]\n    b := a\n    a[0] = 9\n    print(b)\n}\n",
+        );
+        assert!(diags[0].message.contains("cannot use 'a'"), "{diags:?}");
+    }
+
+    #[test]
+    fn numbers_still_copy() {
+        // Ownership tracks arrays only: moving a number is a copy.
+        let (stdout, code) = compile_and_run(
+            "numbers-copy",
+            "fn id(x) => x\nfn main() {\n    x := 42\n    y := x\n    print(x)\n    print(y)\n    z := id(x)\n    print(x)\n    print(z)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "42\n42\n42\n42\n");
     }
 
     #[test]

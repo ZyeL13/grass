@@ -129,8 +129,19 @@ pub enum HirExpr {
     Int(i64),
     Str(String),
     Bool(bool),
-    /// A variable use, with the type it was declared as.
-    Var { name: String, ty: IrType },
+    /// A variable use, with the type it was declared as. `mv` is
+    /// set by the borrow analysis (v0.6) when this use *consumes*
+    /// the variable's array (a move): lowering then loads the
+    /// pointer and nulls the slot, so the later drop frees nothing.
+    /// `line`/`column` let the borrow analysis point at the exact
+    /// use in a use-after-move error.
+    Var {
+        name: String,
+        ty: IrType,
+        line: usize,
+        column: usize,
+        mv: bool,
+    },
     Neg(Box<HirExpr>),
     Bin {
         op: HirBinOp,
@@ -167,6 +178,13 @@ pub enum HirExpr {
     /// The builtin `len(x)` (v0.5): array length (a load) or string
     /// length (`strlen`). Always a number.
     Len { value: Box<HirExpr>, is_string: bool },
+    /// An owned temporary (v0.6, inserted by the borrow analysis):
+    /// a fresh array used in a borrowing position — `print([1, 2])`,
+    /// `len([1, 2])`, an argument the callee only borrows. Lowering
+    /// stores it in a temporary slot and frees it at the end of the
+    /// enclosing statement (or loop condition), so temporaries do
+    /// not leak either.
+    OwnedTemp(Box<HirExpr>),
 }
 
 impl HirExpr {
@@ -185,6 +203,7 @@ impl HirExpr {
             HirExpr::ArrayLit { ty, .. } => ty.clone(),
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
+            HirExpr::OwnedTemp(inner) => inner.ty(),
         }
     }
 }
@@ -202,10 +221,22 @@ pub enum HirStmt {
         value: HirExpr,
         #[allow(dead_code)]
         mutable: bool,
+        /// Set by the borrow analysis (v0.6): free the slot's old
+        /// array before storing. A declaration inside a loop body
+        /// executes every iteration, so the previous iteration's
+        /// array must be dropped, not leaked. `free(NULL)` on the
+        /// first iteration is a no-op (slots start zeroed).
+        drop_old: bool,
     },
     /// `x = <expr>` — assigns to a variable declared earlier. The
     /// checker proves the variable exists and is mutable.
-    Assign { name: String, value: HirExpr },
+    /// `drop_old` (v0.6, borrow analysis): free the variable's old
+    /// array before storing the new value.
+    Assign {
+        name: String,
+        value: HirExpr,
+        drop_old: bool,
+    },
     /// `a[i] = <expr>` — assigns to an array element (v0.5). The
     /// checker proves the variable exists, is a mutable array, the
     /// index is a number, and the value matches the element type.
@@ -214,6 +245,10 @@ pub enum HirStmt {
         name: String,
         index: HirExpr,
         value: HirExpr,
+        /// Where the statement starts, for borrow-analysis errors
+        /// (index-assigning into a moved array).
+        line: usize,
+        column: usize,
     },
     /// `if cond { ... } else { ... }`. An empty `else_body` means
     /// there was no `else`.
@@ -227,6 +262,16 @@ pub enum HirStmt {
     /// `print(<expr>)` — a string, a number, true/false, or an array
     /// of those.
     Print { value: HirExpr },
+    /// Free the array a variable owns (v0.6, inserted by the borrow
+    /// analysis at the end of `main`). The slot holds NULL if the
+    /// array was moved away, and `free(NULL)` is a no-op — that is
+    /// what makes drops safe on every control-flow path.
+    Drop { name: String },
+    /// Null a variable's slot (v0.6, inserted by the borrow
+    /// analysis after a call whose result aliases the variable's
+    /// array and was stored somewhere owning: the ownership moved
+    /// through the call, so the variable must not free it later).
+    MoveNull { name: String },
 }
 
 /// A function body (HIR): a block of statements (`main` only) or one
@@ -469,6 +514,9 @@ impl<'a> Checker<'a> {
                     HirExpr::Var {
                         name: name.clone(),
                         ty: self.ir_ty(ty),
+                        line: *line,
+                        column: *column,
+                        mv: false,
                     },
                     ty.clone(),
                 )),
@@ -916,6 +964,7 @@ impl<'a> Checker<'a> {
                     name: name.clone(),
                     value: hir_value,
                     mutable: *mutable,
+                    drop_old: false,
                 })
             }
             Stmt::Assign { name, value, line, column } => {
@@ -955,6 +1004,7 @@ impl<'a> Checker<'a> {
                 Ok(HirStmt::Assign {
                     name: name.clone(),
                     value: hir_value,
+                    drop_old: false,
                 })
             }
             Stmt::IndexAssign {
@@ -1032,6 +1082,8 @@ impl<'a> Checker<'a> {
                     name: name.clone(),
                     index: hir_index,
                     value: hir_value,
+                    line: *line,
+                    column: *column,
                 })
             }
             Stmt::If {
@@ -1284,7 +1336,7 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
 /// body is checked, every callee outside its group is already
 /// generalized. Tarjan's algorithm; programs are tiny, so plain
 /// recursion is fine.
-fn callee_first_groups(
+pub(crate) fn callee_first_groups(
     names: &[String],
     edges: &HashMap<String, Vec<String>>,
 ) -> Vec<Vec<String>> {

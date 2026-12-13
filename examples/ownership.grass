@@ -1,0 +1,46 @@
+# Ownership in Grass v0.6 — every array has one owner, and the
+# compiler frees it when the owner is done. No garbage collector.
+# Run it: grass run examples/ownership.grass
+
+fn id(x) => x
+fn first(a) => a[0]
+
+fn main() {
+    a := [1, 2, 3]
+    b := a
+    # `b := a` MOVED the array: `a` is empty now. Using `a` here
+    # would be a compile error ("its array was moved to 'b'").
+    print(b)
+
+    # Assigning a new array revives `a`.
+    a = [9, 9]
+    print(a)
+
+    # Borrowing is free: looking at an array does not take it.
+    print(id(b))
+    print(b)
+
+    # Storing a call result that may be the argument moves it.
+    c := id(b)
+    print(c)
+
+    # An element is borrowed from its array: `row` does not own
+    # `m[0]`, so `m` stays usable and nothing is freed twice.
+    m := [[1, 2], [3, 4]]
+    row := first(m)
+    print(row)
+    print(m[1])
+
+    # Arrays created in a loop are freed each iteration (the
+    # declaration drops the previous iteration's array), and owned
+    # arrays are freed at the end of main. Temporaries too:
+    i := 0
+    total := 0
+    while i < 100000 {
+        t := [i, i + 1]
+        total = total + t[0]
+        i = i + 1
+    }
+    print(total)
+    print([7, 8, 9])
+}
