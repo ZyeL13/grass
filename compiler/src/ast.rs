@@ -376,7 +376,7 @@ impl<'a> Parser<'a> {
                 self.file,
                 1,
                 1,
-                "empty file: v0.5 expects 'fn main() { ... }'",
+                "empty file: expected 'fn main() { ... }'",
             ));
         }
         let mut functions = Vec::new();
@@ -502,7 +502,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     close_brace.line,
                     close_brace.column,
-                    "'main' is empty: v0.5 expects at least one statement",
+                    "'main' is empty: expected at least one statement",
                 ));
             }
             Ok(FnDef {
@@ -828,6 +828,19 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
             let minus_tok = self.next().unwrap().clone();
+            // `-9223372036854775808` is i64::MIN: the digit string
+            // alone overflows i64, so accept it here, under the
+            // minus, where it is representable (audit L2).
+            if let Some(tok) = self.peek() {
+                if matches!(&tok.kind, TokenKind::Number(s) if s == "9223372036854775808") {
+                    let tok = self.next().unwrap().clone();
+                    return Ok(Expr::IntLit {
+                        value: i64::MIN,
+                        line: tok.line,
+                        column: tok.column,
+                    });
+                }
+            }
             let expr = self.parse_unary()?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
@@ -871,7 +884,7 @@ impl<'a> Parser<'a> {
                     tok.line,
                     tok.column,
                     format!(
-                        "number '{}' is too large for v0.2 (numbers are 64-bit, -9223372036854775808 to 9223372036854775807)",
+                        "number '{}' is too large (numbers are 64-bit, -9223372036854775808 to 9223372036854775807)",
                         s
                     ),
                 )),

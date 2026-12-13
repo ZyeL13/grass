@@ -391,3 +391,42 @@ func TestFindGrasscEnvWinsOverAll(t *testing.T) {
 		t.Fatalf("expected GRASS_GRASSC to win, got: %q", out)
 	}
 }
+
+func TestHelpRejectsExtraArgs(t *testing.T) {
+	// Audit N3 (rounds 3-4): `grass --help extra` used to print
+	// usage and exit 0, silently ignoring the extra argument.
+	dir := t.TempDir()
+	grass := buildGrass(t, dir)
+	for _, args := range [][]string{{"--help", "extra"}, {"help", "extra"}, {"-h", "--typo"}} {
+		cmd := exec.Command(grass, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("grass %v: expected failure, got success:\n%s", args, out)
+		}
+		if code := cmd.ProcessState.ExitCode(); code != 2 {
+			t.Fatalf("grass %v: exit code %d, want 2:\n%s", args, code, out)
+		}
+	}
+}
+
+func TestRunSignalExitCode(t *testing.T) {
+	// Audit L3: a program killed by a signal (division-by-zero
+	// trap) must report 128+signal, not 255.
+	grassc := findGrasscForTest(t)
+	dir := t.TempDir()
+	grass := buildGrass(t, dir)
+	src := filepath.Join(dir, "divzero.grass")
+	if err := os.WriteFile(src, []byte("fn main() { print(1 / 0) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(grass, "run", src)
+	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+grassc)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected signal death, got success:\n%s", out)
+	}
+	code := cmd.ProcessState.ExitCode()
+	if code < 128 || code == 255 {
+		t.Fatalf("exit code %d, want 128+signal:\n%s", code, out)
+	}
+}

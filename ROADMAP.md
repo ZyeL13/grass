@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v0.6.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v0.6.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -19,8 +19,8 @@ Prinsip yang mengikat semua tahap:
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
 
-Status per 13 Des 2026 (v0.6.0 ownership selesai di repo; phone
-sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.6 menunggu zyel):
+Status per 13 Des 2026 (v0.6.1 audit-fix selesai di repo; phone
+sudah jalan 0.5.0 sejak 13 Des 11:10 WIB, pull v0.6.1 menunggu zyel):
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -172,11 +172,17 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   index-assignment + print array, heap via `malloc`, bounds-check
   runtime. Scope dipecah oleh zyel 13 Des 2026: collections dulu,
   `borrow.rs` menyusul.
-- **v0.6 — Ownership.** ✅ SELESAI 13 Des 2026 (125 tes, phone belum
-  pull). `borrow.rs` v1 (tahap 5) + penyisipan drop di IR (tahap 6):
-  array berhenti bocor, use-after-move ditolak dengan pesan yang
-  menyebut pemilik baru. Dipilih zyel 13 Des 2026 11:33 WIB;
-  dialog interaktif menyusul setelah fondasi ownership berdiri.
+- **v0.6 — Ownership.** ✅ SELESAI 13 Des 2026 (125 tes). `borrow.rs`
+  v1 (tahap 5) + penyisipan drop di IR (tahap 6): array berhenti
+  bocor, use-after-move ditolak dengan pesan yang menyebut pemilik
+  baru. Dipilih zyel 13 Des 2026 11:33 WIB; dialog interaktif
+  menyusul setelah fondasi ownership berdiri.
+- **v0.6.1 — Audit round-4 fix.** ✅ SELESAI 13 Des 2026 (134 tes,
+  phone belum pull). Audit independen verdict REJECT: satu
+  use-after-free (SEC-1), bypass perbandingan array/string lewat
+  wrapper polimorfik (H1), dua false-move (M1/M2), satu leak
+  rekursif (M3), plus low/info — semuanya diperbaiki atas pilihan
+  zyel "fix semua". Detail: BUILD-REPORT §17.
 - **Berikutnya — belum diputuskan.** Kandidat: dialog interaktif +
   policy file (identitas Grass), `push`/`for` (QoL collections),
   atau lanjut arc JSON/HTTP/verifier yang diparkir.

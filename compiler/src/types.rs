@@ -312,6 +312,12 @@ struct FnSig {
     /// Type variables to freshen at each call site. Empty until the
     /// function is generalized.
     quantified: Vec<usize>,
+    /// Quantified variables that appear in a `==`/`!=` comparison
+    /// in the body: they must not instantiate to a string or array
+    /// (audit H1 — the rejection used to inspect only the resolved
+    /// type at body-check time, so `fn eq(a, b) => a == b` accepted
+    /// arrays and pointer-compared them).
+    eq_vars: Vec<(usize, String)>,
     /// True once the function's group has been checked and
     /// generalized. Calls before that (inside the group) unify with
     /// the signature directly, so constraints flow both ways.
@@ -344,6 +350,15 @@ struct Checker<'a> {
     /// immutable (function bodies are single expressions, so nothing
     /// can assign to them anyway).
     env: HashMap<String, (Ty, bool)>,
+    /// Pending equality checks: types that must not resolve to a
+    /// string or array, with the comparison's span and operator.
+    /// Checked once everything is pinned down.
+    eq_checks: Vec<(Ty, usize, usize, String)>,
+    /// Equality-constrained variables per function, collected while
+    /// its body is checked; the quantified ones move into the
+    /// signature at generalization.
+    eq_vars_by_fn: HashMap<String, Vec<(usize, String)>>,
+    current_fn: Option<String>,
 }
 
 impl<'a> Checker<'a> {
@@ -353,6 +368,9 @@ impl<'a> Checker<'a> {
             vars: Vec::new(),
             sigs: HashMap::new(),
             env: HashMap::new(),
+            eq_checks: Vec::new(),
+            eq_vars_by_fn: HashMap::new(),
+            current_fn: None,
         }
     }
 
@@ -467,11 +485,17 @@ impl<'a> Checker<'a> {
     /// Instantiate a generalized signature for one call: every
     /// quantified variable gets a fresh copy, so this call's types
     /// are independent of every other call's.
-    fn instantiate(&mut self, sig: &FnSig) -> (Vec<Ty>, Ty) {
+    fn instantiate(&mut self, sig: &FnSig, line: usize, column: usize) -> (Vec<Ty>, Ty) {
         let mut map: HashMap<usize, Ty> = HashMap::new();
         for v in &sig.quantified {
             let fresh = self.fresh_var();
             map.insert(*v, fresh);
+        }
+        for (v, op) in &sig.eq_vars {
+            if let Some(fresh) = map.get(v) {
+                self.eq_checks
+                    .push((fresh.clone(), line, column, op.clone()));
+            }
         }
         let params = sig
             .params
@@ -495,11 +519,33 @@ impl<'a> Checker<'a> {
         for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
             collect_unbound_vars(&self.resolve(ty), &mut quantified);
         }
+        let mut eq_vars: Vec<(usize, String)> = self
+            .eq_vars_by_fn
+            .get(name)
+            .map(|vars| {
+                vars.iter()
+                    .filter(|(v, _)| quantified.contains(v))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Constraints inherited through a call in the body
+        // (`fn wrap(x) => eq(x, x)`): the pending check's variable
+        // resolved to one of this function's quantified variables,
+        // so the constraint becomes this function's too.
+        for (ty, _, _, op) in &self.eq_checks {
+            if let Ty::Var(v) = self.resolve(ty) {
+                if quantified.contains(&v) && !eq_vars.iter().any(|(e, _)| *e == v) {
+                    eq_vars.push((v, op.clone()));
+                }
+            }
+        }
         let sig = self
             .sigs
             .get_mut(name)
             .expect("signatures exist for every function");
         sig.quantified = quantified;
+        sig.eq_vars = eq_vars;
         sig.generalized = true;
     }
 
@@ -610,7 +656,7 @@ impl<'a> Checker<'a> {
                                     *line,
                                     *column,
                                     format!(
-                                        "v0.5 cannot compare strings with '{}' (only numbers and true/false)",
+                                        "cannot compare strings with '{}' (only numbers and true/false)",
                                         op_str(*op)
                                     ),
                                 ));
@@ -620,10 +666,28 @@ impl<'a> Checker<'a> {
                                     *line,
                                     *column,
                                     format!(
-                                        "v0.5 cannot compare arrays with '{}' (compare elements or lengths instead)",
+                                        "cannot compare arrays with '{}' (compare elements or lengths instead)",
                                         op_str(*op)
                                     ),
                                 ));
+                            }
+                            Ty::Var(v) => {
+                                // Not pinned yet: it may still
+                                // become a string or array at a
+                                // call site. Record the constraint
+                                // (audit H1) instead of accepting.
+                                self.eq_checks.push((
+                                    Ty::Var(v),
+                                    *line,
+                                    *column,
+                                    op_str(*op).to_string(),
+                                ));
+                                if let Some(current) = &self.current_fn {
+                                    self.eq_vars_by_fn
+                                        .entry(current.clone())
+                                        .or_default()
+                                        .push((v, op_str(*op).to_string()));
+                                }
                             }
                             _ => {}
                         }
@@ -757,7 +821,7 @@ impl<'a> Checker<'a> {
                 // `fn f(x) => g(x)` + `fn g(y) => y * 2` accept
                 // `f("hi")`.)
                 let (param_tys, ret_ty) = if sig.generalized {
-                    self.instantiate(&sig)
+                    self.instantiate(&sig, *line, *column)
                 } else {
                     (sig.params.clone(), sig.ret.clone())
                 };
@@ -854,7 +918,7 @@ impl<'a> Checker<'a> {
                         return Err(self.err(
                             *line,
                             *column,
-                            "v0.5 cannot index a string (strings are whole values; len(s) gives the length)",
+                            "cannot index a string (strings are whole values; len(s) gives the length)",
                         ));
                     }
                     Ty::Unknown => {
@@ -1158,7 +1222,7 @@ impl<'a> Checker<'a> {
                             return Err(self.err(
                                 line,
                                 column,
-                                "v0.5 cannot print nested arrays (print the elements instead, e.g. print(a[0]))",
+                                "cannot print nested arrays (print the elements instead, e.g. print(a[0]))",
                             ));
                         }
                         _ => {}
@@ -1173,6 +1237,7 @@ impl<'a> Checker<'a> {
     /// Check one `=>` function: fresh scope, parameters recorded,
     /// body expression unified with the return variable.
     fn check_function(&mut self, func: &FnDef) -> Result<HirFunction, Diagnostic> {
+        self.current_fn = Some(func.name.clone());
         let sig = self
             .sigs
             .get(&func.name)
@@ -1219,6 +1284,7 @@ impl<'a> Checker<'a> {
 
     /// Check `main`: fresh scope, block body, no return value.
     fn check_main(&mut self, main_fn: &FnDef) -> Result<HirFunction, Diagnostic> {
+        self.current_fn = None;
         self.env.clear();
         let stmts = match &main_fn.body {
             FnBody::Block(s) => s,
@@ -1432,6 +1498,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                 params,
                 ret,
                 quantified: Vec::new(),
+                eq_vars: Vec::new(),
                 generalized: false,
             },
         );
@@ -1481,6 +1548,35 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
         .collect();
     let main_hir = checker.check_main(&prog.main_fn).map_err(|d| vec![d])?;
     hir_functions.push(main_hir);
+    // Equality constraints whose type was only pinned down later
+    // (a call site instantiating a polymorphic comparison).
+    for (ty, line, column, op) in &checker.eq_checks {
+        match checker.resolve(ty) {
+            Ty::Str => {
+                return Err(vec![Diagnostic::new(
+                    file,
+                    *line,
+                    *column,
+                    format!(
+                        "cannot compare strings with '{}' (only numbers and true/false)",
+                        op
+                    ),
+                )]);
+            }
+            Ty::Array(_) => {
+                return Err(vec![Diagnostic::new(
+                    file,
+                    *line,
+                    *column,
+                    format!(
+                        "cannot compare arrays with '{}' (compare elements or lengths instead)",
+                        op
+                    ),
+                )]);
+            }
+            _ => {}
+        }
+    }
     Ok(HirModule {
         functions: hir_functions,
     })

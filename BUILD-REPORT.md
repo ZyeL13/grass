@@ -140,7 +140,10 @@ Two small fixes made during verification, both in the compiler:
   else is a clean diagnostic, not a crash — see tests 10–15.
 - `opt-level = none` and `codegen-units = 1` in the release profile:
   fast, low-RAM builds; generated code is unoptimised (irrelevant for
-  one `puts` call).
+  one `puts` call). CORRECTION (audit round 4, S4): the Cargo release
+  profile has actually been `opt-level = 2` since v0.1.1; `opt_level
+  = none` is the Cranelift setting for generated code. The README
+  line was fixed in v0.6.1.
 - `compiler/target/` is 417 MB on this VM and is gitignored; it is
   not part of the deliverable. The phone will build its own.
 - No git repo was created (plain directory, as instructed). If zyel
@@ -1027,9 +1030,106 @@ not syntax.
 
 ### Open items
 
-- Fresh-clone verification and push record: filled in after the
-  snapshot push, below.
+- Fresh-clone verification from GitHub: **PASS** — cloned
+  `https://github.com/ZyeL13/grass` at `2e3fddf4` into a fresh
+  directory, `./scripts/test.sh` printed `== All tests passed ==`
+  (114 Rust + 11 Go). The release build, `grass version`, example
+  runs and Android checks in the table above were verified in the
+  main repo (same tree, same commit content); they were not re-run
+  inside the fresh clone.
+- Push record: snapshot `84930270` (28 files, incl.
+  `compiler/src/borrow.rs` + `examples/ownership.grass`; carried
+  local docs commit `065f15c` content too) + exec-bit fix `2e3fddf4`
+  (GitHub `main` head). Local `main` is `2d51244` (v0.6 code) plus
+  this doc update (local only, rides the next snapshot push).
 - Phone run: phone is on 0.5.0 (confirmed 13 Dec 2026); pull/build
   of v0.6 waits for zyel (day off today, morning shift Mon 14 Dec).
 - Next scope undecided: interactive dialog + policy file, `push` /
   `for` QoL, or the parked JSON/HTTP/verifier arc.
+
+## 17. v0.6.1 — Audit round-4 fix (13 Dec 2026)
+
+Independent audit of v0.6.0 (target `2e3fddf4`), verdict **REJECT**.
+Zyel chose the scope: fix everything — blocking, medium, and low.
+Every finding below was re-verified by execution before fixing.
+
+### Blocking
+
+- **SEC-1 (HIGH, use-after-free).** `b := if c { x } else { m[0] }`
+  joined a moved variable with a borrowed element and claimed
+  ownership, so `b = [5]` freed `m`'s element while `m` stayed live
+  (`print(m[0])` read the next allocation, `[777]`). The §16 claim
+  "leaks, never unsoundness" was false for this case. Fix:
+  `join_prov` with a `Borrowed` side now yields `Borrowed` (sources
+  unioned) — the variable side leaks, the element is never freed
+  by the borrower. Borrower sources are tracked per variable, and
+  reassigning a source while a borrower exists leaks the old array
+  instead of freeing it, so a borrower can never dangle (this also
+  covers `x := first([a, b])` then `a = [9]`).
+- **H1 (HIGH).** `fn eq(a, b) => a == b` accepted arrays/strings and
+  pointer-compared them: the rejection inspected only the resolved
+  type at body-check time. Fix: equality on an unpinned variable
+  records a constraint that travels with generalization (including
+  transitively through `fn wrap(x) => eq(x, x)`) and is checked at
+  every call site and at the end of typechecking.
+
+### Medium
+
+- **M1.** Looking through an `if` value (`print(if c { a } else
+  { b })`) falsely moved the branch variables. Branches now take
+  the `if` value's own position.
+- **M2.** Borrowed array literals (`len([a, b])`, `first([a, b])`,
+  `print(id([a, b])[0])`) falsely moved their elements. Elements
+  now borrow when the literal is borrowed; a stored literal still
+  moves them. (First attempt double-freed `print(id([1, 2]))`: the
+  fresh argument and the call result were both owned temporaries.
+  `Pos::ReturnedBorrowed` separates the two.)
+- **M3.** `c := grow([5], 0)` leaked: the recursive summary's
+  `AliasAny` provenance seeded `Borrowed` and swallowed the fresh
+  argument's ownership (audit measured 64 MB vs 11 MB RSS at 2M
+  iterations). The join now seeds from the identity, so fresh
+  arguments stay owned and variable arguments still move.
+
+### Low / info
+
+- **L1.** `a = pick(a)` leaked when the fresh branch ran. Reassign
+  drop is now conditional (`DropOld`: free only if the pointer
+  changed).
+- **L2.** `-9223372036854775808` (i64::MIN) is now writable.
+- **L3.** `grass run` of a signal-killed program exits 128+signal
+  (132 for the division trap), not 255.
+- **M1 (harness, open since round 3).** `scripts/test.sh` builds
+  the release `grassc` itself and runs `go test -count=1`, so the
+  five compiler-exercising Go tests can no longer skip silently
+  behind an "All tests passed".
+- **SEC-F2.** `malloc` NULL is checked: `grass: out of memory`,
+  exit 1, never a dereference.
+- **N3.** `grass --help extra` / `grass help extra` exit 2.
+- **S4/S5/W3/SEC-F4.** README opt-level claim corrected (Cargo
+  `opt-level = 2`; Cranelift `opt_level = none`), README honest
+  limits completed, stale v0.4/v0.5 labels in usage and
+  diagnostics updated, stale codegen comments fixed, integer
+  overflow documented as wrapping (I3), and the load-bearing
+  nested-element leak recorded where nested freeing would land
+  (I2).
+
+### Verification (VM, 13 Dec 2026)
+
+| Check | Result |
+|---|---|
+| `cargo test` (Rust) | **121 passed** (was 114; +7 audit regressions) |
+| `go test -count=1` (Go CLI) | **13 passed** (was 11; +2: help args, signal exit) |
+| `./scripts/test.sh` | **PASS — 134 tests**, release `grassc` built by the script |
+| `cargo clippy --all-targets` | **0 warnings** |
+| `grass version` | `grass 0.6.1` / `grassc 0.6.1` |
+| SEC-1 trigger | `print(m[0])` → `[1]` (was `[777]`) |
+| H1 triggers | compile errors naming the comparison; numbers/bools still compare |
+| Division trap via `grass run` | exit 132 (was 255) |
+| `cargo check --target aarch64-linux-android` | PASS |
+
+### Open items
+
+- Fresh-clone verification and push record: filled in after the
+  snapshot push, below.
+- Phone run: phone is on 0.5.0; pull/build of v0.6.1 waits for
+  zyel (morning shift Mon 14 Dec).

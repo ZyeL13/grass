@@ -15,9 +15,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
-const version = "0.6.0"
+const version = "0.6.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -213,7 +214,16 @@ func cmdRun(args []string) int {
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return exitErr.ExitCode()
+			if code := exitErr.ExitCode(); code >= 0 {
+				return code
+			}
+			// Killed by a signal (e.g. the division-by-zero trap):
+			// ExitCode() is -1, and os.Exit(-1) would report 255.
+			// Use the shell convention, 128 + signal (audit L3).
+			if status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				return 128 + int(status.Signal())
+			}
+			return 1
 		}
 		fmt.Fprintf(os.Stderr, "grass: could not run the built program: %v\n", err)
 		return 1
@@ -309,6 +319,10 @@ func run(args []string) int {
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":
+		if len(args) > 1 {
+			fmt.Fprintf(os.Stderr, "grass: '%s' takes no arguments (got %q)\n\n%s", args[0], args[1], usage())
+			return 2
+		}
 		fmt.Print(usage())
 		return 0
 	default:

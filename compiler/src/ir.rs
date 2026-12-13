@@ -134,6 +134,12 @@ pub enum IrInstr {
     /// Free the array pointer in a slot (v0.6 drop). The slot holds
     /// NULL if the array was moved away; `free(NULL)` is a no-op.
     Drop { slot: usize },
+    /// Free the array pointer in `slot` only if it differs from
+    /// the pointer in `new_slot` (v0.6.1, audit L1): on reassignment
+    /// the new value may BE the old array (`a = pick(a)`), and
+    /// freeing it would dangle the variable; when it is a fresh
+    /// array, the old one must still be freed.
+    DropOld { slot: usize, new_slot: usize },
     /// Null a slot (v0.6): ownership moved through a call whose
     /// result was stored elsewhere, so this variable must not free
     /// the array at its drop.
@@ -418,7 +424,10 @@ impl Lower {
                     let temp = self.alloc_slot();
                     out.push(IrInstr::Decl { slot: temp, ty: ty.clone() });
                     out.push(IrInstr::Store { slot: temp, value: ir });
-                    out.push(IrInstr::Drop { slot });
+                    out.push(IrInstr::DropOld {
+                        slot,
+                        new_slot: temp,
+                    });
                     IrExpr::Var { slot: temp, ty }
                 } else {
                     ir

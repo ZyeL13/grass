@@ -1,4 +1,4 @@
-# Grass v0.6.0 — Ownership
+# Grass v0.6.1 — Ownership
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -69,11 +69,20 @@ it; an element (`row := m[0]`) is borrowed from its array, never
 owned. Owned arrays are freed at the end of `main`, on reassignment,
 each loop iteration for loop-declared arrays, and at statement end
 for temporaries like `print([1, 2])`. Numbers, strings and booleans
-still copy freely. Honest limits, stated not hidden: elements of a
-dropped nested array are not freed yet (only the outer block), and
+still copy freely. Honest limits, stated not hidden (the full
+list): elements of a dropped nested array are not freed yet (only
+the outer block), and replacing an element leaks the old element;
 a variable that owns on one branch and borrows on another is not
-dropped — a possible leak in rare cases, never a double-free. See
-`examples/ownership.grass`.
+dropped; an `if` value mixing a moved variable with a borrowed
+element is treated as borrowed, leaking the variable side;
+recursive summaries assume the result may alias any parameter.
+Each is a possible leak in rare cases, never a double-free or a
+dangling pointer — and borrowed-element safety is load-bearing on
+the nested-element leak, so nested freeing must re-audit every
+borrowed-element case before it lands. See
+`examples/ownership.grass`. (Audit round 4 found a use-after-free
+in the first v0.6.0 version of this analysis; v0.6.1 fixes it —
+BUILD-REPORT §17.)
 
 ```grass
 fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }
@@ -122,7 +131,7 @@ limits (each with a diagnostic, never a silent miscompile): no
 indexing, no `push` (arrays have a fixed length), no chained
 comparisons (`a < b < c`), no type annotations, no block-bodied
 functions (only `main` has a block), division or remainder by zero
-traps at runtime, nested array elements are not freed yet. Type and
+traps at runtime, integer overflow wraps silently, nested array elements are not freed yet. Type and
 ownership errors point at the
 exact line *and* column; the message always names the variable or
 operator involved.
@@ -239,7 +248,7 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 - Type annotations, block-bodied functions, custom types, `&&`/`||`,
   `break`, string/array comparison, string indexing, `push`, maps,
   `main:` as an entry point (`fn main()` stays)
-- LLVM backend, optimisations (`opt-level = none` on purpose)
+- LLVM backend, codegen optimisations (Cranelift `opt_level = none` on purpose; the compiler's own Cargo release profile is `opt-level = 2`)
 
 Each of those is a later version. The v0.6 scope was chosen by zyel
 on 13 Dec 2026: `borrow.rs` v1 — ownership + drop, arrays stop
@@ -247,7 +256,7 @@ leaking — with the interactive dialog after. The wider "Grass
 Native Expression v0" proposal (`=>` function bodies, `type`
 declarations, `|>` pipelines, `?` error propagation, `match`) is a
 roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
-§12–§16.
+§12–§17.
 
 ## Troubleshooting
 
@@ -311,7 +320,7 @@ grass/
 ./scripts/test.sh
 ```
 
-125 automated tests (114 Rust + 11 Go), run by that script:
+134 automated tests (121 Rust + 13 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -365,4 +374,4 @@ grass/
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
 come back silently. See `BUILD-REPORT.md` §8–§16 for the audit
-follow-up and the v0.2–v0.6 build records.
+follow-up and the v0.2–v0.6.1 build records.

@@ -33,13 +33,20 @@
 //! argument when it stores the result. That can leak in rare cases;
 //! it can never double-free.
 //!
-//! Honest v0.6 limits (leaks, never unsoundness): elements of a
-//! dropped nested array are not freed (only the outer block);
-//! a variable that owns on one branch and borrows on another is not
-//! dropped; an `if` value that is fresh on one branch and a moved
-//! variable on the other leaks the fresh array's would-be owner slot
-//! accounting conservatively. Each is a place the interactive
-//! compiler will later ask instead of assume.
+//! Honest limits (leaks, never unsoundness — audit round 4 found a
+//! use-after-free in the first version of this pass, fixed in
+//! v0.6.1; see BUILD-REPORT §17): elements of a dropped nested
+//! array are not freed (only the outer block), and replacing an
+//! element leaks the old element; a variable that owns on one
+//! branch and borrows on another is not dropped; an `if` value
+//! mixing a moved variable with a borrowed element is treated as
+//! borrowed (the variable side leaks); recursive summaries assume
+//! the result may alias any parameter. Borrowed-element safety is
+//! load-bearing on the nested-element leak: `row := m[0]` stays
+//! valid after `m` is reassigned only because the old element
+//! block is never freed — if nested freeing is ever implemented,
+//! every borrowed-element case must be re-audited. Each limit is a
+//! place the interactive compiler will later ask instead of assume.
 
 use std::collections::HashMap;
 
@@ -61,9 +68,12 @@ enum Prov {
     /// Exactly this variable's array, read directly.
     Var(String),
     /// Borrowed from inside something else (an array element, or a
-    /// function's borrowed result). The source variable, when known.
-    /// Borrowed values are never freed by the borrower.
-    Borrowed(Option<String>),
+    /// function's borrowed result). The source variables it may
+    /// point into, when known: while a borrower is live, reassigning
+    /// a source leaks the old array instead of freeing it, so the
+    /// borrower can never dangle. Borrowed values are never freed
+    /// by the borrower.
+    Borrowed(Vec<String>),
     /// A call result that may alias one of these variables' arrays
     /// (the function may return its argument). Consuming it moves
     /// those variables.
@@ -101,11 +111,34 @@ fn join_prov(a: Prov, b: Prov) -> Prov {
             }
             AliasVars(xs)
         }
-        (Borrowed(x), Borrowed(y)) => Borrowed(if x == y { x } else { None }),
-        // Moving the variable covers the borrowed case too: the
-        // consumer takes the whole structure, element included.
-        (Var(v), Borrowed(_)) | (Borrowed(_), Var(v)) => AliasVars(vec![v]),
-        (AliasVars(vs), Borrowed(_)) | (Borrowed(_), AliasVars(vs)) => AliasVars(vs),
+        (Borrowed(mut xs), Borrowed(ys)) => {
+            for y in ys {
+                if !xs.contains(&y) {
+                    xs.push(y);
+                }
+            }
+            Borrowed(xs)
+        }
+        // Audit SEC-1: a value that is a moved variable on one
+        // branch and a borrowed element on the other must NOT claim
+        // ownership — consuming the variable does not cover the
+        // element, which belongs to its own array. Treating the
+        // join as borrowed leaks the variable side; claiming it
+        // owned freed the element while its owner still used it.
+        (Var(v), Borrowed(mut ss)) | (Borrowed(mut ss), Var(v)) => {
+            if !ss.contains(&v) {
+                ss.push(v);
+            }
+            Borrowed(ss)
+        }
+        (AliasVars(vs), Borrowed(mut ss)) | (Borrowed(mut ss), AliasVars(vs)) => {
+            for v in vs {
+                if !ss.contains(&v) {
+                    ss.push(v);
+                }
+            }
+            Borrowed(ss)
+        }
     }
 }
 
@@ -215,6 +248,10 @@ struct VarState {
     own: Own,
     /// Where the array went, for the error message, when known.
     moved_to: Option<String>,
+    /// Source variables this variable's borrowed array may point
+    /// into. While this borrower exists, reassigning a source
+    /// leaks its old array rather than freeing it.
+    borrowed_from: Vec<String>,
 }
 
 type State = HashMap<String, VarState>;
@@ -241,6 +278,15 @@ fn join_state(a: &State, b: &State) -> State {
                             x.moved_to.clone()
                         } else {
                             None
+                        },
+                        borrowed_from: {
+                            let mut sources = x.borrowed_from.clone();
+                            for source in &y.borrowed_from {
+                                if !sources.contains(source) {
+                                    sources.push(source.clone());
+                                }
+                            }
+                            sources
                         },
                     },
                 );
@@ -277,6 +323,57 @@ enum Pos {
     /// If the result is only borrowed (`print(id([1]))`), the call
     /// itself is wrapped as the temporary instead.
     ReturnedArg,
+    /// A returned argument whose call result is only borrowed
+    /// (`print(id([a, b]))`): like `ReturnedArg` for fresh arrays
+    /// (the call itself is the owned temporary, so the argument
+    /// must not also be one — that double-freed), but array
+    /// elements are borrowed, not moved, because the result dies
+    /// with the statement.
+    ReturnedBorrowed,
+}
+
+/// Every variable mentioned in an expression, for borrower-source
+/// tracking.
+fn collect_vars(expr: &HirExpr, out: &mut Vec<String>) {
+    match expr {
+        HirExpr::Var { name, .. } => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        HirExpr::Neg(inner) | HirExpr::Len { value: inner, .. } | HirExpr::OwnedTemp(inner) => {
+            collect_vars(inner, out)
+        }
+        HirExpr::Bin { left, right, .. } => {
+            collect_vars(left, out);
+            collect_vars(right, out);
+        }
+        HirExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_vars(cond, out);
+            collect_vars(then_expr, out);
+            collect_vars(else_expr, out);
+        }
+        HirExpr::Call { args, .. } => {
+            for arg in args {
+                collect_vars(arg, out);
+            }
+        }
+        HirExpr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                collect_vars(elem, out);
+            }
+        }
+        HirExpr::Index { array, index, .. } => {
+            collect_vars(array, out);
+            collect_vars(index, out);
+        }
+        HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
+    }
 }
 
 struct Analyzer<'a> {
@@ -466,15 +563,15 @@ impl<'a> Analyzer<'a> {
                 ty,
             } => {
                 let (cond, _) = self.expr(cond, Pos::Borrowing, state, target);
-                // Branches are owning positions: the branch value
-                // becomes the `if` value, so a variable read there
-                // is moved (and maybe-moved after the merge).
+                // Branches take the `if` value's own position: the
+                // branch value becomes the `if` value, so it is
+                // moved only when the `if` value is consumed.
+                // Merely looking through an `if` (`print(if c { a }
+                // else { b })`) borrows (audit M1).
                 let mut then_state = state.clone();
-                let (then_expr, then_prov) =
-                    self.expr(then_expr, Pos::Owning, &mut then_state, target);
+                let (then_expr, then_prov) = self.expr(then_expr, pos, &mut then_state, target);
                 let mut else_state = state.clone();
-                let (else_expr, else_prov) =
-                    self.expr(else_expr, Pos::Owning, &mut else_state, target);
+                let (else_expr, else_prov) = self.expr(else_expr, pos, &mut else_state, target);
                 *state = join_state(&then_state, &else_state);
                 (
                     HirExpr::If {
@@ -502,7 +599,19 @@ impl<'a> Analyzer<'a> {
                     let arg_pos = match usage {
                         Usage::Consumed | Usage::ConsumedOrReturned => Pos::Owning,
                         Usage::Borrow => Pos::Borrowing,
-                        Usage::Returned => Pos::ReturnedArg,
+                        // May come back as the result: only a stored
+                        // result needs ReturnedArg protection. A
+                        // borrowed result dies with the statement,
+                        // so the argument is a plain borrow (and a
+                        // fresh literal argument is freed as a
+                        // temporary, outer block only).
+                        Usage::Returned => {
+                            if pos == Pos::Borrowing {
+                                Pos::ReturnedBorrowed
+                            } else {
+                                Pos::ReturnedArg
+                            }
+                        }
                     };
                     let (arg, prov) =
                         self.expr(arg, arg_pos, state, &format!("function '{}'", name));
@@ -522,12 +631,17 @@ impl<'a> Analyzer<'a> {
                         RetProv::NonArray => Prov::NonArray,
                         RetProv::Fresh => Prov::Fresh,
                         RetProv::Borrowed => {
-                            let source = arg_provs.iter().find_map(|p| match p {
-                                Prov::Var(v) => Some(v.clone()),
-                                Prov::Borrowed(s) => s.clone(),
-                                _ => None,
-                            });
-                            Prov::Borrowed(source)
+                            // The result may point into anything the
+                            // arguments mention (`first([a, b])`
+                            // aliases `a`): record every variable
+                            // in the arguments as a source, so
+                            // reassigning one leaks instead of
+                            // freeing under the borrower.
+                            let mut sources = Vec::new();
+                            for arg in &rewritten_args {
+                                collect_vars(arg, &mut sources);
+                            }
+                            Prov::Borrowed(sources)
                         }
                         RetProv::AliasParams(idxs) => {
                             // Seed with the join identity: if every
@@ -551,7 +665,13 @@ impl<'a> Analyzer<'a> {
                             prov
                         }
                         RetProv::AliasAny => {
-                            let mut prov = Prov::Borrowed(None);
+                            // Seed with the join identity, not
+                            // Borrowed: a fresh argument's ownership
+                            // must survive (`c := grow([5], 0)` owns
+                            // the array; audit M3). An argument that
+                            // is a variable still joins to AliasVars
+                            // and moves when consumed.
+                            let mut prov = Prov::NonArray;
                             for arg_prov in &arg_provs {
                                 let mapped = match arg_prov {
                                     Prov::Var(v) => Prov::AliasVars(vec![v.clone()]),
@@ -559,7 +679,17 @@ impl<'a> Analyzer<'a> {
                                 };
                                 prov = join_prov(prov, mapped);
                             }
-                            prov
+                            if prov == Prov::NonArray && matches!(ty, IrType::Array(_)) {
+                                // No argument to alias, but the
+                                // result is an array: it is fresh
+                                // (or borrowed from nowhere the
+                                // caller can name — owning it is
+                                // the only non-leaking choice, and
+                                // no live variable aliases it).
+                                Prov::Fresh
+                            } else {
+                                prov
+                            }
                         }
                     }
                 };
@@ -573,10 +703,23 @@ impl<'a> Analyzer<'a> {
                 )
             }
             HirExpr::ArrayLit { elems, ty } => {
+                // Elements are consumed only when the literal is:
+                // `len([a, b])` merely looks, so `a` and `b` are
+                // borrowed, not moved (audit M2). A stored literal
+                // (`c := [a, b]`) still moves its elements, and a
+                // borrowed result escaping through a call records
+                // the element variables as borrower sources.
+                let elem_pos = if pos == Pos::Borrowing || pos == Pos::ReturnedBorrowed {
+                    Pos::Borrowing
+                } else {
+                    Pos::Owning
+                };
                 let mut rewritten = Vec::new();
                 for elem in elems {
-                    let (elem, prov) = self.expr(elem, Pos::Owning, state, "an array element");
-                    self.consume_prov(&prov, state, "an array element");
+                    let (elem, prov) = self.expr(elem, elem_pos, state, "an array element");
+                    if elem_pos == Pos::Owning {
+                        self.consume_prov(&prov, state, "an array element");
+                    }
                     rewritten.push(elem);
                 }
                 (
@@ -594,12 +737,13 @@ impl<'a> Analyzer<'a> {
                 // the element type resolved to (Unknown inside a
                 // polymorphic body). If it turns out to be a number,
                 // the borrowed provenance is harmless: numbers copy.
-                let source = match &base_prov {
-                    Prov::Var(v) => Some(v.clone()),
-                    Prov::Borrowed(s) => s.clone(),
-                    _ => None,
+                let sources = match &base_prov {
+                    Prov::Var(v) => vec![v.clone()],
+                    Prov::Borrowed(ss) => ss.clone(),
+                    Prov::AliasVars(vs) => vs.clone(),
+                    _ => Vec::new(),
                 };
-                let prov = Prov::Borrowed(source);
+                let prov = Prov::Borrowed(sources);
                 (
                     HirExpr::Index {
                         array: Box::new(array),
@@ -642,6 +786,22 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn borrowed_from(prov: &Prov) -> Vec<String> {
+        match prov {
+            Prov::Borrowed(sources) => sources.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Does any live variable borrow from `name`? Then reassigning
+    /// `name` must leak its old array: freeing it could dangle the
+    /// borrower.
+    fn has_borrower(state: &State, name: &str) -> bool {
+        state
+            .values()
+            .any(|v| v.borrowed_from.iter().any(|s| s == name))
+    }
+
     /// Analyse a statement list, threading the state through.
     fn stmts(&mut self, stmts: &[HirStmt], state: &mut State) -> Vec<HirStmt> {
         let mut out = Vec::new();
@@ -669,7 +829,8 @@ impl<'a> Analyzer<'a> {
                 let drop_old = state
                     .get(name)
                     .map(|v| v.is_array && v.own == Own::Owned)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && !Self::has_borrower(state, name);
                 let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
                 self.consume_prov(&prov, state, &format!("'{}'", name));
                 state.insert(
@@ -680,6 +841,7 @@ impl<'a> Analyzer<'a> {
                         moved: MoveState::Live,
                         own: Self::own_of(&prov),
                         moved_to: None,
+                        borrowed_from: Self::borrowed_from(&prov),
                     },
                 );
                 vec![HirStmt::Decl {
@@ -695,20 +857,19 @@ impl<'a> Analyzer<'a> {
                 // to the same owner. Anything wider is consumed
                 // conservatively (and may leak, never double-free).
                 let identity = matches!(&prov, Prov::AliasVars(vars) if vars.len() == 1 && vars[0] == *name);
-                let prov_vars: Vec<String> = match &prov {
-                    Prov::Var(v) => vec![v.clone()],
-                    Prov::AliasVars(vs) => vs.clone(),
-                    _ => Vec::new(),
-                };
                 if !identity {
                     self.consume_prov(&prov, state, &format!("'{}'", name));
                 }
+                // The old array is dropped unless a borrower may
+                // point into it. When the new value may BE the old
+                // array (`a = pick(a)`), lowering drops conditionally
+                // (free only if the pointer changed), so the fresh
+                // branch no longer leaks (audit L1).
                 let drop_old = state
                     .get(name)
-                    .map(|v| {
-                        v.is_array && v.own == Own::Owned && !prov_vars.contains(name)
-                    })
-                    .unwrap_or(false);
+                    .map(|v| v.is_array && v.own == Own::Owned)
+                    .unwrap_or(false)
+                    && !Self::has_borrower(state, name);
                 state.insert(
                     name.clone(),
                     VarState {
@@ -717,6 +878,7 @@ impl<'a> Analyzer<'a> {
                         moved: MoveState::Live,
                         own: Self::own_of(&prov),
                         moved_to: None,
+                        borrowed_from: Self::borrowed_from(&prov),
                     },
                 );
                 vec![HirStmt::Assign {
@@ -866,6 +1028,7 @@ impl<'a> Analyzer<'a> {
                     moved: MoveState::Live,
                     own: Own::Borrowed,
                     moved_to: None,
+                    borrowed_from: Vec::new(),
                 },
             );
         }

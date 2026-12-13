@@ -21,9 +21,10 @@
 //! knows which one it is looking at — it never guesses from the
 //! bits. Indexing is bounds-checked: an out-of-range index calls a
 //! small helper that prints the index and the array length and exits
-//! with code 1, instead of reading arbitrary memory. Arrays are not
-//! freed yet in v0.5 — dropping is the borrow analysis's job, and it
-//! is not built yet; that cost is documented, not hidden.
+//! with code 1, instead of reading arbitrary memory. Arrays are
+//! freed by the drops the borrow analysis inserts (v0.6); a failed
+//! `malloc` prints `grass: out of memory` and exits with code 1
+//! instead of dereferencing NULL (v0.6.1, audit SEC-F2).
 //!
 //! v0.3 functions: every Grass function is one Cranelift function.
 //! Parameters arrive as Cranelift block parameters and are stored
@@ -96,6 +97,8 @@ struct Emitter {
     putchar_ref: Option<FuncRef>,
     /// The bounds-error helper, when the program indexes (v0.5).
     bounds_ref: Option<FuncRef>,
+    /// The out-of-memory helper, when the program builds an array.
+    oom_ref: Option<FuncRef>,
     /// Data objects for every string literal, by content — including
     /// the helper strings "%lld\n", "true" and "false" when they are
     /// needed. Sharing one object per distinct string keeps the
@@ -200,8 +203,8 @@ impl Emitter {
             IrExpr::ArrayLit { elems, .. } => {
                 // Elements first (they may call functions), then one
                 // malloc for [length, elem0, elem1, ...]. The block
-                // is never freed in v0.5 — dropping arrives with the
-                // borrow analysis; the leak is documented, not hidden.
+                // is freed by the owner's drop (v0.6). A NULL malloc
+                // is a clean out-of-memory exit, never a dereference.
                 let values: Vec<Value> = elems
                     .iter()
                     .map(|e| self.emit_expr(builder, module, e))
@@ -213,6 +216,18 @@ impl Emitter {
                     .ins()
                     .call(self.malloc_ref.expect("malloc declared"), &[size]);
                 let ptr = builder.inst_results(call)[0];
+                let null = builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
+                let oom_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.ins().brif(null, oom_block, &[], ok_block, &[]);
+                builder.switch_to_block(oom_block);
+                builder.seal_block(oom_block);
+                builder
+                    .ins()
+                    .call(self.oom_ref.expect("oom helper declared"), &[]);
+                builder.ins().jump(ok_block, &[]);
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
                 let len_val = builder.ins().iconst(types::I64, elems.len() as i64);
                 builder.ins().store(MemFlagsData::new(), len_val, ptr, 0);
                 for (i, v) in values.iter().enumerate() {
@@ -476,6 +491,33 @@ impl Emitter {
                         .ins()
                         .call(self.free_ref.expect("free declared"), &[ptr]);
                 }
+                IrInstr::DropOld { slot, new_slot } => {
+                    let old = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*slot],
+                        0,
+                    );
+                    let new = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*new_slot],
+                        0,
+                    );
+                    let different =
+                        builder.ins().icmp(IntCC::NotEqual, old, new);
+                    let free_block = builder.create_block();
+                    let ok_block = builder.create_block();
+                    builder.ins().brif(different, free_block, &[], ok_block, &[]);
+                    builder.switch_to_block(free_block);
+                    builder.seal_block(free_block);
+                    builder
+                        .ins()
+                        .call(self.free_ref.expect("free declared"), &[old]);
+                    builder.ins().jump(ok_block, &[]);
+                    builder.switch_to_block(ok_block);
+                    builder.seal_block(ok_block);
+                }
                 IrInstr::NullSlot { slot } => {
                     let zero = builder.ins().iconst(types::I64, 0);
                     builder
@@ -644,7 +686,7 @@ fn collect_instrs(
     for instr in instrs {
         match instr {
             IrInstr::Decl { .. } => {}
-            IrInstr::Drop { .. } => needs.free = true,
+            IrInstr::Drop { .. } | IrInstr::DropOld { .. } => needs.free = true,
             IrInstr::NullSlot { .. } => {}
             IrInstr::Store { value, .. } => collect_expr(value, strings, needs),
             IrInstr::IndexAssign { index, value, .. } => {
@@ -752,6 +794,9 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                 | IrInstr::Drop { slot }
                 | IrInstr::NullSlot { slot } => {
                     *max = (*max).max(slot + 1);
+                }
+                IrInstr::DropOld { slot, new_slot } => {
+                    *max = (*max).max(slot + 1).max(new_slot + 1);
                 }
                 IrInstr::Store { slot, value } => {
                     *max = (*max).max(slot + 1);
@@ -880,7 +925,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let exit_id = if needs.bounds {
+    let exit_id = if needs.bounds || needs.malloc {
         Some(declare_libc(&mut module, "exit", &[types::I32], &[])?)
     } else {
         None
@@ -896,6 +941,18 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             module
                 .declare_function("grass.bounds_error", Linkage::Local, &bounds_sig)
                 .map_err(|e| format!("declare bounds helper: {}", e))?,
+        )
+    } else {
+        None
+    };
+
+    // The out-of-memory helper: `grass.oom()` prints and exits 1.
+    let oom_sig = Signature::new(call_conv);
+    let oom_id = if needs.malloc {
+        Some(
+            module
+                .declare_function("grass.oom", Linkage::Local, &oom_sig)
+                .map_err(|e| format!("declare oom helper: {}", e))?,
         )
     } else {
         None
@@ -951,6 +1008,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         string_set.insert("grass: index %lld out of bounds".to_string());
         string_set.insert(" (array length %lld)\n".to_string());
     }
+    if needs.malloc {
+        string_set.insert("grass: out of memory".to_string());
+    }
     let mut string_names: Vec<String> = string_set.into_iter().collect();
     string_names.sort();
     let mut defined: HashMap<String, DataId> = HashMap::new();
@@ -999,6 +1059,32 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
     }
 
+    // --- Define the out-of-memory helper, if the program allocates.
+    if let (Some(oom_id), Some(exit_id)) = (oom_id, exit_id) {
+        ctx.func.signature = oom_sig.clone();
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let puts_ref = module.declare_func_in_func(puts_id, builder.func);
+            let exit_ref = module.declare_func_in_func(exit_id, builder.func);
+            let entry = builder.create_block();
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let data_id = defined["grass: out of memory"];
+            let local = module.declare_data_in_func(data_id, builder.func);
+            let msg_ptr = builder.ins().symbol_value(pointer_ty, local);
+            builder.ins().call(puts_ref, &[msg_ptr]);
+            let one = builder.ins().iconst(types::I32, 1);
+            builder.ins().call(exit_ref, &[one]);
+            builder.ins().return_(&[]);
+            builder.finalize(frontend_config);
+        }
+        module
+            .define_function(oom_id, &mut ctx)
+            .map_err(|e| format!("define oom helper: {}", e))?;
+        module.clear_context(&mut ctx);
+    }
+
     // --- Define each function: parameters into slots, body, return.
     for ir_func in &ir.functions {
         ctx.func.signature = func_sigs[&ir_func.name].clone();
@@ -1022,6 +1108,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 putchar_ref: putchar_id
                     .map(|id| module.declare_func_in_func(id, builder.func)),
                 bounds_ref: bounds_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                oom_ref: oom_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strings: defined.clone(),
                 pointer_ty,
             };

@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "0.6.0";
+const VERSION: &str = "0.6.1";
 
 fn usage() -> String {
     format!(
@@ -36,7 +36,7 @@ fn usage() -> String {
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         v0.4 grammar (untyped functions, let/mut, arithmetic, if/while):\n\
+         v0.6 grammar (untyped functions, let/mut, arrays, arithmetic, if/while):\n\
          \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
          \x20 fn main() {{\n\
          \x20     x := 40 + 2            // declare mutable (64-bit integer)\n\
@@ -48,6 +48,8 @@ fn usage() -> String {
          \x20         print(\"no\")\n\
          \x20     }}\n\
          \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  // if as a value\n\
+         \x20     a := [5, 2, 8]         // an array on the heap; the compiler frees it\n\
+         \x20     print(a[0] + len(a))   // indexing is bounds-checked\n\
          \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a mutable variable\n\
          \x20 }}\n"
     )
@@ -1312,6 +1314,104 @@ mod tests {
         );
         assert_eq!(code, 0);
         assert_eq!(stdout, "42\n42\n42\n42\n");
+    }
+
+
+    // ---- v0.6.1 audit round-4 regressions ----
+
+    #[test]
+    fn audit_sec1_if_value_mixing_move_and_borrow_does_not_free_element() {
+        // SEC-1: `b := if c { x } else { m[0] }` claimed ownership,
+        // so `b = [5]` freed m's element while m stayed live and
+        // print(m[0]) read the next allocation ([777]).
+        let (stdout, code) = compile_and_run(
+            "audit-sec1",
+            "fn main() {\n    m := [[1], [2]]\n    x := [9]\n    b := if 1 > 2 { x } else { m[0] }\n    b = [5]\n    c := [777]\n    print(m[0])\n    print(c)\n    print(b)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[777]\n[5]\n");
+        // Same hole through a function summary.
+        let (stdout, code) = compile_and_run(
+            "audit-sec1-fn",
+            "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() {\n    m := [[1], [2]]\n    x := [9]\n    b := pick(1 > 2, x, m)\n    b = [5]\n    c := [777]\n    print(m[0])\n    print(b)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[5]\n");
+    }
+
+    #[test]
+    fn audit_h1_polymorphic_equality_rejects_arrays_and_strings() {
+        for src in [
+            "fn eq(a, b) => a == b\nfn main() { print(eq([1], [1])) }\n",
+            "fn eq(a, b) => a == b\nfn main() { print(eq(\"a\", \"b\")) }\n",
+            "fn eq(a, b) => a == b\nfn wrap(x) => eq(x, x)\nfn main() { print(wrap([1])) }\n",
+        ] {
+            let diags = compile_error("audit-h1", src);
+            assert!(
+                diags[0].message.contains("cannot compare"),
+                "{src}: {diags:?}"
+            );
+        }
+        let (stdout, code) = compile_and_run(
+            "audit-h1-num",
+            "fn eq(a, b) => a == b\nfn main() { print(eq(1, 1)) print(eq(true, false)) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "true\nfalse\n");
+    }
+
+    #[test]
+    fn audit_m1_looking_through_if_value_borrows() {
+        let (stdout, code) = compile_and_run(
+            "audit-m1",
+            "fn main() {\n    a := [1]\n    b := [2]\n    print(if true { a } else { b })\n    print(a)\n    print(len(if false { a } else { b }))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[1]\n1\n");
+    }
+
+    #[test]
+    fn audit_m2_borrowed_literal_elements_are_not_moved() {
+        let (stdout, code) = compile_and_run(
+            "audit-m2",
+            "fn first(a) => a[0]\nfn id(x) => x\nfn main() {\n    a := [1]\n    b := [2]\n    print(len([a, b]))\n    print(a)\n    x := first([a, b])\n    print(x)\n    a = [9]\n    print(x)\n    print(id([a, b])[0])\n    print(a)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "2\n[1]\n[1]\n[1]\n[9]\n[9]\n");
+    }
+
+    #[test]
+    fn audit_m3_recursive_fresh_argument_is_owned() {
+        // Output alone cannot prove the drop; a double-free or a
+        // use-after-free would abort or corrupt. The leak itself
+        // was measured by RSS in the audit; ownership here is what
+        // makes the end-of-main / temporary drop exist.
+        let (stdout, code) = compile_and_run(
+            "audit-m3",
+            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    c := grow([5], 0)\n    print(c)\n    print(grow([6], 0))\n    a := [1]\n    b := grow(a, 2)\n    print(b)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[5]\n[6]\n[7]\n");
+    }
+
+    #[test]
+    fn audit_l1_reassign_may_return_fresh_or_same() {
+        let (stdout, code) = compile_and_run(
+            "audit-l1",
+            "fn pick(a, c) => if c { [9] } else { a }\nfn main() {\n    a := [1]\n    a = pick(a, true)\n    print(a)\n    a = pick(a, false)\n    print(a)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9]\n[9]\n");
+    }
+
+    #[test]
+    fn audit_l2_i64_min_literal() {
+        let (stdout, code) = compile_and_run(
+            "audit-l2",
+            "fn main() { print(-9223372036854775808) print(9223372036854775807) }\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "-9223372036854775808\n9223372036854775807\n");
     }
 
     #[test]
