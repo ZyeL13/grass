@@ -1801,4 +1801,217 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(stdout, "1\n2\n3\n");
     }
+
+    // ---- fuzzing (foundation): compiler must never panic ----
+
+    /// Deterministic xorshift64* — reproducible fuzz corpus, no
+    /// external crates, same cases on every machine and run.
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Frontend pipeline only (lex -> parse -> types -> borrow ->
+    /// IR). Codegen/link are exercised by compile_and_run tests;
+    /// fuzzing targets the stages that consume untrusted source.
+    fn fuzz_frontend(src: &str) {
+        let Ok(tokens) = lexer::lex("fuzz.grass", src) else { return };
+        let Ok(program) = ast::parse("fuzz.grass", &tokens) else { return };
+        let Ok(hir) = types::typecheck("fuzz.grass", &program) else { return };
+        for mode in [borrow::Mode::Auto, borrow::Mode::Strict] {
+            for strategy in [None, Some(borrow::Strategy::Clone), Some(borrow::Strategy::Reject)] {
+                let policy = borrow::Policy { ambiguous_ownership: strategy };
+                if let Ok((hir, _)) = borrow::analyze("fuzz.grass", hir.clone(), mode, policy) {
+                    let _ = ir::lower(&hir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_token_soup_never_panics() {
+        const TOKENS: &[&str] = &[
+            "fn", "main", "let", "mut", "if", "else", "while", "for", "in",
+            "break", "continue", "return", "print", "len", "push", "true",
+            "false", "x", "y", "a", "m", "f", "0", "1", "42",
+            "9223372036854775807", "9223372036854775808", "\"s\"", "(", ")",
+            "{", "}", "[", "]", ",", ";", ":=", "=", "=>", "+", "-", "*",
+            "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "#c\n",
+        ];
+        let mut rng = FuzzRng(0x9E3779B97F4A7C15);
+        for case in 0..3000 {
+            let n = 1 + rng.below(60);
+            let mut src = String::new();
+            for _ in 0..n {
+                src.push_str(TOKENS[rng.below(TOKENS.len())]);
+                src.push(' ');
+            }
+            let result = std::panic::catch_unwind(|| fuzz_frontend(&src));
+            assert!(result.is_ok(), "panic on fuzz case {}: {:?}", case, src);
+        }
+    }
+
+    #[test]
+    fn fuzz_mutated_programs_never_panic() {
+        const SEEDS: &[&str] = &[
+            "fn main() { a := [1, 2, 3]; print(a[0] + len(a)) }",
+            "fn id(a) => a\nfn f() { x := [1]; return id(x) }\nfn main() { print(f()) }",
+            "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [1], [[2]])) }",
+            "fn main() { m := [[1], [2]]; for row in m { print(row) } }",
+            "fn grow(a, v) { b := push(a, v); return b }\nfn main() { print(grow([1], 2)) }",
+            "fn main() { x := 0; while x < 3 { x = x + 1; if x == 2 { continue } print(x) } }",
+        ];
+        const CHARS: &[u8] = b"abcxyz01(){}[],;:=+-%<>!&|# \"\n";
+        let mut rng = FuzzRng(0xD1B54A32D192ED03);
+        for case in 0..3000 {
+            let mut bytes = SEEDS[rng.below(SEEDS.len())].as_bytes().to_vec();
+            for _ in 0..1 + rng.below(8) {
+                match rng.below(3) {
+                    0 if !bytes.is_empty() => {
+                        let i = rng.below(bytes.len());
+                        bytes[i] = CHARS[rng.below(CHARS.len())];
+                    }
+                    1 if !bytes.is_empty() => {
+                        bytes.remove(rng.below(bytes.len()));
+                    }
+                    _ => {
+                        let i = rng.below(bytes.len() + 1);
+                        bytes.insert(i, CHARS[rng.below(CHARS.len())]);
+                    }
+                }
+            }
+            let src = String::from_utf8_lossy(&bytes).into_owned();
+            let result = std::panic::catch_unwind(|| fuzz_frontend(&src));
+            assert!(result.is_ok(), "panic on mutated case {}: {:?}", case, src);
+        }
+    }
+
+    // ---- property tests: ownership invariants, reproducible ----
+
+    /// Generated programs with known semantics: every array value is
+    /// a sentinel the test computes independently. If ownership
+    /// frees early (UAF/double-free), output diverges or the
+    /// process dies — either way the test fails. Deterministic
+    /// seed: same programs on every run and machine. This is
+    /// dynamic detection over generated cases, not formal proof;
+    /// the invariant (one owner, move nulls, borrowed never freed)
+    /// lives in borrow.rs, these tests guard it against regression.
+    #[test]
+    fn property_ownership_sentinels() {
+        let mut rng = FuzzRng(0xA0761D6478BD642F);
+        for case in 0..40 {
+            let a = 100 + rng.below(800) as i64;
+            let b = 100 + rng.below(800) as i64;
+            let c = 100 + rng.below(800) as i64;
+            // Rotate through aliasing shapes that historically broke:
+            // borrowed element + reassign holder, return aliasing
+            // call, push under borrower, if-value owned/borrowed.
+            let (src, expected) = match case % 4 {
+                0 => (
+                    format!(
+                        "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; h := row; h = [{c}]; print(m[0]); print(h) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                1 => (
+                    format!(
+                        "fn id(x) => x\nfn f() {{ x := [{a}, {b}]; return id(x) }}\nfn main() {{ r := f(); d := [{c}, {c}]; print(r); print(d) }}"
+                    ),
+                    format!("[{a}, {b}]\n[{c}, {c}]\n"),
+                ),
+                2 => (
+                    format!(
+                        "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; m = push(m, [{c}]); print(row); print(m[2]); print(len(m)) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n3\n"),
+                ),
+                _ => (
+                    format!(
+                        "fn main() {{ m := [[{a}], [{b}]]; x := [{c}]; h := if 1 > 2 {{ x }} else {{ m[0] }}; h = [{b}]; print(m[0]); print(h) }}"
+                    ),
+                    format!("[{a}]\n[{b}]\n"),
+                ),
+            };
+            let (stdout, code) = compile_and_run(&format!("prop-own-{case}"), &src);
+            assert_eq!(code, 0, "case {case} src: {src}");
+            assert_eq!(stdout, expected, "case {case} src: {src}");
+        }
+    }
+
+    /// Loop-carried ownership: declaration inside a loop body drops
+    /// the previous iteration's array exactly once. Sentinel sum
+    /// must be exact across many iterations (a double-free would
+    /// crash or corrupt; a leak is not detected here by design).
+    #[test]
+    fn property_loop_ownership_sum() {
+        let mut rng = FuzzRng(0xE7037ED1A0B428DB);
+        for case in 0..10 {
+            let n = 50 + rng.below(200) as i64;
+            let src = format!(
+                "fn main() {{ total := 0; i := 0; while i < {n} {{ a := [i, i + 1]; b := a; total = total + b[0] + b[1]; i = i + 1 }} print(total) }}"
+            );
+            let expected: i64 = (0..n).map(|i| 2 * i + 1).sum();
+            let (stdout, code) = compile_and_run(&format!("prop-loop-{case}"), &src);
+            assert_eq!(code, 0, "case {case}");
+            assert_eq!(stdout, format!("{expected}\n"), "case {case}");
+        }
+    }
+
+    // ---- golden diagnostics: error text is a contract ----
+
+    /// Exact diagnostic messages for the errors users actually hit.
+    /// If wording changes, this test fails and the change must be
+    /// deliberate (update the golden string in the same commit).
+    #[test]
+    fn golden_diagnostics() {
+        fn first_diag(src: &str) -> String {
+            let dir = std::env::temp_dir().join("grass-golden");
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = dir.join("golden.grass");
+            let output = dir.join("golden-bin");
+            std::fs::write(&input, src).unwrap();
+            match compile_file(&input, &output, false) {
+                Ok(_) => panic!("expected compile error for: {src}"),
+                Err(diags) => format!(
+                    "{}:{}: {}",
+                    diags[0].line, diags[0].column, diags[0].message
+                ),
+            }
+        }
+        let cases: &[(&str, &str)] = &[
+            (
+                "fn main() { print(y) }",
+                "1:19: variable 'y' is not declared (declare it first with 'y := ...' or 'let y = ...')",
+            ),
+            (
+                "fn main() { a := [1]; b := a; print(a) }",
+                "1:37: cannot use 'a': its array was moved to 'b' (use that instead, or assign 'a' a new array first)",
+            ),
+            (
+                "fn main() { let a = [1]; a[0] = 2 }",
+                "1:26: cannot assign to an element of 'a': 'a' is immutable (declared with 'let'; use 'a := [...]' or 'let mut a = [...]' to make it mutable)",
+            ),
+            (
+                "fn main() { break }",
+                "1:13: 'break' outside a loop",
+            ),
+            (
+                "fn f() { x := 1 }\nfn main() { print(f()) }",
+                "1:4: function 'f' may finish without returning (every path needs a 'return')",
+            ),
+        ];
+        for (src, expected) in cases {
+            assert_eq!(&first_diag(src), expected, "src: {src}");
+        }
+    }
 }

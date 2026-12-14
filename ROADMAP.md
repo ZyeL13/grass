@@ -18,6 +18,15 @@ Prinsip yang mengikat semua tahap:
   (Bionic libc), bukan cuma di VM.
 - **Compiler boleh memutuskan, tidak boleh menyembunyikan biaya.**
   Kalau ada trade-off performa/memori, compiler harus bilang.
+- **Identitas Grass** (ditegaskan zyel 13 Des 2026): kesederhanaan
+  sintaks Python, explicitness dan predictability ala Go, safety
+  guarantees yang diinspirasi Rust, native execution yang ringan.
+  Posisi: bahasa scripting terkompilasi untuk automation dan
+  agentic workflow di perangkat Android.
+- **Compiler dipercaya dulu, baru agent diberi kunci.** Fondasi
+  dibuktikan lewat test, audit, dan perilaku compiler yang
+  konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
+  baru tidak boleh merusak identitas yang sudah terbentuk.
 
 Status per 13 Des 2026 (v0.8 collections QoL selesai di repo;
 phone jalan 0.7.0 sejak 13 Des 17:57 WIB, pull v0.8 menunggu zyel.
