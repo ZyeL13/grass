@@ -354,6 +354,38 @@ impl Emitter {
                 let src = self.emit_expr(builder, module, inner);
                 self.emit_deep_clone(builder, src, ty)
             }
+            IrExpr::CloneFree(inner, ty) => {
+                // Audit SEC9-4: the source outer block is an
+                // ownerless temporary; free it after cloning or
+                // it leaks once per execution.
+                let src = self.emit_expr(builder, module, inner);
+                let cloned = self.emit_deep_clone(builder, src, ty);
+                builder
+                    .ins()
+                    .call(self.free_ref.expect("free declared"), &[src]);
+                cloned
+            }
+            IrExpr::CloneChain { base, indices, ty } => {
+                // Audit SEC9-4: clone the final element, then
+                // free every intermediate level block.
+                let mut levels = vec![self.emit_expr(builder, module, base)];
+                for index in indices {
+                    let ptr = *levels.last().expect("base level");
+                    let idx = self.emit_expr(builder, module, index);
+                    self.emit_bounds_check(builder, ptr, idx);
+                    let offset = builder.ins().imul_imm_s(idx, 8);
+                    let addr = builder.ins().iadd(ptr, offset);
+                    levels.push(builder.ins().load(types::I64, MemFlagsData::new(), addr, 8));
+                }
+                let src = *levels.last().expect("final level");
+                let cloned = self.emit_deep_clone(builder, src, ty);
+                for level in levels {
+                    builder
+                        .ins()
+                        .call(self.free_ref.expect("free declared"), &[level]);
+                }
+                cloned
+            }
             IrExpr::Push { array, value, .. } => {
                 // Grown copy: malloc one word more, memcpy the old
                 // block, append. Exact-size (no capacity header):
@@ -851,6 +883,22 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
             needs.memcpy = true;
             collect_expr(inner, strings, needs);
         }
+        IrExpr::CloneFree(inner, _) => {
+            needs.malloc = true;
+            needs.memcpy = true;
+            needs.free = true;
+            collect_expr(inner, strings, needs);
+        }
+        IrExpr::CloneChain { base, indices, .. } => {
+            needs.malloc = true;
+            needs.memcpy = true;
+            needs.free = true;
+            needs.bounds = true;
+            collect_expr(base, strings, needs);
+            for index in indices {
+                collect_expr(index, strings, needs);
+            }
+        }
         IrExpr::Push { array, value, .. } => {
             needs.malloc = true;
             needs.memcpy = true;
@@ -978,7 +1026,13 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                 expr_max(index, max);
             }
             IrExpr::Len { value, .. } => expr_max(value, max),
-            IrExpr::Clone(inner, _) => expr_max(inner, max),
+            IrExpr::Clone(inner, _) | IrExpr::CloneFree(inner, _) => expr_max(inner, max),
+            IrExpr::CloneChain { base, indices, .. } => {
+                expr_max(base, max);
+                for index in indices {
+                    expr_max(index, max);
+                }
+            }
             IrExpr::Push { array, value, .. } => {
                 expr_max(array, max);
                 expr_max(value, max);

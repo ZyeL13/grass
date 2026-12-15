@@ -87,6 +87,15 @@ pub enum IrExpr {
     Len { value: Box<IrExpr>, is_string: bool },
     /// A shallow copy of an array block (v0.7 policy "clone").
     Clone(Box<IrExpr>, IrType),
+    /// Deep clone, then free the source outer block (SEC9-4).
+    CloneFree(Box<IrExpr>, IrType),
+    /// Deep clone an index-chain element, freeing every level
+    /// block of the chain (SEC9-4).
+    CloneChain {
+        base: Box<IrExpr>,
+        indices: Vec<IrExpr>,
+        ty: IrType,
+    },
     /// `push(a, v)` (v0.8): grown copy.
     Push { array: Box<IrExpr>, value: Box<IrExpr>, ty: IrType },
 }
@@ -107,7 +116,8 @@ impl IrExpr {
             IrExpr::ArrayLit { ty, .. } => ty.clone(),
             IrExpr::Index { ty, .. } => ty.clone(),
             IrExpr::Len { .. } => IrType::Int,
-            IrExpr::Clone(_, ty) => ty.clone(),
+            IrExpr::Clone(_, ty) | IrExpr::CloneFree(_, ty) => ty.clone(),
+            IrExpr::CloneChain { ty, .. } => ty.clone(),
             IrExpr::Push { ty, .. } => ty.clone(),
         }
     }
@@ -285,6 +295,15 @@ impl Lower {
                 let ty = inner.ty();
                 IrExpr::Clone(Box::new(self.lower_expr(inner, out)), ty)
             }
+            HirExpr::CloneFree(inner) => {
+                let ty = inner.ty();
+                IrExpr::CloneFree(Box::new(self.lower_expr(inner, out)), ty)
+            }
+            HirExpr::CloneChain { base, indices, ty } => IrExpr::CloneChain {
+                base: Box::new(self.lower_expr(base, out)),
+                indices: indices.iter().map(|i| self.lower_expr(i, out)).collect(),
+                ty: ty.clone(),
+            },
             HirExpr::Bin {
                 op,
                 left,

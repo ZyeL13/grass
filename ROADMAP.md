@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.4), supaya jelas mana yang
+dengan status jujur per versi terakhir (v1.0.5), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,10 +28,11 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 15 Des 2026: v1.0.4 (audit round 8 fix). Jalur
-v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.4 adalah fix audit
-round 5–8 (ownership provenance/join/temp discipline), test-first,
-tanpa fitur baru — fondasi dibuktikan dulu, fitur 1.x parkir.
+Status per 15 Des 2026: v1.0.5 (audit round 9 fix). Jalur
+v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.5 adalah fix audit
+round 5–9 (ownership provenance/join/temp/boundary discipline),
+test-first, tanpa fitur baru — fondasi dibuktikan dulu, fitur
+1.x parkir.
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -166,9 +167,9 @@ collector.
 
 **Diagnostics — ⚠️ Separuh.** Format JSON sudah ada
 (`{"diagnostics":[{"file","line","column","severity","message"}]}`),
-tapi **belum ada** kode error, cuplikan kode yang salah, dan saran
-perbaikan (actionable fix). Perbaikan kolom (v0.4) adalah langkah
-pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
+dan CLI menampilkan baris sumber + caret (v0.10), tapi **belum
+ada** kode error dan saran perbaikan (actionable fix) terstruktur;
+itu pekerjaan setelahnya.
 
 ---
 
@@ -219,6 +220,14 @@ pertama; kode error + snippet + saran adalah pekerjaan setelahnya.
   adversarial internal (for+push borrower, block-fn move) lolos.
   Detail: BUILD-REPORT §22. Berikutnya 1.x: RC, maps, package
   manager, LSP, LLVM, arc JSON/HTTP — semua menunggu keputusan zyel.
+- **v1.0.1–v1.0.5 — Audit round 5–9 fix.** ✅ 13–15 Des 2026
+  (194 tes di v1.0.5). Lima audit independen berturut-turut
+  REJECT di ownership boundary; setiap fix test-first, prinsip
+  umum di v1.0.5: nilai yang menyeberangi boundary tanpa
+  provenance owned-fresh terbukti di semua jalur di-deep-clone
+  (diumumkan) atau declared-leak yang benar-benar dihormati
+  (free temp dicabut + drop lokal ditekan). Detail:
+  BUILD-REPORT §23–§27.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

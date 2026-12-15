@@ -24,8 +24,9 @@ fn main() {
     c := id(b)
     print(c)
 
-    # An element is borrowed from its array: `row` does not own
-    # `m[0]`, so `m` stays usable and nothing is freed twice.
+    # Storing a borrowed element (`first(m)`) deep-copies it at
+    # the boundary, announced as a boundary-clone decision:
+    # `row` owns its copy, `m` stays usable, nothing frees twice.
     m := [[1, 2], [3, 4]]
     row := first(m)
     print(row)

@@ -536,3 +536,96 @@ func TestDecisionNotesHonest(t *testing.T) {
 		t.Fatalf("boundary clone not announced:\n%s", stderr)
 	}
 }
+
+// TestInteractiveEOFReportsLaterDecisions — audit SEC9-6: an
+// undecided decision answered with EOF must not suppress the
+// decision notes that follow it in the list.
+func TestInteractiveEOFReportsLaterDecisions(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	fake := filepath.Join(dir, "fake-grassc")
+	script := "#!/bin/sh\n" +
+		"o=\"\"\nprev=\"\"\n" +
+		"for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"printf '#!/bin/sh\\necho ran\\n' > \"$o\"\nchmod +x \"$o\"\n" +
+		"echo '{\"diagnostics\":[],\"decisions\":[" +
+		"{\"kind\":\"ambiguous-ownership\",\"line\":1,\"column\":1,\"chosen\":null,\"source\":\"undecided\"}," +
+		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}," +
+		"{\"kind\":\"boundary-clone\",\"line\":3,\"column\":1,\"chosen\":\"clone\",\"source\":\"auto\"}]}'\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := writeFile(t, dir, "hello.grass", helloSource)
+	cmd := exec.Command(bin, "run", "--interactive", src)
+	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+fake)
+	cmd.Stdin = strings.NewReader("")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if stdout.String() != "ran\n" {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+	for _, want := range []string{"declared-leak", "boundary-clone"} {
+		if n := strings.Count(stderr.String(), want); n != 1 {
+			t.Fatalf("%s note count = %d, want exactly 1:\n%s", want, n, stderr.String())
+		}
+	}
+}
+
+// TestInteractiveAnswerDoesNotDuplicateNotes — audit SEC9-6:
+// notes from attempt 0 must not repeat after the recompile.
+func TestInteractiveAnswerDoesNotDuplicateNotes(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	fake := filepath.Join(dir, "fake-grassc")
+	counter := filepath.Join(dir, "count")
+	script := "#!/bin/sh\n" +
+		"o=\"\"\nprev=\"\"\n" +
+		"for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"printf '#!/bin/sh\\necho ran\\n' > \"$o\"\nchmod +x \"$o\"\n" +
+		"n=$(cat " + counter + " 2>/dev/null || echo 0)\n" +
+		"echo $((n + 1)) > " + counter + "\n" +
+		"if [ \"$n\" = \"0\" ]; then\n" +
+		"echo '{\"diagnostics\":[],\"decisions\":[" +
+		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}," +
+		"{\"kind\":\"ambiguous-ownership\",\"line\":1,\"column\":1,\"chosen\":null,\"source\":\"undecided\"}]}'\n" +
+		"else\n" +
+		"echo '{\"diagnostics\":[],\"decisions\":[" +
+		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}]}'\n" +
+		"fi\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := writeFile(t, dir, "hello.grass", helloSource)
+	cmd := exec.Command(bin, "run", "--interactive", src)
+	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+fake)
+	cmd.Stdin = strings.NewReader("2\n")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if n := strings.Count(stderr.String(), "declared-leak"); n != 1 {
+		t.Fatalf("declared-leak note count = %d, want exactly 1:\n%s", n, stderr.String())
+	}
+}
+
+// TestFindGrasscEnvDirectoryRejected — audit SEC9-7:
+// GRASS_GRASSC pointing at a directory must error clearly, not
+// fork/exec a directory.
+func TestFindGrasscEnvDirectoryRejected(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	src := writeFile(t, dir, "hello.grass", helloSource)
+	code, _, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + dir}, "check", src)
+	if code == 0 {
+		t.Fatalf("GRASS_GRASSC=<dir> accepted; stderr:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "GRASS_GRASSC") || strings.Contains(stderr, "fork/exec") {
+		t.Fatalf("unclear GRASS_GRASSC error:\n%s", stderr)
+	}
+}

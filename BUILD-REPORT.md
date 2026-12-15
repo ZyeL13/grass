@@ -1352,3 +1352,65 @@ audit8_sec2_declared_leak_reporting,
 property_ownership_sentinels (expanded to 11 shapes/55 cases),
 TestCloneDowngradeDisclosedOnLaterRuns,
 TestDecisionNotesHonest. 184 tests (166 Rust + 18 Go).
+
+## 27. v1.0.5 — Audit round-9 fix (15 Dec 2026)
+
+Round-9 REJECT: five HIGH, all one class — the declared-leak /
+boundary-clone gates were shape-specific, so a value whose
+provenance was not proven owned-fresh dangled one boundary
+deeper than the last fix. SEC9-1 declared leak freed through a
+borrowed-result argument (`first(push([[x]],[x]))`, 13 shapes);
+SEC9-2 for-store-out dangling via container/`id`/`first`/`wrap`
+escapes; SEC9-3 dangling through `for` over a borrowed result,
+plus a silent nested shape; SA9-2 ambiguous variable escaping
+through container/call/push/index-assign (`return [b]` printed
+`[777]`); SA9-3 unproven declared leak not suppressing the
+local drop for container returns (`return [id(x)]` segfault).
+Fix is the general principle, no new shape arms: risk markers
+(`FRESH_TEMP`, `\0risk:<local>`) in provenance, propagated
+through containers, calls, push, index and `for` elements
+(VarState.risky_from); every boundary (return, store, consumed
+call argument, index-assign, push value, container element,
+for-array) deep-clones a risky value when its type is proven —
+by the value, its elements/arguments, or the assignment
+target (effective_ty) — announced as `boundary-clone` whenever
+aliasing can change (SEC9-5: borrowed-result and index clones
+included), or declared-leaks honoured when unproven: temporary
+frees stripped, risky local drops suppressed, enclosing
+for-container free stripped after body analysis. Positions
+widened uniformly: BorrowedResultArg/ReturnedBorrowed/ForArray
+are stored positions for clone_result, push and index gates;
+declaring a leak now strips the call's argument temporaries.
+SEC9-4 silent leaks: flat push no longer clones (no pointers
+into the base); ownerless clone sources are freed after
+cloning (CloneFree) and index chains over ownerless
+intermediates free every level (CloneChain, var-free bases
+only); polymorphic container/consumed-arg temp escapes declare
+the leak exactly once. SA9-4 fresh-vs-local `if` is owned on
+both paths: pending nulls no longer null a variable moved
+inside the statement, so the untaken local drops at return —
+flat under the memory cap (container/index-assign forms keep
+the documented nested-element leak, exact output tested).
+LOW: interactive EOF no longer suppresses later decision
+notes and answered dialogs do not duplicate attempt-0 notes
+(SEC9-6, ask-first/report-after); `$GRASS_GRASSC` directory or
+non-executable rejected clearly (SEC9-7); declared leaks
+announced once per statement expression at the value's span,
+leak_declared captured from inside the value expression
+(SA9-7); near-vacuous decision assertions made exact.
+SA9-6 was NOT CONFIRMED by the reviewer and was not chased;
+the read-only polymorphic for loop stays flat and decision-
+free (control test a9-2ro).
+Tests first, FAILED at 6ce9e64 (= GitHub 9a73ac3 content):
+audit9_sec1_borrowed_result_arg, audit9_sec2_for_store_out_escapes,
+audit9_sec3_for_borrowed_result, audit9_sa2_ambiguous_escapes,
+audit9_sa3_declared_leak_suppresses_drop,
+audit9_sec4_leak_shapes_flat,
+audit9_sec5_sa4_announced_and_fresh_local,
+property_ownership_sentinels (expanded to 17 shapes/85 cases),
+TestInteractiveEOFReportsLaterDecisions,
+TestInteractiveAnswerDoesNotDuplicateNotes,
+TestFindGrasscEnvDirectoryRejected. Controls passed at base
+(concrete-type clone, direct store-out, direct ambiguous
+return, direct element aliasing, flat push-over-variable).
+194 tests (173 Rust + 21 Go).

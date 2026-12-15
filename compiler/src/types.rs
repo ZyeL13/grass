@@ -201,6 +201,19 @@ pub enum HirExpr {
     /// the source is untouched. Elements are copied by value, so
     /// nested element blocks are still shared.
     Clone(Box<HirExpr>),
+    /// Deep clone, then free the source's outer block (audit
+    /// SEC9-4): the source is an ownerless temporary expression
+    /// (a push/container/call result), so cloning it without
+    /// freeing the source leaks one block per execution.
+    CloneFree(Box<HirExpr>),
+    /// Deep clone the element at the end of an index chain over
+    /// an ownerless intermediate (`id([[[7]]])[0][0]`), then free
+    /// every level block of the chain (audit SEC9-4 depth leak).
+    CloneChain {
+        base: Box<HirExpr>,
+        indices: Vec<HirExpr>,
+        ty: IrType,
+    },
 }
 
 impl HirExpr {
@@ -220,7 +233,10 @@ impl HirExpr {
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
             HirExpr::Push { ty, .. } => ty.clone(),
-            HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) => inner.ty(),
+            HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) | HirExpr::CloneFree(inner) => {
+                inner.ty()
+            }
+            HirExpr::CloneChain { ty, .. } => ty.clone(),
         }
     }
 }

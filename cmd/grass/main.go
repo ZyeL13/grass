@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.4"
+const version = "1.0.5"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -91,10 +91,19 @@ Grammar sketch (full grammar in README):
 // The order matters: an installed pair must win over a stale checkout.
 func findGrassc() (string, error) {
 	if p := os.Getenv("GRASS_GRASSC"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
+		// Audit SEC9-7: a directory (or non-executable file)
+		// must error here, not as a fork/exec failure later.
+		info, err := os.Stat(p)
+		if err != nil {
+			return "", fmt.Errorf("GRASS_GRASSC is set to %q but that file does not exist", p)
 		}
-		return "", fmt.Errorf("GRASS_GRASSC is set to %q but that file does not exist", p)
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("GRASS_GRASSC is set to %q but that is not a regular file", p)
+		}
+		if info.Mode()&0o111 == 0 {
+			return "", fmt.Errorf("GRASS_GRASSC is set to %q but that file is not executable", p)
+		}
+		return p, nil
 	}
 	// Steps 2–5, in the documented order. The code used to check the
 	// checkout's release (and debug) build before PATH, so a stale
@@ -477,23 +486,29 @@ func compile(input, output, mode string) bool {
 			}
 			return false
 		}
-		undecided := false
+		// Audit SEC9-6: ask first, report after. Reporting
+		// attempt 0's notes and then recompiling duplicated
+		// them; returning early on EOF suppressed the notes
+		// after the undecided decision. Now: if an answer is
+		// recorded, recompile and report only attempt 1; on
+		// EOF/invalid, report every decided note exactly once.
 		answered := false
-		for _, d := range decisions {
-			if d.Chosen == nil {
-				undecided = true
-				if mode == "interactive" && attempt == 0 {
+		if mode == "interactive" && attempt == 0 {
+			for _, d := range decisions {
+				if d.Chosen == nil {
 					if ok, strategy := askAmbiguousOwnership(input, d, policyPath); ok {
 						answered = true
 						answer = strategy
-						break // recompile with the recorded policy
 					}
-					// No answer (EOF/invalid): attempt 0 already
-					// built with the safe default; do not compile
-					// a second identical time (audit L-H).
-					return true
+					break
 				}
-			} else {
+			}
+		}
+		if answered {
+			continue
+		}
+		for _, d := range decisions {
+			if d.Chosen != nil {
 				recorded := answer
 				if recorded == "" {
 					recorded = recordedStrategy(policyPath)
@@ -501,15 +516,7 @@ func compile(input, output, mode string) bool {
 				reportDecision(input, d, recorded)
 			}
 		}
-		if !undecided || attempt == 1 {
-			return true
-		}
-		// Interactive with a recorded answer: recompile so the
-		// chosen strategy is what actually gets built. Without an
-		// answer the first compile already used the safe default.
-		if mode != "interactive" || !answered {
-			return true
-		}
+		return true
 	}
 	return true
 }

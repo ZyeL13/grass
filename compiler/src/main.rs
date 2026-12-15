@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.4";
+const VERSION: &str = "1.0.5";
 
 fn usage() -> String {
     format!(
@@ -1908,14 +1908,14 @@ mod tests {
     #[test]
     fn property_ownership_sentinels() {
         let mut rng = FuzzRng(0xA0761D6478BD642F);
-        for case in 0..55 {
+        for case in 0..85 {
             let a = 100 + rng.below(800) as i64;
             let b = 100 + rng.below(800) as i64;
             let c = 100 + rng.below(800) as i64;
             // Rotate through aliasing shapes that historically broke:
             // borrowed element + reassign holder, return aliasing
             // call, push under borrower, if-value owned/borrowed.
-            let (src, expected) = match case % 11 {
+            let (src, expected) = match case % 17 {
                 0 => (
                     format!(
                         "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; h := row; h = [{c}]; print(m[0]); print(h) }}"
@@ -1981,9 +1981,50 @@ mod tests {
                     ),
                     format!("[{a}]\n[{c}]\n"),
                 ),
-                _ => (
+                10 => (
                     format!(
                         "fn f(x) {{ b := [[0]]; for e in [[x]] {{ b = e }} return b }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                // Round-9 shapes: borrowed-result argument
+                // (SEC9-1), for-store-out escape (SEC9-2), for over
+                // borrowed result (SEC9-3), ambiguous container
+                // escape (SA9-2), declared-leak container return
+                // (SA9-3), depth index chain (SEC9-4).
+                11 => (
+                    format!(
+                        "fn first(a) => a[0]\nfn f(x) => first(push([[x]], [x]))\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                12 => (
+                    format!(
+                        "fn f(x) {{ b := [[[0]]]; for e in [[x]] {{ b = [e] }} return b }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0][0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                13 => (
+                    format!(
+                        "fn first(a) => a[0]\nfn f(x) {{ b := [[0]]; for e in first(push([[[x]]], [[x]])) {{ b = e }} return b }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                14 => (
+                    format!(
+                        "fn f(a, c) {{ x := [{a}]; b := if c {{ a }} else {{ x }}; return [b] }}\nfn main() {{ m := [[{b}]]; r := f(m[0], false); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                15 => (
+                    format!(
+                        "fn id(x) => x\nfn f(a) {{ x := [a]; return [id(x)] }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0][0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                _ => (
+                    format!(
+                        "fn id(x) => x\nfn main() {{ r := id([[ [{a}] ]])[0][0]; e := [{c}]; print(r); print(e) }}"
                     ),
                     format!("[{a}]\n[{c}]\n"),
                 ),
@@ -2375,7 +2416,7 @@ mod tests {
 
     // ---- audit round 8 (v1.0.4): tests written first, proven
     // failing at 7554689 before the fix (fail-at-base list is in
-    // the commit message body) ----
+    // BUILD-REPORT §26) ----
 
     #[test]
     fn audit8_sa1_push_fresh_base() {
@@ -2487,7 +2528,7 @@ mod tests {
             "fn f(a) { b := [a][0]; return b }\nfn main() { print(f([7])) }");
         let decisions = compile_file(&input, &dir.join("dup"), false).expect("compile");
         let leaks: Vec<_> = decisions.iter().filter(|d| d.kind == "declared-leak").collect();
-        assert!(leaks.len() <= 1, "duplicate declared-leak: {decisions:?}");
+        assert_eq!(leaks.len(), 1, "declared-leak must exist exactly once: {decisions:?}");
         assert!(leaks.iter().all(|d| d.line > 0 && d.column > 0), "0:0 span: {decisions:?}");
         // No false positive on a NonArray result.
         let input = write_source(&dir, "sum.grass",
@@ -2501,10 +2542,227 @@ mod tests {
         let input = write_source(&dir, "sa82.grass",
             "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); print(r[0]) }");
         let decisions = compile_file(&input, &dir.join("sa82"), false).expect("compile");
+        assert_eq!(
+            decisions.iter().filter(|d| d.kind == "boundary-clone").count(),
+            1,
+            "SA8-2 boundary clone must be announced exactly once: {decisions:?}"
+        );
         assert!(
-            decisions.iter().filter(|d| d.kind == "declared-leak").all(|d| d.line > 0),
-            "0:0 declared-leak: {decisions:?}"
+            decisions.iter().all(|d| d.line > 0 && d.column > 0),
+            "0:0 decision span: {decisions:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- audit round 9 (v1.0.5): tests written first, proven
+    // failing at 6ce9e64 (= GitHub 9a73ac3 content) before the
+    // fix; fail-at-base list is in the commit message body ----
+
+    #[test]
+    fn audit9_sec1_borrowed_result_arg() {
+        for (name, src, expected) in [
+            ("a9-1a", "fn first(a) => a[0]\nfn f(x) => first(push([[x]], [x]))\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1b", "fn first(a) => a[0]\nfn f(x) { b := first(push([[x]], [x])); return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1c", "fn first(a) => a[0]\nfn id(x) => x\nfn f(x) => id(first(push([[x]], [x])))\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1d", "fn first(a) => a[0]\nfn f(x) => [first(push([[x]], [x]))]\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1e", "fn first(a) => a[0]\nfn wrap(a) => [a]\nfn f(x) => wrap(first(push([[x]], [x])))\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1f", "fn first(a) => a[0]\nfn f(x) { c := [[[0]]]; c[0] = first(push([[x]], [x])); return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1g", "fn first(a) => a[0]\nfn f(x, c) => if c { first(push([[x]], [x])) } else { [x] }\nfn main() { r := f([7], true); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1h", "fn first(a) => a[0]\nfn f(x, c) => first(if c { push([[x]], [x]) } else { [[x]] })\nfn main() { r := f([7], true); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1i", "fn first(a) => a[0]\nfn f(x) => first([[[x]][0]])\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1j", "fn first(a) => a[0]\nfn f(x) => first([push([[x]], [x])])\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1k", "fn first(a) => a[0]\nfn f(x) { return first(push([[[x]]], [[x]])) }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1l", "fn first(a) => a[0]\nfn f(x) { return first([push([[x]], [x])]) }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-1m", "fn first(a) => a[0]\nfn f(x) { return first([[[x]][0]]) }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            // Control: concrete types clone, already clean.
+            ("a9-1ctl", "fn first(a) => a[0]\nfn main() { r := first(push([[1]], [2])); e := [777]; print(r); print(e) }", "[1]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit9_sec2_for_store_out_escapes() {
+        for (name, src, expected) in [
+            ("a9-2a", "fn f(x) { b := [[[0]]]; for e in [[x]] { b = [e] } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2b", "fn id(x) => x\nfn f(x) { b := [[0]]; for e in [[x]] { b = id(e) } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2c", "fn first(a) => a[0]\nfn f(x) { b := [[0]]; for e in [[x]] { b = first([e]) } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2d", "fn wrap(a) => [a]\nfn f(x) { b := [[[0]]]; for e in [[x]] { b = wrap(e) } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2e", "fn id(x) => x\nfn f(x) { c := [[[0]]]; for e in [[x]] { c[0] = id(e) } return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2f", "fn f(x) { b := [[[0]]]; for e in [[x]] { d := [e]; b = d } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2g", "fn f(x) { b := [[0]]; for e in [[x]] { b = push([], e)[0] } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            // Controls: direct store-out, read-only loop.
+            ("a9-2ctl", "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-2ro", "fn f(x) { s := 0; for e in [[x]] { s = s + e[0] } return s }\nfn main() { print(f(7)) }", "7\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit9_sec3_for_borrowed_result() {
+        for (name, src, expected) in [
+            ("a9-3a", "fn first(a) => a[0]\nfn f(x) { b := [[0]]; for e in first(push([[[x]]], [[x]])) { b = e } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-3b", "fn first(a) => a[0]\nfn f(x) { b := [[0]]; for e in first([[[x]]]) { b = e } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-3c", "fn first(a) => a[0]\nfn f(x) => first(first(push([[[x]]], [[x]])))\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-3d", "fn first(a) => a[0]\nfn f(x) { b := [[[0]]]; for e in first(push([[[x]]], [[x]])) { b = [e] } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+        // The nested shape must not be silent: a declared leak is
+        // announced exactly once (SA9-7 dedup).
+        let dir = test_dir("a9-3dec");
+        let input = write_source(&dir, "nested.grass",
+            "fn first(a) => a[0]\nfn f(x) => first(first(push([[[x]]], [[x]])))\nfn main() { print(f([7])[0]) }");
+        let decisions = compile_file(&input, &dir.join("nested"), false).expect("compile");
+        assert_eq!(
+            decisions.iter().filter(|d| d.kind == "declared-leak").count(),
+            1,
+            "nested borrowed-result leak must be declared exactly once: {decisions:?}"
+        );
+        assert!(decisions.iter().all(|d| d.line > 0 && d.column > 0), "{decisions:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit9_sa2_ambiguous_escapes() {
+        for (name, src, expected) in [
+            ("a9-sa2a", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return [b] }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2b", "fn f(a, c) { x := [3]; b := if c { a } else { x }; m := [[0]]; m[0] = b; return m }\nfn main() { mm := [[1]]; r := f(mm[0], false); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2c", "fn wrap(a) => [a]\nfn f(a, c) { x := [3]; b := if c { a } else { x }; return wrap(b) }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2d", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return push([[0]], b) }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r[1]); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2e", "fn f(a, c) { x := [3]; b := if c { a } else { x }; d := [b]; return d }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2f", "fn id(x) => x\nfn f(a, c) { x := [3]; b := if c { a } else { x }; return [id(b)] }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            // Controls: direct return / id return already clone.
+            ("a9-sa2ctl", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return b }\nfn main() { m := [[1]]; r := f(m[0], false); e := [777]; print(r); print(e) }", "[3]\n[777]\n"),
+            ("a9-sa2ctl2", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return [b] }\nfn main() { m := [[1]]; r := f(m[0], true); e := [777]; print(r[0]); print(e); print(m[0]) }", "[1]\n[777]\n[1]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit9_sa3_declared_leak_suppresses_drop() {
+        for (name, src, expected) in [
+            ("a9-sa3a", "fn id(x) => x\nfn f(a) { x := [a]; return [id(x)] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-sa3b", "fn id(x) => x\nfn wrap(a) => [a]\nfn f(a) { x := [a]; return wrap(id(x)) }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-sa3c", "fn id(x) => x\nfn f(a) { x := [a]; return push([], id(x)) }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-sa3d", "fn id(x) => x\nfn f(a) { x := [a]; d := [id(x)]; return d }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-sa3e", "fn id(x) => x\nfn f(a) { x := [a]; c := [[[0]]]; c[0] = id(x); return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            // Control: concrete local clones at the boundary.
+            ("a9-sa3ctl", "fn id(x) => x\nfn f() { x := [1]; return [id(x)] }\nfn main() { r := f(); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+        // Declaring must be announced exactly once for the headline.
+        let dir = test_dir("a9-sa3dec");
+        let input = write_source(&dir, "sa3.grass",
+            "fn id(x) => x\nfn f(a) { x := [a]; return [id(x)] }\nfn main() { print(f([7])[0][0]) }");
+        let decisions = compile_file(&input, &dir.join("sa3"), false).expect("compile");
+        assert_eq!(
+            decisions.iter().filter(|d| d.kind == "declared-leak").count(),
+            1,
+            "SA9-3 declared leak exactly once: {decisions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit9_sec4_leak_shapes_flat() {
+        // Flat push: source block must not leak per iteration.
+        for (name, src, expected) in [
+            ("a9-leak-push", "fn main() { i := 0; s := 0; while i < 2000000 { r := push([1], 2); s = s + r[1]; i = i + 1 } print(s) }", "4000000\n"),
+            ("a9-leak-push-assign", "fn main() { r := [0]; i := 0; s := 0; while i < 2000000 { r = push([1], 2); s = s + r[1]; i = i + 1 } print(s) }", "4000000\n"),
+            ("a9-leak-id-push", "fn id(x) => x\nfn main() { i := 0; s := 0; while i < 2000000 { r := id(push([1], 2)); s = s + r[1]; i = i + 1 } print(s) }", "4000000\n"),
+            // Depth residuals: intermediate clone blocks must die.
+            ("a9-leak-depth1", "fn id(x) => x\nfn first(a) => a[0]\nfn main() { i := 0; s := 0; while i < 2000000 { r := id(first([[[7]]]))[0]; s = s + r[0]; i = i + 1 } print(s) }", "14000000\n"),
+            ("a9-leak-depth2", "fn id(x) => x\nfn main() { i := 0; s := 0; while i < 2000000 { r := id([[[7]]])[0][0]; s = s + r[0]; i = i + 1 } print(s) }", "14000000\n"),
+            ("a9-leak-depth3", "fn id(x) => x\nfn main() { i := 0; s := 0; while i < 2000000 { r := id([[[[7]]]])[0][0][0]; s = s + r[0]; i = i + 1 } print(s) }", "14000000\n"),
+            // Controls already flat at base.
+            ("a9-leak-push-var", "fn main() { a := [1]; i := 0; s := 0; while i < 2000000 { r := push(a, 2); s = s + r[1]; i = i + 1 } print(s) }", "4000000\n"),
+            ("a9-leak-len-push", "fn main() { i := 0; s := 0; while i < 2000000 { s = s + len(push([1], 2)); i = i + 1 } print(s) }", "4000000\n"),
+            ("a9-leak-first-depth", "fn first(a) => a[0]\nfn main() { i := 0; s := 0; while i < 2000000 { r := first([[[7]]])[0]; s = s + r[0]; i = i + 1 } print(s) }", "14000000\n"),
+        ] {
+            let (stdout, code) = compile_and_run_capped(name, src, 49152);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        // Polymorphic temp escape via container / consumed arg:
+        // the leak is unavoidable (unproven type) but must be
+        // declared, never silent, and honoured (exact output).
+        for (name, src, expected) in [
+            ("a9-4poly1", "fn f(x) { c := [[[x]][0]]; return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a9-4poly2", "fn wrap(a) => [a]\nfn f(x) => wrap([[x]][0])\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "poly.grass", src);
+            let decisions = compile_file(&input, &dir.join("poly"), false).expect("compile");
+            assert_eq!(
+                decisions.iter().filter(|d| d.kind == "declared-leak").count(),
+                1,
+                "{name}: polymorphic container leak must be declared once: {decisions:?}"
+            );
+            let (stdout, code) = run_binary(&dir.join("poly"));
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn audit9_sec5_sa4_announced_and_fresh_local() {
+        // SEC9-5: aliasing-changing clones are announced.
+        let dir = test_dir("a9-sec5");
+        for (name, src, expected) in [
+            ("first", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := first(m); r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
+            ("id-first", "fn id(x) => x\nfn first(a) => a[0]\nfn main() { m := [[1]]; r := id(first(m)); r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
+            ("container", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := [first(m)]; row := r[0]; row[0] = 99; print(m[0]); print(r[0]) }", "[1]\n[99]\n"),
+            ("index", "fn main() { m := [[1]]; r := [m[0]][0]; r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
+        ] {
+            let input = write_source(&dir, &format!("{name}.grass"), src);
+            let decisions = compile_file(&input, &dir.join(name), false).expect("compile");
+            assert!(
+                decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
+                "{name}: silent aliasing clone: {decisions:?}"
+            );
+            let (stdout, code) = run_binary(&dir.join(name));
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        // Control: direct element borrow still aliases, no clone.
+        let (stdout, code) = compile_and_run(
+            "a9-sec5ctl",
+            "fn main() { m := [[1]]; r := m[0]; r[0] = 99; print(m[0]) }",
+        );
+        assert_eq!((stdout.as_str(), code), ("[99]\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SA9-4: fresh-vs-local if must be flat (owned on both
+        // paths), in return, container and index-assign forms.
+        for (name, src, expected) in [
+            ("a9-sa4", "fn f(c) { x := [3]; b := if c { [4] } else { x }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(true); s = s + r[0]; i = i + 1 } print(s) }", "8000000\n"),
+            ("a9-sa4b", "fn f(c) { x := [3]; b := if c { [4] } else { x }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(false); s = s + r[0]; i = i + 1 } print(s) }", "6000000\n"),
+        ] {
+            let (stdout, code) = compile_and_run_capped(name, src, 49152);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        // Container form: exact output both branches (the nested
+        // element block is the documented nested leak).
+        let (stdout, code) = compile_and_run(
+            "a9-sa4c",
+            "fn f(c) { x := [3]; b := if c { [4] } else { x }; return [b] }\nfn main() { e := [777]; print(f(true)[0]); print(f(false)[0]); print(e) }",
+        );
+        assert_eq!((stdout.as_str(), code), ("[4]\n[3]\n[777]\n", 0));
+        let (stdout, code) = compile_and_run(
+            "a9-sa4d",
+            "fn f(c) { x := [3]; m := [[0]]; m[0] = if c { [4] } else { x }; return m }\nfn main() { e := [777]; print(f(true)[0]); print(f(false)[0]); print(e) }",
+        );
+        assert_eq!((stdout.as_str(), code), ("[4]\n[3]\n[777]\n", 0));
     }
 }
