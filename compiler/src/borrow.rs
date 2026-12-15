@@ -94,6 +94,20 @@ enum Prov {
 
 /// Join two provenances at a control-flow merge (the branches of an
 /// `if` value). Widening only: the result must cover both.
+/// Is this type proven to be an array with concrete elements?
+/// Cloning anything else would read a length out of a
+/// non-pointer (audit SEC-5-2).
+fn concrete_array(ty: &IrType) -> bool {
+    match ty {
+        IrType::Array(elem) => match &**elem {
+            IrType::Unknown => false,
+            IrType::Array(_) => concrete_array(elem),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 fn join_prov(a: Prov, b: Prov) -> Prov {
     use Prov::*;
     match (a, b) {
@@ -264,7 +278,21 @@ struct VarState {
     /// into. While this borrower exists, reassigning a source
     /// leaks its old array rather than freeing it.
     borrowed_from: Vec<String>,
+    /// Parameters this variable exactly aliases (`b := a`), as
+    /// opposed to borrowing an element of one (`row := m[0]`).
+    /// Exact aliases may transfer ownership back to the caller;
+    /// element borrows never may (audit SEC6-2).
+    exact_alias_of: Vec<String>,
+    /// This variable is a function parameter itself.
+    exact_param: bool,
 }
+
+/// Source marker for an element of a fresh temporary container
+/// (`[[1], [2]][0]`): no variable owns the container, so the
+/// element holder is borrowed from the temporary itself. The
+/// container is leaked (or the element cloned) consciously —
+/// never silently freed under the holder (audit SEC6-4/5).
+const FRESH_TEMP: &str = "\u{0}fresh-temp";
 
 type State = HashMap<String, VarState>;
 
@@ -300,6 +328,16 @@ fn join_state(a: &State, b: &State) -> State {
                             }
                             sources
                         },
+                        exact_alias_of: {
+                            let mut sources = x.exact_alias_of.clone();
+                            for source in &y.exact_alias_of {
+                                if !sources.contains(source) {
+                                    sources.push(source.clone());
+                                }
+                            }
+                            sources
+                        },
+                        exact_param: x.exact_param && y.exact_param,
                     },
                 );
             }
@@ -342,6 +380,12 @@ enum Pos {
     /// elements are borrowed, not moved, because the result dies
     /// with the statement.
     ReturnedBorrowed,
+    /// An argument whose elements the result may borrow from
+    /// (`x := first([a, b])`): elements are borrowed, not moved
+    /// (audit M2), but a fresh container is not an owned
+    /// temporary either — freeing it would dangle the stored
+    /// element (audit SEC6-4). The container leaks consciously.
+    BorrowedResultArg,
 }
 
 /// Every variable mentioned in an expression, for borrower-source
@@ -468,6 +512,9 @@ struct Analyzer<'a> {
     /// Provenances of `return` values in the block function being
     /// analysed (v0.9), joined into the summary.
     return_provs: Vec<Prov>,
+    /// Parameter names of the function being analysed (empty in
+    /// main): provenance touching a parameter is never Fresh.
+    params: Vec<String>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -587,9 +634,11 @@ impl<'a> Analyzer<'a> {
                 // Audit H-B: a borrowed variable does not own its
                 // array; reading it yields Borrowed provenance, never
                 // a move into full ownership.
+                // Audit SEC6-3: Ambiguous means "maybe borrowed";
+                // it must never move into full ownership either.
                 let borrowed = state
                     .get(name)
-                    .map(|v| v.own == Own::Borrowed)
+                    .map(|v| v.own != Own::Owned)
                     .unwrap_or(false);
                 let mut mv = false;
                 if is_array && !borrowed && pos == Pos::Owning {
@@ -605,16 +654,24 @@ impl<'a> Analyzer<'a> {
                 let prov = if !is_array {
                     Prov::NonArray
                 } else if borrowed {
-                    let sources = state
-                        .get(name)
-                        .map(|v| v.borrowed_from.clone())
-                        .unwrap_or_default();
-                    if sources.is_empty() {
-                        // Exact alias of a parameter: consuming it
-                        // transfers ownership (usage Consumed), so
-                        // `b := a; return b` is sound and leak-free.
-                        Prov::AliasVars(vec![name.clone()])
+                    let v = state.get(name);
+                    let exact: Vec<String> = match v {
+                        Some(v) if v.exact_param => vec![name.clone()],
+                        Some(v) => v.exact_alias_of.clone(),
+                        None => Vec::new(),
+                    };
+                    if !exact.is_empty() {
+                        // Exact alias of a parameter: the value may
+                        // be returned to the caller as that
+                        // parameter, never claimed Fresh (SEC6-2).
+                        Prov::AliasVars(exact)
                     } else {
+                        let mut sources = v
+                            .map(|v| v.borrowed_from.clone())
+                            .unwrap_or_default();
+                        if sources.is_empty() {
+                            sources.push(FRESH_TEMP.to_string());
+                        }
                         Prov::Borrowed(sources)
                     }
                 } else {
@@ -716,7 +773,21 @@ impl<'a> Analyzer<'a> {
                             }
                         },
                     };
+                    // Audit SEC-5-2: cloning a value whose type is
+                    // not proven to be an array (polymorphic body
+                    // instantiated at Int/Str) would read a length
+                    // out of a non-pointer. Clone only proven
+                    // arrays; otherwise leak (safe).
+                    let strategy = if strategy == Strategy::Clone && !concrete_array(ty) {
+                        Strategy::Leak
+                    } else {
+                        strategy
+                    };
+                    // Audit SA-5: report the strategy that actually
+                    // runs. A clone downgraded to leak for an
+                    // unproven type must not report "clone".
                     if self.collect {
+                        let chosen = chosen.map(|_| strategy.name().to_string());
                         self.decisions.push(Decision {
                             kind: "ambiguous-ownership".to_string(),
                             line: *line,
@@ -725,26 +796,6 @@ impl<'a> Analyzer<'a> {
                             source,
                         });
                     }
-                    // Audit SEC-5-2: cloning a value whose type is
-                    // not proven to be an array (polymorphic body
-                    // instantiated at Int/Str) would read a length
-                    // out of a non-pointer. Clone only proven
-                    // arrays; otherwise leak (safe).
-                    fn concrete_array(ty: &crate::types::IrType) -> bool {
-                        match ty {
-                            crate::types::IrType::Array(elem) => match &**elem {
-                                crate::types::IrType::Unknown => false,
-                                crate::types::IrType::Array(_) => concrete_array(elem),
-                                _ => true,
-                            },
-                            _ => false,
-                        }
-                    }
-                    let strategy = if strategy == Strategy::Clone && !concrete_array(ty) {
-                        Strategy::Leak
-                    } else {
-                        strategy
-                    };
                     match strategy {
                         Strategy::Clone => {
                             if matches!(then_prov, Prov::Borrowed(_)) {
@@ -793,6 +844,17 @@ impl<'a> Analyzer<'a> {
                     let usage = summary.usage.get(i).copied().unwrap_or(Usage::Borrow);
                     let arg_pos = match usage {
                         Usage::Consumed | Usage::ConsumedOrReturned => Pos::Owning,
+                        // Result may borrow from inside the argument
+                        // (`first([[7]])`): a fresh argument must
+                        // not be freed as a temporary under the
+                        // stored result (audit SEC6-4). Leak the
+                        // container consciously instead.
+                        Usage::Borrow
+                            if pos != Pos::Borrowing
+                                && matches!(summary.ret, RetProv::Borrowed | RetProv::AliasAny) =>
+                        {
+                            Pos::BorrowedResultArg
+                        }
                         Usage::Borrow => Pos::Borrowing,
                         // May come back as the result: only a stored
                         // result needs ReturnedArg protection. A
@@ -835,6 +897,9 @@ impl<'a> Analyzer<'a> {
                             let mut sources = Vec::new();
                             for arg in &rewritten_args {
                                 collect_vars(arg, &mut sources);
+                            }
+                            if sources.is_empty() {
+                                sources.push(FRESH_TEMP.to_string());
                             }
                             Prov::Borrowed(sources)
                         }
@@ -904,10 +969,12 @@ impl<'a> Analyzer<'a> {
                 // (`c := [a, b]`) still moves its elements, and a
                 // borrowed result escaping through a call records
                 // the element variables as borrower sources.
-                let elem_pos = if pos == Pos::Borrowing || pos == Pos::ReturnedBorrowed {
-                    Pos::Borrowing
-                } else {
-                    Pos::Owning
+                let elem_pos = match pos {
+                    Pos::Borrowing => Pos::Borrowing,
+                    // Elements borrow, fresh elements are not
+                    // temporaries: the result may point at them.
+                    Pos::ReturnedBorrowed | Pos::BorrowedResultArg => Pos::ReturnedBorrowed,
+                    _ => Pos::Owning,
                 };
                 let mut rewritten = Vec::new();
                 for elem in elems {
@@ -926,27 +993,46 @@ impl<'a> Analyzer<'a> {
                 )
             }
             HirExpr::Index { array, index, ty } => {
-                let (array, base_prov) = self.expr(array, Pos::Borrowing, state, target);
-                let (index, _) = self.expr(index, Pos::Borrowing, state, target);
-                // An element is borrowed from its array, whatever
-                // the element type resolved to (Unknown inside a
-                // polymorphic body). If it turns out to be a number,
-                // the borrowed provenance is harmless: numbers copy.
-                let sources = match &base_prov {
-                    Prov::Var(v) => vec![v.clone()],
-                    Prov::Borrowed(ss) => ss.clone(),
-                    Prov::AliasVars(vs) => vs.clone(),
-                    _ => Vec::new(),
+                // Element of a fresh temporary stored by the caller
+                // (`row := [[1], [2]][0]`): clone the element when
+                // its type is proven, so the holder owns a copy and
+                // the container temp can die (audit SEC6-4/5/1).
+                // Unproven type: leak the container instead of
+                // freeing it under the element.
+                let stored = matches!(pos, Pos::Owning | Pos::ReturnedArg);
+                let base_pos = if stored && !concrete_array(ty) {
+                    Pos::ReturnedArg
+                } else {
+                    Pos::Borrowing
                 };
-                let prov = Prov::Borrowed(sources);
-                (
-                    HirExpr::Index {
-                        array: Box::new(array),
-                        index: Box::new(index),
-                        ty: ty.clone(),
-                    },
-                    prov,
-                )
+                let (array, base_prov) = self.expr(array, base_pos, state, target);
+                let (index, _) = self.expr(index, Pos::Borrowing, state, target);
+                let index_expr = HirExpr::Index {
+                    array: Box::new(array),
+                    index: Box::new(index),
+                    ty: ty.clone(),
+                };
+                if stored && base_prov == Prov::Fresh && concrete_array(ty) {
+                    (HirExpr::Clone(Box::new(index_expr)), Prov::Fresh)
+                } else {
+                    // An element is borrowed from its array, whatever
+                    // the element type resolved to. Sources are
+                    // never empty: a fresh container marks the
+                    // element as borrowed from the temporary.
+                    let mut sources = match &base_prov {
+                        Prov::Var(v) => vec![v.clone()],
+                        Prov::Borrowed(ss) => ss.clone(),
+                        Prov::AliasVars(vs) => vs.clone(),
+                        _ => Vec::new(),
+                    };
+                    if sources.is_empty() {
+                        sources.push(FRESH_TEMP.to_string());
+                        if let HirExpr::Index { array, .. } = &index_expr {
+                            collect_vars(array, &mut sources);
+                        }
+                    }
+                    (index_expr, Prov::Borrowed(sources))
+                }
             }
             HirExpr::Len { value, is_string } => {
                 let (value, _) = self.expr(value, Pos::Borrowing, state, target);
@@ -989,18 +1075,48 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Ownership a variable gets from storing a value of this
-    /// provenance.
-    fn own_of(prov: &Prov) -> Own {
+    /// provenance, plus its borrower sources and exact parameter
+    /// aliases. Provenance touching a parameter is borrowed, never
+    /// owned: the caller may have passed an element it still owns
+    /// (audit SEC6-2). Fresh is claimed only when proven.
+    fn stored_state(&self, prov: &Prov, state: &State) -> (Own, Vec<String>, Vec<String>) {
+        let mut exact: Vec<String> = Vec::new();
+        let push_exact = |exact: &mut Vec<String>, name: &str| {
+            if self.params.iter().any(|p| p == name) && !exact.iter().any(|e| e == name) {
+                exact.push(name.to_string());
+            }
+        };
         match prov {
-            Prov::Borrowed(_) => Own::Borrowed,
-            _ => Own::Owned,
-        }
-    }
-
-    fn borrowed_from(prov: &Prov) -> Vec<String> {
-        match prov {
-            Prov::Borrowed(sources) => sources.clone(),
-            _ => Vec::new(),
+            Prov::Borrowed(sources) => (Own::Borrowed, sources.clone(), exact),
+            Prov::Var(name) => {
+                if let Some(v) = state.get(name) {
+                    for e in &v.exact_alias_of {
+                        push_exact(&mut exact, e);
+                    }
+                }
+                push_exact(&mut exact, name);
+                if exact.is_empty() {
+                    (Own::Owned, Vec::new(), exact)
+                } else {
+                    (Own::Borrowed, exact.clone(), exact)
+                }
+            }
+            Prov::AliasVars(vars) => {
+                for name in vars {
+                    if let Some(v) = state.get(name) {
+                        for e in &v.exact_alias_of {
+                            push_exact(&mut exact, e);
+                        }
+                    }
+                    push_exact(&mut exact, name);
+                }
+                if exact.is_empty() {
+                    (Own::Owned, Vec::new(), exact)
+                } else {
+                    (Own::Borrowed, exact.clone(), exact)
+                }
+            }
+            _ => (Own::Owned, Vec::new(), exact),
         }
     }
 
@@ -1051,15 +1167,21 @@ impl<'a> Analyzer<'a> {
                     && !Self::has_borrower(state, name);
                 let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
                 self.consume_prov(&prov, state, &format!("'{}'", name));
+                // Self-redeclaration in a loop: a pending null for
+                // this name would null the new value (audit SA-3).
+                self.pending_nulls.retain(|n| n != name);
+                let (own, borrowed_from, exact_alias_of) = self.stored_state(&prov, state);
                 state.insert(
                     name.clone(),
                     VarState {
-                        is_array: matches!(value.ty(), IrType::Array(_)),
+                        is_array: matches!(value.ty(), IrType::Array(_)) || prov != Prov::NonArray,
                         init: true,
                         moved: MoveState::Live,
-                        own: Self::own_of(&prov),
+                        own,
                         moved_to: None,
-                        borrowed_from: Self::borrowed_from(&prov),
+                        borrowed_from,
+                        exact_alias_of,
+                        exact_param: false,
                     },
                 );
                 vec![HirStmt::Decl {
@@ -1088,15 +1210,21 @@ impl<'a> Analyzer<'a> {
                     .map(|v| v.is_array && v.own == Own::Owned)
                     .unwrap_or(false)
                     && !Self::has_borrower(state, name);
+                // Audit SA-3: `row = push([], row)[0]` — consuming
+                // the result must not null the slot just stored.
+                self.pending_nulls.retain(|n| n != name);
+                let (own, borrowed_from, exact_alias_of) = self.stored_state(&prov, state);
                 state.insert(
                     name.clone(),
                     VarState {
-                        is_array: matches!(value.ty(), IrType::Array(_)),
+                        is_array: matches!(value.ty(), IrType::Array(_)) || prov != Prov::NonArray,
                         init: true,
                         moved: MoveState::Live,
-                        own: Self::own_of(&prov),
+                        own,
                         moved_to: None,
-                        borrowed_from: Self::borrowed_from(&prov),
+                        borrowed_from,
+                        exact_alias_of,
+                        exact_param: false,
                     },
                 );
                 vec![HirStmt::Assign {
@@ -1232,12 +1360,18 @@ impl<'a> Analyzer<'a> {
                 // borrowed element each iteration.
                 let (array_out, array_prov) =
                     self.expr(array, Pos::Borrowing, state, target_unused());
-                let sources = match &array_prov {
+                let mut sources = match &array_prov {
                     Prov::Borrowed(sources) => sources.clone(),
                     Prov::Var(name) => vec![name.clone()],
                     Prov::AliasVars(names) => names.clone(),
                     _ => Vec::new(),
                 };
+                if sources.is_empty() {
+                    // Element of a fresh temporary container
+                    // (audit SEC6-5): borrowed from the temp.
+                    sources.push(FRESH_TEMP.to_string());
+                    collect_vars(&array_out, &mut sources);
+                }
                 let is_array = matches!(elem_ty, crate::types::IrType::Array(_));
                 let collect = self.collect;
                 let mut head = state.clone();
@@ -1253,6 +1387,8 @@ impl<'a> Analyzer<'a> {
                             own: Own::Borrowed,
                             moved_to: None,
                             borrowed_from: sources.clone(),
+                            exact_alias_of: Vec::new(),
+                            exact_param: false,
                         },
                     );
                     self.break_states.push(Vec::new());
@@ -1276,6 +1412,8 @@ impl<'a> Analyzer<'a> {
                                 own: Own::Borrowed,
                                 moved_to: None,
                                 borrowed_from: sources.clone(),
+                                exact_alias_of: Vec::new(),
+                                exact_param: false,
                             },
                         );
                         self.break_states.push(Vec::new());
@@ -1314,29 +1452,37 @@ impl<'a> Analyzer<'a> {
             }
             HirStmt::Return { value, .. } => {
                 let (value, prov) = self.expr(value, Pos::Owning, state, "the caller");
-                self.consume_prov(&prov, state, "the caller");
+                // Audit SA-6: returning a parameter is Returned
+                // usage, same as the `=>` form — not Consumed.
+                // Only locals are consumed by the return.
+                let local_prov = match &prov {
+                    Prov::Var(name) if self.params.contains(name) => Prov::NonArray,
+                    Prov::AliasVars(vars) => Prov::AliasVars(
+                        vars.iter()
+                            .filter(|v| !self.params.contains(v))
+                            .cloned()
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
+                self.consume_prov(&local_prov, state, "the caller");
                 self.return_provs.push(prov.clone());
                 // Owned locals drop at the return, AFTER the value
-                // is evaluated (lowering stores it first): dropping
-                // first would free the very array being returned.
-                // Audit SEC-5-1: never drop a variable the return
-                // value aliases (return id(x)); ownership transfers
-                // to the caller instead.
-                let aliased: Vec<String> = match &prov {
-                    Prov::Var(name) => vec![name.clone()],
-                    Prov::AliasVars(vars) => vars.clone(),
-                    _ => Vec::new(),
-                };
+                // is evaluated and stored (lowering): each drop is
+                // conditional on the slot not being the returned
+                // pointer, so `return id(x)` transfers ownership
+                // (SEC-5-1) while the untaken branch of
+                // `return if c { x } else { y }` is still freed
+                // (audit SA-4: exactly one owner per path).
                 let drops: Vec<String> = self
                     .decl_order
                     .iter()
                     .rev()
                     .filter(|name| {
-                        !aliased.contains(name)
-                            && state
-                                .get(*name)
-                                .map(|v| v.is_array && v.own == Own::Owned)
-                                .unwrap_or(false)
+                        state
+                            .get(*name)
+                            .map(|v| v.is_array && v.own == Own::Owned)
+                            .unwrap_or(false)
                     })
                     .cloned()
                     .collect();
@@ -1363,6 +1509,7 @@ impl<'a> Analyzer<'a> {
     /// Analyse one `=>` function body under the current summaries,
     /// returning the rewritten body and the summary it implies.
     fn function_body(&mut self, func: &HirFunction) -> (HirBody, Summary) {
+        self.params = func.params.clone();
         let mut state = State::new();
         for param in &func.params {
             state.insert(
@@ -1374,6 +1521,8 @@ impl<'a> Analyzer<'a> {
                     own: Own::Borrowed,
                     moved_to: None,
                     borrowed_from: Vec::new(),
+                    exact_alias_of: Vec::new(),
+                    exact_param: true,
                 },
             );
         }
@@ -1408,14 +1557,19 @@ impl<'a> Analyzer<'a> {
                 None => RetProv::Fresh,
             },
             Prov::AliasVars(vars) => {
+                // Audit SEC6-2: Fresh only when proven on every
+                // path with no parameter contact. Any parameter in
+                // the alias set makes the result alias that
+                // parameter; locals in the set leak or transfer
+                // through the caller's alias handling, never UAF.
                 let idxs: Vec<usize> = vars
                     .iter()
                     .filter_map(|v| func.params.iter().position(|p| p == v))
                     .collect();
-                if idxs.len() == vars.len() && !idxs.is_empty() {
-                    RetProv::AliasParams(idxs)
-                } else {
+                if idxs.is_empty() {
                     RetProv::Fresh
+                } else {
+                    RetProv::AliasParams(idxs)
                 }
             }
         };
@@ -1585,6 +1739,7 @@ pub fn analyze(
         break_states: Vec::new(),
         continue_states: Vec::new(),
         return_provs: Vec::new(),
+        params: Vec::new(),
     };
 
     // Widen summaries group by group, callees first. Updating a
@@ -1631,6 +1786,7 @@ pub fn analyze(
     let mut functions = Vec::new();
     for func in &module.functions {
         if func.name == "main" {
+            analyzer.params = Vec::new();
             let HirBody::Block(stmts) = &func.body else {
                 unreachable!("main has a block body")
             };

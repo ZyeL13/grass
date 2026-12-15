@@ -533,7 +533,12 @@ impl Lower {
                 out.push(IrInstr::Store { slot, value: ir });
                 for name in drops {
                     if let Some(drop_slot) = self.env.get(name) {
-                        out.push(IrInstr::Drop { slot: *drop_slot });
+                        // Conditional: free only if this slot is not
+                        // the returned pointer (audit SA-4/SEC-5-1).
+                        out.push(IrInstr::DropOld {
+                            slot: *drop_slot,
+                            new_slot: slot,
+                        });
                     }
                 }
                 out.push(IrInstr::Return {

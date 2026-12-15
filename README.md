@@ -1,4 +1,4 @@
-# Grass v1.0.1 — Memory safe. Developer sane. Touch grass.
+# Grass v1.0.2 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -102,7 +102,7 @@ fn main() {
 ```
 
 v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (153 automated tests), and known limits are
+what exists is tested (167 automated tests), and known limits are
 leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
 is a whole program in the language. 1.x candidates: RC fallback,
 maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
@@ -281,6 +281,11 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 | `grass build <file> [-o out]` | Compile to `out` (default: file name without `.grass`). Prints `Built <path>`. |
 | `grass check <file>` | Compile to a temp dir and discard it. Prints `OK: <file> compiles` or diagnostics. |
 | `grass version` | Versions of `grass` and of the `grassc` it found. |
+| `grass fmt [--check] <file>` | Conservative formatter (reindent, trim, collapse blank lines); `--check` verifies without writing. |
+
+`run` / `build` / `check` accept `--interactive` (ask about
+ambiguous ownership, record the answer in `grass.policy`) and
+`--strict` (refuse ambiguous ownership without a policy).
 
 `grassc` lookup order: `$GRASS_GRASSC` → next to the `grass` binary
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
@@ -312,7 +317,7 @@ roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
   the `grass` binary or on `PATH`. `GRASS_GRASSC=/path/to/grassc`
   overrides the search.
 - **A diagnostic with file + line + column** — that is the compiler
-  working as designed. Fix the exact token it points at; v0.5 only
+  working as designed. Fix the exact token it points at; Grass only
   accepts the grammar above. The message always names the variable or
   operator involved.
 - **Build killed halfway on Termux** — Android's phantom-process
@@ -371,7 +376,7 @@ grass/
 ./scripts/test.sh
 ```
 
-153 automated tests (139 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+167 automated tests (153 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

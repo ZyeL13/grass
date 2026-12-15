@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.1"
+const version = "1.0.2"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -140,8 +140,11 @@ func runGrassc(input, output, mode, policyPath string) ([]diagnostic, []decision
 	if err != nil {
 		return []diagnostic{{File: input, Message: err.Error()}}, nil
 	}
-	cmd := exec.Command(grassc, "compile", input, "-o", output, "--diagnostics-json",
-		"--mode", mode, "--policy", policyPath)
+	args := []string{"compile", input, "-o", output, "--diagnostics-json", "--mode", mode}
+	if _, err := os.Stat(policyPath); err == nil {
+		args = append(args, "--policy", policyPath)
+	}
+	cmd := exec.Command(grassc, args...)
 	// JSON diagnostics come on stdout; anything else (linker chatter,
 	// crashes) comes on stderr. Keep them apart so JSON stays parseable.
 	var stdout, stderr strings.Builder

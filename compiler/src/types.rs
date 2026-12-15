@@ -344,7 +344,7 @@ struct FnSig {
     /// (audit H1 — the rejection used to inspect only the resolved
     /// type at body-check time, so `fn eq(a, b) => a == b` accepted
     /// arrays and pointer-compared them).
-    eq_vars: Vec<(usize, String)>,
+    eq_vars: Vec<(usize, String, usize, usize)>,
     /// True once the function's group has been checked and
     /// generalized. Calls before that (inside the group) unify with
     /// the signature directly, so constraints flow both ways.
@@ -384,7 +384,7 @@ struct Checker<'a> {
     /// Equality-constrained variables per function, collected while
     /// its body is checked; the quantified ones move into the
     /// signature at generalization.
-    eq_vars_by_fn: HashMap<String, Vec<(usize, String)>>,
+    eq_vars_by_fn: HashMap<String, Vec<(usize, String, usize, usize)>>,
     current_fn: Option<String>,
     loop_depth: usize,
     /// Return type of the block function being checked (v0.9).
@@ -523,10 +523,13 @@ impl<'a> Checker<'a> {
             let fresh = self.fresh_var();
             map.insert(*v, fresh);
         }
-        for (v, op) in &sig.eq_vars {
+        for (v, op, eq_line, eq_column) in &sig.eq_vars {
             if let Some(fresh) = map.get(v) {
+                // Audit L-F: point at the comparison operator in
+                // the body, not at this call site.
+                let _ = (line, column);
                 self.eq_checks
-                    .push((fresh.clone(), line, column, op.clone()));
+                    .push((fresh.clone(), *eq_line, *eq_column, op.clone()));
             }
         }
         let params = sig
@@ -551,12 +554,12 @@ impl<'a> Checker<'a> {
         for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
             collect_unbound_vars(&self.resolve(ty), &mut quantified);
         }
-        let mut eq_vars: Vec<(usize, String)> = self
+        let mut eq_vars: Vec<(usize, String, usize, usize)> = self
             .eq_vars_by_fn
             .get(name)
             .map(|vars| {
                 vars.iter()
-                    .filter(|(v, _)| quantified.contains(v))
+                    .filter(|(v, _, _, _)| quantified.contains(v))
                     .cloned()
                     .collect()
             })
@@ -565,10 +568,10 @@ impl<'a> Checker<'a> {
         // (`fn wrap(x) => eq(x, x)`): the pending check's variable
         // resolved to one of this function's quantified variables,
         // so the constraint becomes this function's too.
-        for (ty, _, _, op) in &self.eq_checks {
+        for (ty, eq_line, eq_column, op) in &self.eq_checks {
             if let Ty::Var(v) = self.resolve(ty) {
-                if quantified.contains(&v) && !eq_vars.iter().any(|(e, _)| *e == v) {
-                    eq_vars.push((v, op.clone()));
+                if quantified.contains(&v) && !eq_vars.iter().any(|(e, _, _, _)| *e == v) {
+                    eq_vars.push((v, op.clone(), *eq_line, *eq_column));
                 }
             }
         }
@@ -720,7 +723,7 @@ impl<'a> Checker<'a> {
                                     self.eq_vars_by_fn
                                         .entry(current.clone())
                                         .or_default()
-                                        .push((v, op_str(*op).to_string()));
+                                        .push((v, op_str(*op).to_string(), *line, *column));
                                 }
                             }
                             _ => {}

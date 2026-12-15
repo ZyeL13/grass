@@ -969,6 +969,28 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+            // `-(9223372036854775808)` too (audit L-G): minus,
+            // paren, the digit string, paren — nothing else.
+            let is_min_paren = matches!(
+                self.tokens.get(self.pos).map(|t| &t.kind),
+                Some(TokenKind::LParen)
+            ) && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Number(s)) if s == "9223372036854775808"
+            ) && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::RParen)
+            );
+            if is_min_paren {
+                self.next();
+                let tok = self.next().unwrap().clone();
+                self.next();
+                return Ok(Expr::IntLit {
+                    value: i64::MIN,
+                    line: tok.line,
+                    column: tok.column,
+                });
+            }
             let expr = self.parse_unary()?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,

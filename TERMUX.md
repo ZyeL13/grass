@@ -1,4 +1,4 @@
-# Grass v0 on Termux — exact steps
+# Grass on Termux — exact steps
 
 Target phone (verified 9 Dec 2026): **itel S23, Android 12, aarch64**,
 kernel 5.4.254, 7.6 GB RAM (4.2 GB available), 8 cores, 19 GB free
@@ -59,7 +59,9 @@ Expected output (the last lines):
 
 ```text
 Hello, Grass
-== Done: Grass v0 works on this phone ==
+
+------------------------------------
+RESULT: ALL CHECKS PASSED
 ```
 
 ## 4. Use it

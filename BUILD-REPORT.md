@@ -1273,3 +1273,22 @@ scope, dead borrowers no longer suppress drops, interactive
 reject removes attempt-0 binary, dialog fires for returned-arg
 ambiguity, EOF answer compiles once, caret tab expansion, stale
 docs/help labels. 153 tests (139 Rust + 14 Go, 4 new regressions).
+
+## 24. v1.0.2 — Audit round-6 fix (15 Dec 2026)
+
+Round-6 audit verdict REJECT: six HIGH (SEC6-1..5, SA-3) + SA-4
+medium, one family — provenance losing its source, then code
+guessing ownership. Tests written first: audit6_sec1/sec2/sec3/
+sec4/sec5/sa3/sa4 FAILED at 46a7703; audit6_ma and the clone-policy
+SEC-5-2 test passed at base (controls). Fix holds four invariants:
+no empty-source provenance (fresh-temp elements are cloned when
+proven, container leaked consciously otherwise); Fresh only when
+proven on all paths with no parameter contact (exact-alias
+tracking, doubt = Borrowed); Ambiguous/Borrowed never move into
+full ownership; exactly one owner per path (conditional return
+drops free the untaken branch, SA-4 RSS flat under memory cap).
+Medium/low: SA-5 decision reports actual strategy, SA-6 block
+return usage matches `=>`, SEC6-7 explicit missing --policy
+errors, L-F eq diagnostic at the operator, L-G `-(i64::MIN)`,
+docs/test.sh/build-termux.sh staleness (loud skips, CARGO_TARGET_DIR,
+GRASS_GRASSC). 167 tests (153 Rust + 14 Go).

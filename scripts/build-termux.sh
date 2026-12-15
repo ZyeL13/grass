@@ -77,7 +77,7 @@ echo
 echo "[03/04] INSTALL"
 mkdir -p "$BIN_DIR" || fail "INSTALL" "Termux binaries ................" \
     "Could not create $BIN_DIR."
-cp compiler/target/release/grassc "$BIN_DIR/grassc" || \
+cp "${CARGO_TARGET_DIR:-compiler/target}/release/grassc" "$BIN_DIR/grassc" || \
     fail "INSTALL" "Termux binaries ................" \
     "Could not install grassc to $BIN_DIR/grassc."
 cp cmd/grass/grass "$BIN_DIR/grass" || \
@@ -92,7 +92,7 @@ fi
 echo
 
 echo "[04/04] VERIFY"
-version_out="$("$BIN_DIR/grass" version)" || \
+version_out="$(env -u GRASS_GRASSC "$BIN_DIR/grass" version)" || \
     fail "VERIFY" "Version consistency ..........." \
     "'grass version' failed to run."
 grass_version="$(printf '%s\n' "$version_out" | awk '$1 == "grass" { print $2 }')"
@@ -104,7 +104,7 @@ else
         "Version mismatch: grass reports '${grass_version:-unknown}', grassc reports '${grassc_version:-unknown}'."
 fi
 
-smoke_out="$("$BIN_DIR/grass" run examples/hello.grass)" || \
+smoke_out="$(env -u GRASS_GRASSC "$BIN_DIR/grass" run examples/hello.grass)" || \
     fail "VERIFY" "Hello World smoke test ........." \
     "Hello World smoke test failed; see the error above."
 status "Hello World smoke test ........." "PASS"

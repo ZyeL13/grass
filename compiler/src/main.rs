@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.1";
+const VERSION: &str = "1.0.2";
 
 fn usage() -> String {
     format!(
@@ -111,10 +111,9 @@ fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
     let mut policy = borrow::Policy::default();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        // Missing file = no policy. Unreadable (directory,
-        // permission) is an error: a policy the user believes is
-        // active must not silently vanish (audit SEC-5-4).
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(policy),
+        // An explicitly named policy file that does not exist is
+        // an error, not silently no policy (audit SEC6-7). The Go
+        // CLI only passes --policy when the file exists.
         Err(e) => {
             return Err(vec![Diagnostic::new(
                 &display,
@@ -1668,8 +1667,8 @@ mod tests {
         assert!(parse_policy(&bad).is_err());
         let unknown = write_source(&dir, "unknown.policy", "speed = \"fast\"\n");
         assert!(parse_policy(&unknown).is_err());
-        let missing = parse_policy(&dir.join("nope.policy")).expect("missing is empty policy");
-        assert_eq!(missing.ambiguous_ownership, None);
+        // Audit SEC6-7: an explicitly named missing policy errors.
+        assert!(parse_policy(&dir.join("nope.policy")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2013,5 +2012,175 @@ mod tests {
         for (src, expected) in cases {
             assert_eq!(&first_diag(src), expected, "src: {src}");
         }
+    }
+    // ---- audit round 6 (v1.0.2): tests written first, proven
+    // failing at 46a7703 before the fix ----
+
+    fn compile_and_run_policy(name: &str, src: &str, strategy: borrow::Strategy) -> (String, i32) {
+        let dir = test_dir(name);
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file_with(
+            &input,
+            &out,
+            false,
+            borrow::Mode::Auto,
+            borrow::Policy { ambiguous_ownership: Some(strategy) },
+        )
+        .expect("program must compile");
+        let result = run_binary(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    /// Leak assertion: run under a virtual-memory cap. A per-call
+    /// leak (~26 B/call x 2M = ~52 MB) blows the cap and the
+    /// program dies on OOM; a leak-free loop stays flat.
+    fn compile_and_run_capped(name: &str, src: &str, cap_kb: u64) -> (String, i32) {
+        let dir = test_dir(name);
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("run capped program");
+        let result = (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            output.status.code().unwrap_or(-1),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn audit6_sec4_fresh_literal_element() {
+        for (name, src, expected) in [
+            ("a6-4a", "fn main() { row := [[1], [2]][0]; print(row) }", "[1]\n"),
+            ("a6-4b", "fn first(a) => a[0]\nfn main() { r := first([[7]]); print(r) }", "[7]\n"),
+            ("a6-4c", "fn main() { print([[1], [2]][0]) }", "[1]\n"),
+            ("a6-4d", "fn main() { a := [1]; row := [a, [2]][0]; print(row) }", "[1]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sec5_for_fresh_and_siblings() {
+        let (stdout, code) = compile_and_run(
+            "a6-5a",
+            "fn main() { for x in [[1], [2]] { b := x; print(b) } }",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[2]\n");
+        for (name, src) in [
+            ("a6-5b", "fn main() { m := [[1], [2]]; row := [m[0]][0]; b := row; b = [9]; print(m[0]) }"),
+            ("a6-5c", "fn main() { m := [[1], [2]]; row := push([], m[0])[0]; b := row; b = [9]; print(m[0]) }"),
+            ("a6-5d", "fn wrap(x) => [x]\nfn main() { m := [[1], [2]]; row := wrap(m[0])[0]; b := row; b = [9]; print(m[0]) }"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, "[1]\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sec1_return_index_literal() {
+        for (name, src) in [
+            ("a6-1a", "fn f() { x := [1, 2]; return [x, [9]][0] }\nfn main() { r := f(); c := [777, 777]; print(r); print(c) }"),
+            ("a6-1b", "fn f() { x := [1, 2]; return [x][0] }\nfn main() { r := f(); c := [777, 777]; print(r); print(c) }"),
+            ("a6-1c", "fn f() { x := [1, 2]; b := [x, [9]]; return b[0] }\nfn main() { r := f(); c := [777, 777]; print(r); print(c) }"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, "[1, 2]\n[777, 777]\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sec2_summary_fresh_param_alias() {
+        for (name, src) in [
+            ("a6-2a", "fn f(a) { b := a; return b }\nfn main() { m := [[1], [2]]; r := f(m[0]); r = [9]; print(m[0]) }"),
+            ("a6-2b", "fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1], [2]]; r := f(m[0], true); r = [9]; print(m[0]) }"),
+            ("a6-2c", "fn id(x) => x\nfn f(a) { return id(a) }\nfn main() { m := [[1], [2]]; r := f(m[0]); r = [9]; print(m[0]) }"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, "[1]\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sec3_ambiguous_move() {
+        for (name, src) in [
+            ("a6-3a", "fn main() { m := [[1], [2]]; b := [3]; if 1 < 2 { b = m[0] } d := b; d = [9]; print(m[0]) }"),
+            ("a6-3b", "fn id(x) => x\nfn main() { m := [[1], [2]]; b := [3]; if 1 < 2 { b = m[0] } c := id(b); c = [9]; print(m[0]) }"),
+            ("a6-3c", "fn f(a, c) { b := [3]; if c { b = a } return b }\nfn main() { m := [[1], [2]]; r := f(m[0], true); r = [9]; print(m[0]) }"),
+            ("a6-3d", "fn main() { m := [[1], [2]]; b := [3]; i := 0; while i < 1 { b = m[0]; i = i + 1 } d := b; d = [9]; print(m[0]) }"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, "[1]\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sa3_self_assignment() {
+        for (name, src, expected) in [
+            ("a6-sa3a", "fn main() { row := [[1], [2]][0]; row = push([], row)[0]; print(row) }", "[1]\n"),
+            ("a6-sa3b", "fn wrap(x) => [x]\nfn main() { row := [[1], [2]][0]; row = wrap(row)[0]; print(row) }", "[1]\n"),
+            ("a6-sa3c", "fn f(a) { a = push([], a)[0]; return a }\nfn main() { m := [[1], [2]]; print(f(m[0])); print(m[0]) }", "[1]\n[1]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit6_sa4_conditional_return_no_leak() {
+        let (stdout, code) = compile_and_run_capped(
+            "a6-sa4",
+            "fn f(c) { x := [1]; y := [2]; return if c { x } else { y } }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(i % 2 == 0); s = s + r[0]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "3000000\n");
+    }
+
+    #[test]
+    fn audit5_sec2_clone_policy_actually_active() {
+        // SA-7: this must run with clone policy ON, or it passes
+        // on the vulnerable code too.
+        let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(1 > 2, 5, [7])) }";
+        let (stdout, code) =
+            compile_and_run_policy("a5-clone-int", src, borrow::Strategy::Clone);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "7\n");
+        let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(1 > 2, \"hi\", [\"yo\"])) }";
+        let (stdout, code) =
+            compile_and_run_policy("a5-clone-str", src, borrow::Strategy::Clone);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "yo\n");
+        let src = "fn main() { m := [[1], [5]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; b[0] = 42; print(m[0]); print(b) }";
+        let (stdout, code) =
+            compile_and_run_policy("a5-clone-arr", src, borrow::Strategy::Clone);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[1]\n[42]\n");
+    }
+
+    #[test]
+    fn audit6_ma_moved_in_owned_no_leak() {
+        let (stdout, code) = compile_and_run_capped(
+            "a6-ma",
+            "fn grow(a, v) { b := push(a, v); return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := grow([1], 2); s = s + r[1]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "4000000\n");
     }
 }
