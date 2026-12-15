@@ -353,7 +353,7 @@ impl Lower {
                 });
                 IrExpr::Var { slot: temp, ty: ty.clone() }
             }
-            HirExpr::Call { name, args, ty } => {
+            HirExpr::Call { name, args, ty, .. } => {
                 let mut ir_args = Vec::new();
                 for arg in args {
                     ir_args.push(self.lower_expr(arg, out));
@@ -435,6 +435,7 @@ impl Lower {
                 name,
                 value,
                 drop_old,
+                ..
             } => {
                 let slot = *self
                     .env
@@ -522,7 +523,7 @@ impl Lower {
                 let ir = self.lower_expr(value, out);
                 out.push(IrInstr::Print { value: ir });
             }
-            HirStmt::Return { value, drops } => {
+            HirStmt::Return { value, drops, .. } => {
                 let ir = self.lower_expr(value, out);
                 let ir = self.materialise(mark, ir, out);
                 // Store the value before dropping locals: a drop
@@ -547,7 +548,7 @@ impl Lower {
             }
             HirStmt::Break => out.push(IrInstr::Break),
             HirStmt::Continue => out.push(IrInstr::Continue),
-            HirStmt::For { var, array, elem_ty, body } => {
+            HirStmt::For { var, array, elem_ty, body, .. } => {
                 // Desugar to a while over a hidden index. The array
                 // is materialised once into a hidden slot (so a call
                 // result is not re-evaluated), the index increments

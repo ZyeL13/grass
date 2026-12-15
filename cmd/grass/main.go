@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -404,6 +404,63 @@ func cmdFmt(args []string) int {
 // `grass check` leave no binary behind. Exiting here used to leak that
 // temp dir on every compile failure (audit F1). Callers decide the exit
 // code after their defers have run.
+// recordedStrategy reads ambiguous-ownership from grass.policy,
+// or "" when absent/unreadable (grassc reports policy errors).
+func recordedStrategy(policyPath string) string {
+	data, err := os.ReadFile(policyPath)
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		l = strings.TrimSpace(strings.Split(l, "#")[0])
+		if strings.HasPrefix(l, "ambiguous-ownership") {
+			parts := strings.SplitN(l, "=", 2)
+			if len(parts) == 2 {
+				return strings.Trim(strings.TrimSpace(parts[1]), "\"")
+			}
+		}
+	}
+	return ""
+}
+
+// reportDecision prints one ownership decision honestly, per
+// kind (audit SEC8-2/SEC8-3/SA8-4): declared-leak guidance must
+// not claim a policy setting can change it, boundary clones are
+// announced as aliasing changes, and a clone policy downgraded
+// to leak is disclosed on every run, not only the interactive
+// recompile. Only ambiguous-ownership can be a downgrade.
+func reportDecision(input string, d decision, recorded string) {
+	if d.Chosen == nil {
+		return
+	}
+	switch d.Kind {
+	case "declared-leak":
+		fmt.Fprintf(os.Stderr,
+			"grass: %s:%d: declared-leak — the type is not proven here, so this container leaks instead of being freed (safe; no policy setting changes this).\n",
+			input, d.Line)
+	case "boundary-clone":
+		fmt.Fprintf(os.Stderr,
+			"grass: %s:%d: boundary-clone — value deep-copied at an ownership boundary so it can be freed safely; writes through the copy do not alias the original.\n",
+			input, d.Line)
+	case "ambiguous-ownership":
+		if recorded != "" && *d.Chosen != recorded {
+			fmt.Fprintf(os.Stderr,
+				"grass: %s:%d: %s — recorded %q, but the type is not proven here, so %q actually ran (safe; may leak).\n",
+				input, d.Line, d.Kind, recorded, *d.Chosen)
+		} else if d.Source == "auto" {
+			fmt.Fprintf(os.Stderr,
+				"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe). Run with --interactive to choose, or set grass.policy.\n",
+				input, d.Line, d.Kind, *d.Chosen)
+		}
+	default:
+		if d.Source == "auto" {
+			fmt.Fprintf(os.Stderr,
+				"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe).\n",
+				input, d.Line, d.Kind, *d.Chosen)
+		}
+	}
+}
+
 func compile(input, output, mode string) bool {
 	policyPath := filepath.Join(filepath.Dir(input), "grass.policy")
 	answer := ""
@@ -436,16 +493,12 @@ func compile(input, output, mode string) bool {
 					// a second identical time (audit L-H).
 					return true
 				}
-			} else if attempt == 1 && answer != "" && d.Chosen != nil && *d.Chosen != answer {
-				// SEC7-5: the recorded strategy could not run
-				// (unproven type); say what actually ran.
-				fmt.Fprintf(os.Stderr,
-					"grass: %s:%d: %s — recorded %q, but the type is not proven here, so %q actually ran (safe; may leak).\n",
-					input, d.Line, d.Kind, answer, *d.Chosen)
-			} else if d.Source == "auto" {
-				fmt.Fprintf(os.Stderr,
-					"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe). Run with --interactive to choose, or set grass.policy.\n",
-					input, d.Line, d.Kind, *d.Chosen)
+			} else {
+				recorded := answer
+				if recorded == "" {
+					recorded = recordedStrategy(policyPath)
+				}
+				reportDecision(input, d, recorded)
 			}
 		}
 		if !undecided || attempt == 1 {

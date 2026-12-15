@@ -1,4 +1,4 @@
-# Grass v1.0.3 — Memory safe. Developer sane. Touch grass.
+# Grass v1.0.4 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -80,7 +80,9 @@ the outer block), and replacing an element leaks the old element;
 a variable that owns on one branch and borrows on another is not
 dropped; an `if` value mixing a moved variable with a borrowed
 element is treated as borrowed, leaking the variable side;
-recursive summaries assume the result may alias any parameter.
+recursive summaries assume the result may alias any parameter,
+and may leak an untaken fresh argument. Boundary deep clones
+(see limits below) are announced as `boundary-clone` decisions.
 Each is a possible leak in rare cases, never a double-free or a
 dangling pointer — and borrowed-element safety is load-bearing on
 the nested-element leak, so nested freeing must re-audit every
@@ -102,7 +104,7 @@ fn main() {
 ```
 
 v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (176 automated tests), and known limits are
+what exists is tested (184 automated tests), and known limits are
 leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
 is a whole program in the language. 1.x candidates: RC fallback,
 maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
@@ -182,8 +184,17 @@ remainder by zero traps at runtime, integer overflow wraps
 silently, nested array elements are not freed yet (only the outer block;
 borrowed-element safety depends on this), and a value borrowed
 from a fresh temporary whose type is not proven concrete leaks
-its container — declared as a `declared-leak` decision, never
-silent (audit SEC7-4). Type and
+its container — declared as a `declared-leak` decision and
+honoured (the container really leaks, it is not freed under the
+holder; audit SEC7-4/SA8-2). Where a value must outlive its
+container and its type is proven, the compiler deep-copies it at
+the ownership boundary instead; when that copy changes
+observable aliasing (writes through the copy do not alias the
+original) it is announced as a `boundary-clone` decision, never
+silent (audit SA8-4). A recursive function whose result may
+alias several parameters may leak an untaken fresh argument;
+that limit is stated here rather than cloned around, because
+cloning would break move semantics. Type and
 ownership errors point at the exact line *and* column; the message
 always names the variable or operator involved.
 
@@ -380,7 +391,7 @@ grass/
 ./scripts/test.sh
 ```
 
-176 automated tests (160 Rust + 16 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+184 automated tests (166 Rust + 18 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -419,7 +430,13 @@ grass/
   temporaries freed, recursive results aliasing their argument,
   maybe-moved in a branch, declared-in-branch used after, moving
   twice into one literal, index-assigning a moved array, numbers
-  still copying), a `while` condition that is itself an
+  still copying), audit-round regressions written test-first
+  (rounds 6-8: provenance/join/temp discipline, stored push over
+  fresh bases, declared leaks honoured, silent-leak shapes under
+  a memory cap, decision reporting), deterministic fuzzing
+  (6,000 cases, compiler must never panic), property ownership
+  sentinels (11 shapes), golden diagnostics, a `while` condition
+  that is itself an
   `if` value
   (re-evaluated every iteration), `-o hello.o` producing a runnable
   executable, and no intermediate object file left behind.
@@ -428,11 +445,15 @@ grass/
   the built program exits non-zero (fake `grassc`); `grass build -o
   hello.o` works; a failed link never deletes a pre-existing `.o` file;
   the `grassc` lookup order (PATH beats a stale checkout, no
-  debug fallback, `$GRASS_GRASSC` wins over all); and `grass version`
-  rejecting extra arguments.
+  debug fallback, `$GRASS_GRASSC` wins over all); `grass version`
+  rejecting extra arguments; the interactive dialog disclosing
+  the clone fallback and reporting the downgrade on later runs;
+  dangling `grass.policy` symlinks erroring; and decision notes
+  (declared-leak guidance, boundary-clone announcement) staying
+  honest.
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§25 for the audit
-follow-up and the v0.2–v1.0.3 build records, including the
-round 4–7 ownership audits (each REJECT fixed test-first).
+come back silently. See `BUILD-REPORT.md` §8–§26 for the audit
+follow-up and the v0.2–v1.0.4 build records, including the
+round 4–8 ownership audits (each REJECT fixed test-first).

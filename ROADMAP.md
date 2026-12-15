@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.3), supaya jelas mana yang
+dengan status jujur per versi terakhir (v1.0.4), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,9 +28,9 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 15 Des 2026: v1.0.3 (audit round 7 fix). Jalur
-v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.3 adalah fix audit
-round 5–7 (ownership provenance/join/temp discipline), test-first,
+Status per 15 Des 2026: v1.0.4 (audit round 8 fix). Jalur
+v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.4 adalah fix audit
+round 5–8 (ownership provenance/join/temp discipline), test-first,
 tanpa fitur baru — fondasi dibuktikan dulu, fitur 1.x parkir.
 
 | # | Tahap | Status |
@@ -41,13 +41,13 @@ tanpa fitur baru — fondasi dibuktikan dulu, fitur 1.x parkir.
 | 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
 | 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ✅ borrow.rs v1 sejak v0.6; dialog interaktif + policy ✅ sejak v0.7 (RC belum) |
 | 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; drop insertion ✅ sejak v0.6) |
-| 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, diagnostik tanpa kode/snippet/saran) |
+| 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, snippet+caret di CLI ✅ v0.10, tanpa kode error) |
 
 ---
 
 ## 1. Frontend CLI & Build Orchestrator (`cmd/grass`, Go) — ✅ Ada
 
-- Menerima perintah `run`, `build`, `check`, `version`, mencari lokasi
+- Menerima perintah `run`, `build`, `check`, `fmt`, `version` (plus flag `--interactive`/`--strict`), mencari lokasi
   binary `grassc`, lalu mengeksekusinya sebagai subprocess dengan
   output diagnostik berformat JSON.
 - Wajib membersihkan temp directory di semua jalur keluar (termasuk

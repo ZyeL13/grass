@@ -80,10 +80,13 @@ mkdir -p "$BIN_DIR" || fail "INSTALL" "Termux binaries ................" \
 # Locate the built grassc: plain release, CARGO_TARGET_DIR, or a
 # --target triple layout (target/<triple>/release).
 grassc_src=""
+host_triple="$(rustc -vV 2>/dev/null | awk '/^host:/ { print $2 }')"
 for cand in "${CARGO_TARGET_DIR:-compiler/target}/release/grassc" \
-            compiler/target/*/release/grassc; do
+            "compiler/target/$host_triple/release/grassc"; do
     if [ -x "$cand" ]; then grassc_src="$cand"; break; fi
 done
+# No glob fallback: a stale or wrong-triple binary must never be
+# picked silently (audit round 8).
 [ -n "$grassc_src" ] || fail "INSTALL" "Termux binaries ................" \
     "Built grassc not found under compiler/target."
 # Install via temp names + rename, with rollback: a partial
@@ -94,12 +97,27 @@ cp "$grassc_src" "$BIN_DIR/.grassc.new" || \
 cp cmd/grass/grass "$BIN_DIR/.grass.new" || \
     fail "INSTALL" "Termux binaries ................" \
     "Could not install grass to $BIN_DIR/grass."
-[ -e "$BIN_DIR/grassc" ] && cp "$BIN_DIR/grassc" "$BIN_DIR/.grassc.bak"
-[ -e "$BIN_DIR/grass" ] && cp "$BIN_DIR/grass" "$BIN_DIR/.grass.bak"
+had_grassc=0; had_grass=0
+if [ -e "$BIN_DIR/grassc" ]; then
+    had_grassc=1
+    cp "$BIN_DIR/grassc" "$BIN_DIR/.grassc.bak" || \
+        fail "INSTALL" "Termux binaries ................" \
+        "Could not back up existing grassc."
+fi
+if [ -e "$BIN_DIR/grass" ]; then
+    had_grass=1
+    cp "$BIN_DIR/grass" "$BIN_DIR/.grass.bak" || \
+        fail "INSTALL" "Termux binaries ................" \
+        "Could not back up existing grass."
+fi
 if ! mv "$BIN_DIR/.grassc.new" "$BIN_DIR/grassc" || \
    ! mv "$BIN_DIR/.grass.new" "$BIN_DIR/grass"; then
-    [ -e "$BIN_DIR/.grassc.bak" ] && mv "$BIN_DIR/.grassc.bak" "$BIN_DIR/grassc"
-    [ -e "$BIN_DIR/.grass.bak" ] && mv "$BIN_DIR/.grass.bak" "$BIN_DIR/grass"
+    # Roll back exactly: restore what existed, remove what did
+    # not, and never leave .new/.bak leftovers behind.
+    if [ "$had_grassc" = 1 ]; then mv "$BIN_DIR/.grassc.bak" "$BIN_DIR/grassc"; else rm -f "$BIN_DIR/grassc"; fi
+    if [ "$had_grass" = 1 ]; then mv "$BIN_DIR/.grass.bak" "$BIN_DIR/grass"; else rm -f "$BIN_DIR/grass"; fi
+    rm -f "$BIN_DIR/.grassc.new" "$BIN_DIR/.grass.new" \
+          "$BIN_DIR/.grassc.bak" "$BIN_DIR/.grass.bak"
     fail "INSTALL" "Termux binaries ................" \
         "Install failed; previous binaries restored."
 fi

@@ -1315,3 +1315,40 @@ audit7_sa4_sa2, audit7_leak_shapes_flat and expanded
 property_ownership_sentinels FAILED at b1d5bf1;
 audit7_missing_round6_tests and audit7_sa5 passed at base
 (controls). 176 tests (160 Rust + 16 Go).
+
+## 26. v1.0.4 — Audit round-8 fix (15 Dec 2026)
+
+Round-8 REJECT: two HIGH in fix-adjacent positions. SA8-1 stored
+push over a fresh base dangled outside Pos::Owning (index had the
+Owning|ReturnedArg widening, push did not) — same gate now, plus
+unproven-type push declares and honours the leak by stripping
+temporary frees. SA8-2 polymorphic for-store-out emitted a
+declared-leak decision and freed the container anyway — declared
+leaks are now honoured (strip_owned_temps), variable proven types
+beat frozen HIR types at boundaries (VarState.ty), and clone
+codegen gets the proven type. SEC8-1 silent leaks: second-local
+mixed return (ambiguous stored state widens, locals unmoved and
+restored, boundary clone at return), pick literal arguments
+(multi-alias call results clone, fresh argument temporaries
+freed), borrowed result through identity wrapper (clone_result
+fires in ReturnedArg/ReturnedBorrowed too). SA8-3 BorrowingBranch
+literal elements borrow, not move. SA8-4/W1: boundary deep clones
+that change observable aliasing announce a boundary-clone
+decision; borrowed-vs-variable if-values in pure borrowing
+position need no decision (strict compiles). SEC8-2 declared-leak
+reporting: real spans (HIR statement/call spans), deduplicated
+per variable, no NonArray false positives, honest guidance text,
+downgrade check only for ambiguous-ownership. SEC8-3 clone
+downgrade disclosed on every run with a recorded clone policy.
+SA7-3 comment also at the Assign drop_old site. Docs/scripts:
+README Tests body + limits, ROADMAP stage-7/commands, test.sh
+stale GRASS_GRASSC version check, build-termux host-triple path
+(no glob), exact rollback, checked backups.
+Tests first, FAILED at 7554689: audit8_sa1_push_fresh_base,
+audit8_sa2_declared_leak_honored, audit8_sec1_leak_shapes_flat,
+audit8_sa3_borrowing_branch_literal,
+audit8_sa4_w1_announced_clones,
+audit8_sec2_declared_leak_reporting,
+property_ownership_sentinels (expanded to 11 shapes/55 cases),
+TestCloneDowngradeDisclosedOnLaterRuns,
+TestDecisionNotesHonest. 184 tests (166 Rust + 18 Go).

@@ -490,3 +490,49 @@ func TestDanglingPolicySymlinkErrors(t *testing.T) {
 		t.Fatalf("dangling policy symlink silently accepted; stderr:\n%s", stderr)
 	}
 }
+
+// TestCloneDowngradeDisclosedOnLaterRuns — audit SEC8-3: with a
+// recorded clone policy, a later plain run must still disclose
+// that leak actually ran on unproven types.
+func TestCloneDowngradeDisclosedOnLaterRuns(t *testing.T) {
+	grassc := findGrasscForTest(t)
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	src := writeFile(t, dir, "pick.grass",
+		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }\n")
+	writeFile(t, dir, "grass.policy", "ambiguous-ownership = \"clone\"\n")
+	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", src)
+	if code != 0 || stdout != "[5]\n" {
+		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "actually ran") {
+		t.Fatalf("clone downgrade silent on later run:\n%s", stderr)
+	}
+}
+
+// TestDecisionNotesHonest — audit SEC8-2/SA8-4: declared-leak
+// guidance must not claim a policy setting can change it, and a
+// boundary deep clone must be announced.
+func TestDecisionNotesHonest(t *testing.T) {
+	grassc := findGrasscForTest(t)
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	src := writeFile(t, dir, "sa82.grass",
+		"fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); print(r[0]) }\n")
+	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", src)
+	if code != 0 || stdout != "[7]\n" {
+		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
+	}
+	if strings.Contains(stderr, ":0:") || strings.Contains(stderr, "set grass.policy") {
+		t.Fatalf("declared-leak note dishonest or spanless:\n%s", stderr)
+	}
+	src = writeFile(t, dir, "clone.grass",
+		"fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; r := f(m[0], true); print(r) }\n")
+	code, stdout, stderr = runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", src)
+	if code != 0 || stdout != "[1]\n" {
+		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "boundary-clone") {
+		t.Fatalf("boundary clone not announced:\n%s", stderr)
+	}
+}

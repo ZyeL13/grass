@@ -25,6 +25,21 @@ echo "== Go tests (grass CLI) =="
 # it (CARGO_TARGET_DIR redirect used to make them skip silently).
 # A relative CARGO_TARGET_DIR is absolutised (SA7-7); a user-set
 # GRASS_GRASSC is respected, not silently overwritten.
+if [ -n "${GRASS_GRASSC:-}" ]; then
+    # A user-set GRASS_GRASSC is respected, but a stale binary
+    # must not silently stand in for the compiler just built:
+    # its version must match the source tree (audit round 8).
+    case "$GRASS_GRASSC" in
+        /*) ;;
+        *) GRASS_GRASSC="$PWD/$GRASS_GRASSC"; export GRASS_GRASSC ;;
+    esac
+    want_version="$(awk -F'"' '/^version = / { print $2; exit }' compiler/Cargo.toml)"
+    got_version="$("$GRASS_GRASSC" --version 2>/dev/null | awk '{ print $2 }')"
+    if [ "$got_version" != "$want_version" ]; then
+        echo "FAIL: GRASS_GRASSC=$GRASS_GRASSC reports version '${got_version:-unknown}', source is $want_version; refusing to test against a stale grassc" >&2
+        exit 1
+    fi
+fi
 if [ -z "${GRASS_GRASSC:-}" ]; then
     target_dir="${CARGO_TARGET_DIR:-$PWD/compiler/target}"
     case "$target_dir" in

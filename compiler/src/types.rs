@@ -169,6 +169,9 @@ pub enum HirExpr {
         name: String,
         args: Vec<HirExpr>,
         ty: IrType,
+        /// Span of the call, for ownership-decision reporting.
+        line: usize,
+        column: usize,
     },
     /// An array literal `[1, 2, 3]` (v0.5). `ty` is the array type;
     /// lowering/codegen allocate it on the heap.
@@ -241,6 +244,9 @@ pub enum HirStmt {
         /// array must be dropped, not leaked. `free(NULL)` on the
         /// first iteration is a no-op (slots start zeroed).
         drop_old: bool,
+        /// Span, for ownership-decision reporting (audit SEC8-2).
+        line: usize,
+        column: usize,
     },
     /// `x = <expr>` — assigns to a variable declared earlier. The
     /// checker proves the variable exists and is mutable.
@@ -250,6 +256,8 @@ pub enum HirStmt {
         name: String,
         value: HirExpr,
         drop_old: bool,
+        line: usize,
+        column: usize,
     },
     /// `a[i] = <expr>` — assigns to an array element (v0.5). The
     /// checker proves the variable exists, is a mutable array, the
@@ -292,13 +300,15 @@ pub enum HirStmt {
         array: HirExpr,
         elem_ty: IrType,
         body: Vec<HirStmt>,
+        line: usize,
+        column: usize,
     },
     /// `break` (v0.8).
     Break,
     /// `continue` (v0.8).
     Continue,
     /// `return <expr>` (v0.9).
-    Return { value: HirExpr, drops: Vec<String> },
+    Return { value: HirExpr, drops: Vec<String>, line: usize, column: usize },
 }
 
 /// A function body (HIR): a block of statements (`main` only) or one
@@ -908,6 +918,8 @@ impl<'a> Checker<'a> {
                         name: name.clone(),
                         args: hir_args,
                         ty: self.ir_ty(&ret_ty),
+                        line: *line,
+                        column: *column,
                     },
                     ret_ty,
                 ))
@@ -1124,6 +1136,8 @@ impl<'a> Checker<'a> {
                     value: hir_value,
                     mutable: *mutable,
                     drop_old: false,
+                    line: *line,
+                    column: *column,
                 })
             }
             Stmt::Assign { name, value, line, column } => {
@@ -1164,6 +1178,8 @@ impl<'a> Checker<'a> {
                     name: name.clone(),
                     value: hir_value,
                     drop_old: false,
+                    line: *line,
+                    column: *column,
                 })
             }
             Stmt::IndexAssign {
@@ -1347,6 +1363,8 @@ impl<'a> Checker<'a> {
                     array: array_hir,
                     elem_ty,
                     body: body_hir,
+                    line: *line,
+                    column: *column,
                 })
             }
             Stmt::Break { line, column } => {
@@ -1379,7 +1397,7 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("this function returns {} but this 'return' gives {}", rd, vd),
                 )?;
-                Ok(HirStmt::Return { value: hir_value, drops: Vec::new() })
+                Ok(HirStmt::Return { value: hir_value, drops: Vec::new(), line: *line, column: *column })
             }
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;

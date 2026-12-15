@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.3";
+const VERSION: &str = "1.0.4";
 
 fn usage() -> String {
     format!(
@@ -1908,14 +1908,14 @@ mod tests {
     #[test]
     fn property_ownership_sentinels() {
         let mut rng = FuzzRng(0xA0761D6478BD642F);
-        for case in 0..45 {
+        for case in 0..55 {
             let a = 100 + rng.below(800) as i64;
             let b = 100 + rng.below(800) as i64;
             let c = 100 + rng.below(800) as i64;
             // Rotate through aliasing shapes that historically broke:
             // borrowed element + reassign holder, return aliasing
             // call, push under borrower, if-value owned/borrowed.
-            let (src, expected) = match case % 9 {
+            let (src, expected) = match case % 11 {
                 0 => (
                     format!(
                         "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; h := row; h = [{c}]; print(m[0]); print(h) }}"
@@ -1967,9 +1967,23 @@ mod tests {
                     ),
                     format!("[{a}]\n[{c}]\n"),
                 ),
-                _ => (
+                8 => (
                     format!(
                         "fn first(a) => a[0]\nfn main() {{ row := first([[[{a}]]])[0]; e := [{c}]; print(row); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                // Round-8 shapes: stored push over fresh base
+                // (SA8-1), polymorphic for-store-out (SA8-2).
+                9 => (
+                    format!(
+                        "fn id(x) => x\nfn main() {{ r := id(push([[{a}]], [{b}])); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                _ => (
+                    format!(
+                        "fn f(x) {{ b := [[0]]; for e in [[x]] {{ b = e }} return b }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0]); print(e) }}"
                     ),
                     format!("[{a}]\n[{c}]\n"),
                 ),
@@ -2356,6 +2370,141 @@ mod tests {
         let decisions = compile_file_with(&input, &dir.join("prog2"), false, borrow::Mode::Auto,
             borrow::Policy { ambiguous_ownership: Some(borrow::Strategy::Clone) }).expect("compile");
         assert!(decisions.iter().any(|d| d.chosen.as_deref() == Some("clone")), "{decisions:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- audit round 8 (v1.0.4): tests written first, proven
+    // failing at 7554689 before the fix (fail-at-base list is in
+    // the commit message body) ----
+
+    #[test]
+    fn audit8_sa1_push_fresh_base() {
+        for (name, src, expected) in [
+            ("a8-1a", "fn id(x) => x\nfn main() { r := id(push([[1]], [2])); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a8-1b", "fn id(x) => x\nfn f() { return id(push([[1]], [2])) }\nfn main() { r := f(); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a8-1c", "fn id(x) => x\nfn main() { c := [[0]]; c[0] = id(push([[1]], [2]))[0]; e := [777]; print(c[0]); print(e) }", "[1]\n[777]\n"),
+            ("a8-1d", "fn id(x) => x\nfn main() { r := id(if 1 < 2 { push([[1]], [2]) } else { [[3]] }); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            // Controls: stored push (already cloned), print push.
+            ("a8-1e", "fn main() { r := push([[1]], [2]); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a8-1f", "fn main() { print(push([[1]], [2])[0]) }", "[1]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit8_sa2_declared_leak_honored() {
+        for (name, src, expected) in [
+            ("a8-2a", "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            // Control: store-out over a named variable.
+            ("a8-2b", "fn main() { b := [[0]]; for e in [b] { b = e } print(b[0]) }", "[0]\n"),
+            ("a8-2c", "fn main() { b := [0]; for x in [[1], [2]] { b = x } print(b) }", "[2]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit8_sec1_leak_shapes_flat() {
+        // (a) SA7-5 via second local.
+        let (stdout, code) = compile_and_run_capped(
+            "a8-leak-second-local",
+            "fn f(a, c) { x := [3]; b := if c { a } else { x }; return b }\nfn main() { m := [[1]]; i := 0; s := 0; while i < 2000000 { r := f(m[0], false); s = s + r[0]; i = i + 1 } print(s); print(m[0]) }",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("6000000\n[1]\n", 0));
+        // (b) pick with literal arguments: untaken arg ownerless.
+        let (stdout, code) = compile_and_run_capped(
+            "a8-leak-pick-literal",
+            "fn pick(x, y, c) => if c { x } else { y }\nfn main() { i := 0; s := 0; while i < 2000000 { r := pick([7], [8], true); s = s + r[0]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("14000000\n", 0));
+        // (c) borrowed result through identity wrapper.
+        let (stdout, code) = compile_and_run_capped(
+            "a8-leak-id-first",
+            "fn id(x) => x\nfn first(a) => a[0]\nfn main() { i := 0; s := 0; while i < 2000000 { r := id(first([[7]])); s = s + r[0]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("14000000\n", 0));
+        let (stdout, code) = compile_and_run_capped(
+            "a8-leak-len-id-first",
+            "fn id(x) => x\nfn first(a) => a[0]\nfn main() { i := 0; s := 0; while i < 2000000 { s = s + len(id(first([[7]]))); i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("2000000\n", 0));
+    }
+
+    #[test]
+    fn audit8_sa3_borrowing_branch_literal() {
+        for (name, src, expected) in [
+            ("a8-3a", "fn main() { a := [1]; print(len(if 1 < 2 { [a] } else { [[2]] })); print(a) }", "1\n[1]\n"),
+            ("a8-3b", "fn main() { a := [1]; print((if 1 < 2 { [a] } else { [[2]] })[0]); print(a) }", "[1]\n[1]\n"),
+            ("a8-3c", "fn main() { a := [1]; b := [2]; print(len(if 1 > 2 { [a] } else { [b] })); print(a); print(b) }", "1\n[1]\n[2]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit8_sa4_w1_announced_clones() {
+        // SA8-4: mixed param/local return deep-clones; the clone
+        // must be announced as a decision, not silent.
+        let dir = test_dir("a8-sa4");
+        let input = write_source(&dir, "prog.grass",
+            "fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; r := f(m[0], true); r[0] = 99; print(m[0]); print(r) }");
+        let decisions = compile_file(&input, &dir.join("prog"), false).expect("compile");
+        assert!(
+            decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
+            "boundary clone not announced: {decisions:?}"
+        );
+        let (stdout, code) = run_binary(&dir.join("prog"));
+        assert_eq!((stdout.as_str(), code), ("[1]\n[99]\n", 0));
+        // W1: borrowed-vs-variable if in pure borrowing position
+        // needs no decision and compiles under strict.
+        let input = write_source(&dir, "w1.grass",
+            "fn main() { m := [[4]]; x := [5]; print(if 1 < 2 { m[0] } else { x }) }");
+        let decisions = compile_file_with(&input, &dir.join("w1"), false,
+            borrow::Mode::Strict, borrow::Policy::default()).expect("strict compile");
+        assert!(
+            decisions.iter().all(|d| d.kind != "ambiguous-ownership"),
+            "borrowing if-value still ambiguous: {decisions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit8_sec2_declared_leak_reporting() {
+        let dir = test_dir("a8-sec2");
+        // Real span, no duplicates per boundary.
+        let input = write_source(&dir, "dup.grass",
+            "fn f(a) { b := [a][0]; return b }\nfn main() { print(f([7])) }");
+        let decisions = compile_file(&input, &dir.join("dup"), false).expect("compile");
+        let leaks: Vec<_> = decisions.iter().filter(|d| d.kind == "declared-leak").collect();
+        assert!(leaks.len() <= 1, "duplicate declared-leak: {decisions:?}");
+        assert!(leaks.iter().all(|d| d.line > 0 && d.column > 0), "0:0 span: {decisions:?}");
+        // No false positive on a NonArray result.
+        let input = write_source(&dir, "sum.grass",
+            "fn main() { s := 0; for x in [[7]] { s = s + x[0] } print(s) }");
+        let decisions = compile_file(&input, &dir.join("sum"), false).expect("compile");
+        assert!(
+            decisions.iter().all(|d| d.kind != "declared-leak"),
+            "false declared-leak: {decisions:?}"
+        );
+        // SA8-2 shape: declared leak carries a real span.
+        let input = write_source(&dir, "sa82.grass",
+            "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); print(r[0]) }");
+        let decisions = compile_file(&input, &dir.join("sa82"), false).expect("compile");
+        assert!(
+            decisions.iter().filter(|d| d.kind == "declared-leak").all(|d| d.line > 0),
+            "0:0 declared-leak: {decisions:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
