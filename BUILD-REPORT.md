@@ -1292,3 +1292,26 @@ return usage matches `=>`, SEC6-7 explicit missing --policy
 errors, L-F eq diagnostic at the operator, L-G `-(i64::MIN)`,
 docs/test.sh/build-termux.sh staleness (loud skips, CARGO_TARGET_DIR,
 GRASS_GRASSC). 167 tests (153 Rust + 14 Go).
+
+## 25. v1.0.3 — Audit round-7 fix (15 Dec 2026)
+
+Round-7 REJECT: five HIGH in two families — join narrowing
+(SEC7-1 exact-alias union) and temp discipline in borrowing
+position (SEC7-2 if-value, SEC7-3 depth-3/for-store-out, SA7-2
+index base, SA7-4 return container). Fixes: exact_alias_of joins
+by intersection; if branches in borrowing position are not their
+own temporaries (whole if is, freed once; mixed fresh/borrowed is
+the ambiguous-ownership decision); Clone is now a deep clone by
+type depth; stored borrowed-from-temp and mixed param/local
+returns deep-clone at the boundary (move flags stripped so
+originals drop normally — SA7-5 flat); unproven-type leaks are
+declared decisions + README limit, never silent. Medium: dialog
+discloses clone fallback and reports downgrade (SEC7-5). Low:
+test.sh output/relative target/user GRASS_GRASSC, dangling policy
+symlink, nested same-name for, docs, build-termux rollback +
+source-version check + target layout. SA7-3 comment only.
+Tests first: audit7_sec1, audit7_sec2, audit7_sec3,
+audit7_sa4_sa2, audit7_leak_shapes_flat and expanded
+property_ownership_sentinels FAILED at b1d5bf1;
+audit7_missing_round6_tests and audit7_sa5 passed at base
+(controls). 176 tests (160 Rust + 16 Go).

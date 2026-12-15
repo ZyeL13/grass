@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -141,7 +141,10 @@ func runGrassc(input, output, mode, policyPath string) ([]diagnostic, []decision
 		return []diagnostic{{File: input, Message: err.Error()}}, nil
 	}
 	args := []string{"compile", input, "-o", output, "--diagnostics-json", "--mode", mode}
-	if _, err := os.Stat(policyPath); err == nil {
+	// Lstat, not Stat: a dangling grass.policy symlink must reach
+	// grassc and error there, not silently mean "no policy"
+	// (audit SA7-8).
+	if _, err := os.Lstat(policyPath); err == nil {
 		args = append(args, "--policy", policyPath)
 	}
 	cmd := exec.Command(grassc, args...)
@@ -190,13 +193,16 @@ func parseModeFlags(args []string) ([]string, string, bool) {
 // trade-off and records the answer in grass.policy. Returns false
 // when no answer could be read (EOF): the caller then compiles
 // with the safe default for this run only, recording nothing.
-func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
+func askAmbiguousOwnership(input string, d decision, policyPath string) (bool, string) {
 	fmt.Fprintf(os.Stderr, "grass: We found an ownership trade-off at %s:%d.\n", input, d.Line)
 	fmt.Fprintln(os.Stderr, "This 'if' value is owned on one branch and borrowed on the other.")
 	fmt.Fprintln(os.Stderr, "How should we handle this?")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "[1] Flexible")
-	fmt.Fprintln(os.Stderr, "    Copy the borrowed branch. The result is fully owned.")
+	fmt.Fprintln(os.Stderr, "    Copy the borrowed branch when its type is proven; the")
+	fmt.Fprintln(os.Stderr, "    result is then fully owned. When the type is not proven")
+	fmt.Fprintln(os.Stderr, "    (polymorphic code), this falls back to Lightweight and")
+	fmt.Fprintln(os.Stderr, "    the compiler reports the strategy that actually ran.")
 	fmt.Fprintln(os.Stderr, "    Costs a copy each time this runs.")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "[2] Lightweight")
@@ -211,7 +217,7 @@ func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
 	line, err := reader.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
 		fmt.Fprintln(os.Stderr, "grass: no answer read; using Lightweight for this run only.")
-		return false
+		return false, ""
 	}
 	var strategy string
 	switch strings.TrimSpace(line) {
@@ -223,7 +229,7 @@ func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
 		strategy = "reject"
 	default:
 		fmt.Fprintf(os.Stderr, "grass: %q is not 1, 2 or 3; using Lightweight for this run only.\n", strings.TrimSpace(line))
-		return false
+		return false, ""
 	}
 	// Record the answer as project policy, replacing any old value.
 	var kept []string
@@ -240,10 +246,10 @@ func askAmbiguousOwnership(input string, d decision, policyPath string) bool {
 	kept = append(kept, fmt.Sprintf("ambiguous-ownership = %q", strategy))
 	if err := os.WriteFile(policyPath, []byte(strings.Join(kept, "\n")+"\n"), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "grass: could not write %s: %v\n", policyPath, err)
-		return false
+		return false, ""
 	}
 	fmt.Fprintf(os.Stderr, "grass: recorded ambiguous-ownership = %q in %s\n", strategy, policyPath)
-	return true
+	return true, strategy
 }
 
 // printDiagnostics renders diagnostics the way a human reads them,
@@ -400,6 +406,7 @@ func cmdFmt(args []string) int {
 // code after their defers have run.
 func compile(input, output, mode string) bool {
 	policyPath := filepath.Join(filepath.Dir(input), "grass.policy")
+	answer := ""
 	for attempt := 0; attempt < 2; attempt++ {
 		diags, decisions := runGrassc(input, output, mode, policyPath)
 		if diags != nil {
@@ -419,8 +426,9 @@ func compile(input, output, mode string) bool {
 			if d.Chosen == nil {
 				undecided = true
 				if mode == "interactive" && attempt == 0 {
-					if askAmbiguousOwnership(input, d, policyPath) {
+					if ok, strategy := askAmbiguousOwnership(input, d, policyPath); ok {
 						answered = true
+						answer = strategy
 						break // recompile with the recorded policy
 					}
 					// No answer (EOF/invalid): attempt 0 already
@@ -428,6 +436,12 @@ func compile(input, output, mode string) bool {
 					// a second identical time (audit L-H).
 					return true
 				}
+			} else if attempt == 1 && answer != "" && d.Chosen != nil && *d.Chosen != answer {
+				// SEC7-5: the recorded strategy could not run
+				// (unproven type); say what actually ran.
+				fmt.Fprintf(os.Stderr,
+					"grass: %s:%d: %s — recorded %q, but the type is not proven here, so %q actually ran (safe; may leak).\n",
+					input, d.Line, d.Kind, answer, *d.Chosen)
 			} else if d.Source == "auto" {
 				fmt.Fprintf(os.Stderr,
 					"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe). Run with --interactive to choose, or set grass.policy.\n",

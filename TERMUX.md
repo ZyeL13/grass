@@ -74,7 +74,7 @@ grass check examples/hello.grass
 grass version
 ```
 
-`grass new` does not exist yet in v0 — write the `.grass` file by
+`grass new` does not exist yet — write the `.grass` file by
 hand for now (see `examples/hello.grass`).
 
 ## 5. If it fails — what to paste back
@@ -94,7 +94,7 @@ Common failures:
 | Linker error mentioning `cc` | No C compiler | `pkg install clang` (normally already present via the rust package) |
 | `grass: could not find 'grassc'` | Binaries not installed side by side | Re-run the script; or `GRASS_GRASSC=$PREFIX/bin/grassc grass run ...` |
 
-## What v0 does NOT need on the phone
+## What Grass does NOT need on the phone
 
 No Docker, no root, no laptop, no LLVM install beyond what `pkg
 install rust` already pulled in, no network at compile time (cargo

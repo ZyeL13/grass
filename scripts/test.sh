@@ -23,10 +23,26 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release --manifest-path 
 echo "== Go tests (grass CLI) =="
 # Point the Go tests at the grassc just built, wherever cargo put
 # it (CARGO_TARGET_DIR redirect used to make them skip silently).
-GRASS_GRASSC="${CARGO_TARGET_DIR:-$PWD/compiler/target}/release/grassc"
-export GRASS_GRASSC
+# A relative CARGO_TARGET_DIR is absolutised (SA7-7); a user-set
+# GRASS_GRASSC is respected, not silently overwritten.
+if [ -z "${GRASS_GRASSC:-}" ]; then
+    target_dir="${CARGO_TARGET_DIR:-$PWD/compiler/target}"
+    case "$target_dir" in
+        /*) ;;
+        *) target_dir="$PWD/$target_dir" ;;
+    esac
+    GRASS_GRASSC="$target_dir/release/grassc"
+    export GRASS_GRASSC
+fi
+set +e
 go_out="$(cd cmd/grass && go vet ./... && go test -count=1 -v ./...)"
+go_code=$?
+set -e
 echo "$go_out"
+if [ "$go_code" -ne 0 ]; then
+    echo "FAIL: Go tests failed (exit $go_code); output above" >&2
+    exit "$go_code"
+fi
 if echo "$go_out" | grep -q -- "--- SKIP"; then
     echo "FAIL: Go tests skipped (see above); not all tests ran" >&2
     exit 1

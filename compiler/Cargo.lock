@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "grassc"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

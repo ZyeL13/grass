@@ -77,12 +77,33 @@ echo
 echo "[03/04] INSTALL"
 mkdir -p "$BIN_DIR" || fail "INSTALL" "Termux binaries ................" \
     "Could not create $BIN_DIR."
-cp "${CARGO_TARGET_DIR:-compiler/target}/release/grassc" "$BIN_DIR/grassc" || \
+# Locate the built grassc: plain release, CARGO_TARGET_DIR, or a
+# --target triple layout (target/<triple>/release).
+grassc_src=""
+for cand in "${CARGO_TARGET_DIR:-compiler/target}/release/grassc" \
+            compiler/target/*/release/grassc; do
+    if [ -x "$cand" ]; then grassc_src="$cand"; break; fi
+done
+[ -n "$grassc_src" ] || fail "INSTALL" "Termux binaries ................" \
+    "Built grassc not found under compiler/target."
+# Install via temp names + rename, with rollback: a partial
+# install must never leave a mismatched pair behind.
+cp "$grassc_src" "$BIN_DIR/.grassc.new" || \
     fail "INSTALL" "Termux binaries ................" \
     "Could not install grassc to $BIN_DIR/grassc."
-cp cmd/grass/grass "$BIN_DIR/grass" || \
+cp cmd/grass/grass "$BIN_DIR/.grass.new" || \
     fail "INSTALL" "Termux binaries ................" \
     "Could not install grass to $BIN_DIR/grass."
+[ -e "$BIN_DIR/grassc" ] && cp "$BIN_DIR/grassc" "$BIN_DIR/.grassc.bak"
+[ -e "$BIN_DIR/grass" ] && cp "$BIN_DIR/grass" "$BIN_DIR/.grass.bak"
+if ! mv "$BIN_DIR/.grassc.new" "$BIN_DIR/grassc" || \
+   ! mv "$BIN_DIR/.grass.new" "$BIN_DIR/grass"; then
+    [ -e "$BIN_DIR/.grassc.bak" ] && mv "$BIN_DIR/.grassc.bak" "$BIN_DIR/grassc"
+    [ -e "$BIN_DIR/.grass.bak" ] && mv "$BIN_DIR/.grass.bak" "$BIN_DIR/grass"
+    fail "INSTALL" "Termux binaries ................" \
+        "Install failed; previous binaries restored."
+fi
+rm -f "$BIN_DIR/.grassc.bak" "$BIN_DIR/.grass.bak"
 if [ -x "$BIN_DIR/grass" ] && [ -x "$BIN_DIR/grassc" ]; then
     status "Termux binaries ................" "PASS"
 else
@@ -97,11 +118,15 @@ version_out="$(env -u GRASS_GRASSC "$BIN_DIR/grass" version)" || \
     "'grass version' failed to run."
 grass_version="$(printf '%s\n' "$version_out" | awk '$1 == "grass" { print $2 }')"
 grassc_version="$(printf '%s\n' "$version_out" | awk '$1 == "grassc" { print $2 }')"
-if [ -n "$grass_version" ] && [ "$grass_version" = "$grassc_version" ]; then
+# Equality alone lets a stale pair pass: the detected version must
+# also match the source tree being built.
+source_version="$(awk -F'"' '/^version = / { print $2; exit }' compiler/Cargo.toml)"
+if [ -n "$grass_version" ] && [ "$grass_version" = "$grassc_version" ] && \
+   [ "$grass_version" = "$source_version" ]; then
     status "Version consistency ..........." "PASS"
 else
     fail "VERIFY" "Version consistency ..........." \
-        "Version mismatch: grass reports '${grass_version:-unknown}', grassc reports '${grassc_version:-unknown}'."
+        "Version mismatch: grass reports '${grass_version:-unknown}', grassc reports '${grassc_version:-unknown}', source is '${source_version:-unknown}'."
 fi
 
 smoke_out="$(env -u GRASS_GRASSC "$BIN_DIR/grass" run examples/hello.grass)" || \

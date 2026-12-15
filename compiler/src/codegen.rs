@@ -112,6 +112,72 @@ struct Emitter {
 }
 
 impl Emitter {
+
+    /// Deep-clone an array block: copy the block, then recursively
+    /// clone every element that is itself an array (type depth is
+    /// finite, so the recursion is in the compiler, the loop is in
+    /// the generated code).
+    fn emit_deep_clone(&mut self, builder: &mut FunctionBuilder, src: Value, ty: &IrType) -> Value {
+        let len = builder.ins().load(types::I64, MemFlagsData::new(), src, 0);
+        let words = builder.ins().iadd_imm_s(len, 1);
+        let size = builder.ins().imul_imm_s(words, 8);
+        let call = builder
+            .ins()
+            .call(self.malloc_ref.expect("malloc declared"), &[size]);
+        let dst = builder.inst_results(call)[0];
+        let null = builder.ins().icmp_imm_s(IntCC::Equal, dst, 0);
+        let oom_block = builder.create_block();
+        let ok_block = builder.create_block();
+        builder.ins().brif(null, oom_block, &[], ok_block, &[]);
+        builder.switch_to_block(oom_block);
+        builder.seal_block(oom_block);
+        builder
+            .ins()
+            .call(self.oom_ref.expect("oom helper declared"), &[]);
+        builder.ins().jump(ok_block, &[]);
+        builder.switch_to_block(ok_block);
+        builder.seal_block(ok_block);
+        builder.ins().call(
+            self.memcpy_ref.expect("memcpy declared"),
+            &[dst, src, size],
+        );
+        if let IrType::Array(elem) = ty {
+            if matches!(&**elem, IrType::Array(_)) {
+                // for i in 1..=len: dst[i] = deep_clone(dst[i])
+                let header = builder.create_block();
+                builder.append_block_param(header, types::I64);
+                let body = builder.create_block();
+                builder.append_block_param(body, types::I64);
+                let exit = builder.create_block();
+                let one = builder.ins().iconst(types::I64, 1);
+                builder.ins().jump(header, &[BlockArg::Value(one)]);
+                builder.switch_to_block(header);
+                let i = builder.block_params(header)[0];
+                let cond = builder.ins().icmp(IntCC::SignedLessThanOrEqual, i, len);
+                builder.ins().brif(cond, body, &[BlockArg::Value(i)], exit, &[]);
+                builder.switch_to_block(body);
+                let i = builder.block_params(body)[0];
+                let offset = builder.ins().imul_imm_s(i, 8);
+                let addr = builder.ins().iadd(dst, offset);
+                let elem_ptr = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                let cloned = self.emit_deep_clone(builder, elem_ptr, elem);
+                // dst/addr may be in earlier blocks; values dominate
+                // the body, so re-deriving addr is unnecessary but
+                // the store must use the body's i.
+                let offset = builder.ins().imul_imm_s(i, 8);
+                let addr = builder.ins().iadd(dst, offset);
+                builder.ins().store(MemFlagsData::new(), cloned, addr, 0);
+                let next = builder.ins().iadd_imm_s(i, 1);
+                builder.ins().jump(header, &[BlockArg::Value(next)]);
+                builder.seal_block(header);
+                builder.seal_block(body);
+                builder.switch_to_block(exit);
+                builder.seal_block(exit);
+            }
+        }
+        dst
+    }
+
     /// Emit one value. Always returns an i64: integers as-is, booleans
     /// as 0/1 (comparisons are converted with `bint`), strings as a
     /// pointer to their data object.
@@ -281,33 +347,12 @@ impl Emitter {
                 }
                 ptr
             }
-            IrExpr::Clone(inner, _) => {
-                // Shallow copy of the whole block: [length, elems...].
+            IrExpr::Clone(inner, ty) => {
+                // Deep copy (audit SEC7-3): a shallow block copy at
+                // depth >= 3 still points into temporaries that
+                // die at statement end. Clone recursively by type.
                 let src = self.emit_expr(builder, module, inner);
-                let len = builder.ins().load(types::I64, MemFlagsData::new(), src, 0);
-                let words = builder.ins().iadd_imm_s(len, 1);
-                let size = builder.ins().imul_imm_s(words, 8);
-                let call = builder
-                    .ins()
-                    .call(self.malloc_ref.expect("malloc declared"), &[size]);
-                let dst = builder.inst_results(call)[0];
-                let null = builder.ins().icmp_imm_s(IntCC::Equal, dst, 0);
-                let oom_block = builder.create_block();
-                let ok_block = builder.create_block();
-                builder.ins().brif(null, oom_block, &[], ok_block, &[]);
-                builder.switch_to_block(oom_block);
-                builder.seal_block(oom_block);
-                builder
-                    .ins()
-                    .call(self.oom_ref.expect("oom helper declared"), &[]);
-                builder.ins().jump(ok_block, &[]);
-                builder.switch_to_block(ok_block);
-                builder.seal_block(ok_block);
-                builder.ins().call(
-                    self.memcpy_ref.expect("memcpy declared"),
-                    &[dst, src, size],
-                );
-                dst
+                self.emit_deep_clone(builder, src, ty)
             }
             IrExpr::Push { array, value, .. } => {
                 // Grown copy: malloc one word more, memcpy the old

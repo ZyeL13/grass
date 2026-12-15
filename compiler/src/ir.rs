@@ -565,7 +565,9 @@ impl Lower {
                 out.push(IrInstr::Decl { slot: first_slot, ty: IrType::Int });
                 out.push(IrInstr::Store { slot: first_slot, value: IrExpr::Int(1) });
                 let var_slot = self.alloc_slot();
-                self.env.insert(var.clone(), var_slot);
+                // Nested same-name `for` (audit L-A): restore the
+                // outer loop variable's slot after this loop.
+                let shadowed_slot = self.env.insert(var.clone(), var_slot);
                 out.push(IrInstr::Decl { slot: var_slot, ty: elem_ty.clone() });
                 let cond_instrs = vec![IrInstr::If {
                     cond: IrExpr::Bin {
@@ -609,6 +611,14 @@ impl Lower {
                     self.lower_stmt(stmt, &mut body_out);
                 }
                 out.push(IrInstr::While { cond_instrs, cond, body: body_out });
+                match shadowed_slot {
+                    Some(slot) => {
+                        self.env.insert(var.clone(), slot);
+                    }
+                    None => {
+                        self.env.remove(var);
+                    }
+                }
             }
             HirStmt::Drop { name } => {
                 let slot = *self

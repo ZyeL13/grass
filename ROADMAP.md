@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.2), supaya jelas mana yang
+dengan status jujur per versi terakhir (v1.0.3), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,10 +28,10 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 13 Des 2026 (v0.8 collections QoL selesai di repo;
-phone jalan 0.7.0 sejak 13 Des 17:57 WIB, pull v0.8 menunggu zyel.
-Jalur ke v1.0.0 disetujui zyel 13 Des 18:02 WIB: v0.8 QoL →
-v0.9 fungsi blok+return → v0.10 diagnostik+fmt → v1.0.0 stabilisasi):
+Status per 15 Des 2026: v1.0.3 (audit round 7 fix). Jalur
+v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.3 adalah fix audit
+round 5–7 (ownership provenance/join/temp discipline), test-first,
+tanpa fitur baru — fondasi dibuktikan dulu, fitur 1.x parkir.
 
 | # | Tahap | Status |
 |---|-------|--------|

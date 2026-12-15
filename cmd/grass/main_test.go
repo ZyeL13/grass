@@ -444,3 +444,49 @@ func TestFormatGrass(t *testing.T) {
 		t.Errorf("formatGrass strings = %q, want %q", got, want2)
 	}
 }
+
+// TestInteractiveDialogHonestAboutCloneFallback — audit SEC7-5:
+// choosing Flexible on polymorphic code records clone, but leak
+// actually runs; the dialog must not promise a copy, and the
+// downgrade must be reported after the recompile.
+func TestInteractiveDialogHonestAboutCloneFallback(t *testing.T) {
+	grassc := findGrasscForTest(t)
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	src := writeFile(t, dir, "pick.grass",
+		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }\n")
+	cmd := exec.Command(bin, "run", "--interactive", src)
+	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+grassc)
+	cmd.Stdin = strings.NewReader("1\n")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("grass run --interactive: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if stdout.String() != "[5]\n" {
+		t.Fatalf("stdout = %q, want [5]", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "falls back to Lightweight") {
+		t.Fatalf("dialog does not disclose fallback:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "actually ran") {
+		t.Fatalf("downgrade not reported:\n%s", stderr.String())
+	}
+}
+
+// TestDanglingPolicySymlinkErrors — audit SA7-8: a dangling
+// grass.policy symlink is an error, not silently "no policy".
+func TestDanglingPolicySymlinkErrors(t *testing.T) {
+	grassc := findGrasscForTest(t)
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	src := writeFile(t, dir, "hello.grass", helloSource)
+	if err := os.Symlink(filepath.Join(dir, "nope"), filepath.Join(dir, "grass.policy")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	code, _, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "check", src)
+	if code == 0 {
+		t.Fatalf("dangling policy symlink silently accepted; stderr:\n%s", stderr)
+	}
+}

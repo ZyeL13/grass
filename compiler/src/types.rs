@@ -387,6 +387,8 @@ struct Checker<'a> {
     eq_vars_by_fn: HashMap<String, Vec<(usize, String, usize, usize)>>,
     current_fn: Option<String>,
     loop_depth: usize,
+    /// Enclosing `for` variables, for nested same-name loops (L-A).
+    for_vars: Vec<String>,
     /// Return type of the block function being checked (v0.9).
     current_ret: Option<Ty>,
 }
@@ -402,6 +404,7 @@ impl<'a> Checker<'a> {
             eq_vars_by_fn: HashMap::new(),
             current_fn: None,
             loop_depth: 0,
+            for_vars: Vec::new(),
             current_ret: None,
         }
     }
@@ -1294,13 +1297,20 @@ impl<'a> Checker<'a> {
                 })
             }
             Stmt::For { var, array, body, line, column } => {
-                if self.env.contains_key(var) {
+                // Nested same-name `for` shadows the outer loop
+                // variable (audit L-A); any other redeclaration is
+                // still an error.
+                let shadowed = if self.for_vars.contains(var) {
+                    self.env.get(var).cloned()
+                } else if self.env.contains_key(var) {
                     return Err(self.err(
                         *line,
                         *column,
                         format!("'{}' is already declared (the 'for' variable needs a fresh name)", var),
                     ));
-                }
+                } else {
+                    None
+                };
                 let (array_hir, array_ty) = self.check_expr(array)?;
                 let elem = self.fresh_var();
                 let ad = self.describe(&array_ty);
@@ -1312,15 +1322,25 @@ impl<'a> Checker<'a> {
                     format!("'for' needs an array to walk (found {})", ad),
                 )?;
                 self.env.insert(var.clone(), (elem.clone(), false));
+                self.for_vars.push(var.clone());
                 self.loop_depth += 1;
                 let mut body_hir = Vec::new();
                 for s in body {
                     body_hir.push(self.check_stmt(s)?);
                 }
                 self.loop_depth -= 1;
+                self.for_vars.pop();
                 // Loop variable is scoped to the loop (audit L-A):
-                // the name is free again afterwards.
-                self.env.remove(var);
+                // the name is free again afterwards, or the outer
+                // loop variable is restored when shadowed.
+                match shadowed {
+                    Some(old) => {
+                        self.env.insert(var.clone(), old);
+                    }
+                    None => {
+                        self.env.remove(var);
+                    }
+                }
                 let elem_ty = self.ir_ty(&self.resolve(&elem));
                 Ok(HirStmt::For {
                     var: var.clone(),

@@ -1,4 +1,4 @@
-# Grass v1.0.2 — Memory safe. Developer sane. Touch grass.
+# Grass v1.0.3 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -102,7 +102,7 @@ fn main() {
 ```
 
 v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (167 automated tests), and known limits are
+what exists is tested (176 automated tests), and known limits are
 leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
 is a whole program in the language. 1.x candidates: RC fallback,
 maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
@@ -179,7 +179,11 @@ limits (each with a diagnostic, never a silent miscompile): no
 string or array comparison, no string indexing, no chained
 comparisons (`a < b < c`), no type annotations, division or
 remainder by zero traps at runtime, integer overflow wraps
-silently, nested array elements are not freed yet. Type and
+silently, nested array elements are not freed yet (only the outer block;
+borrowed-element safety depends on this), and a value borrowed
+from a fresh temporary whose type is not proven concrete leaks
+its container — declared as a `declared-leak` decision, never
+silent (audit SEC7-4). Type and
 ownership errors point at the exact line *and* column; the message
 always names the variable or operator involved.
 
@@ -191,7 +195,7 @@ Programmer
     |  hello.grass (Python-inspired syntax)
     v
 GO  ·  grass CLI            cmd/grass/        (Go 1.27)
-    |  run / build / check / version
+    |  run / build / check / fmt / version
     |  finds grassc, renders diagnostics, runs the binary
     |  invokes grassc as a subprocess:
     |    grassc compile <file> -o <out> --diagnostics-json
@@ -376,7 +380,7 @@ grass/
 ./scripts/test.sh
 ```
 
-167 automated tests (153 Rust + 14 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+176 automated tests (160 Rust + 16 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -429,5 +433,6 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§16 for the audit
-follow-up and the v0.2–v0.7 build records.
+come back silently. See `BUILD-REPORT.md` §8–§25 for the audit
+follow-up and the v0.2–v1.0.3 build records, including the
+round 4–7 ownership audits (each REJECT fixed test-first).

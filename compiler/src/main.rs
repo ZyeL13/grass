@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.2";
+const VERSION: &str = "1.0.3";
 
 fn usage() -> String {
     format!(
@@ -1908,14 +1908,14 @@ mod tests {
     #[test]
     fn property_ownership_sentinels() {
         let mut rng = FuzzRng(0xA0761D6478BD642F);
-        for case in 0..40 {
+        for case in 0..45 {
             let a = 100 + rng.below(800) as i64;
             let b = 100 + rng.below(800) as i64;
             let c = 100 + rng.below(800) as i64;
             // Rotate through aliasing shapes that historically broke:
             // borrowed element + reassign holder, return aliasing
             // call, push under borrower, if-value owned/borrowed.
-            let (src, expected) = match case % 4 {
+            let (src, expected) = match case % 9 {
                 0 => (
                     format!(
                         "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; h := row; h = [{c}]; print(m[0]); print(h) }}"
@@ -1934,11 +1934,44 @@ mod tests {
                     ),
                     format!("[{a}]\n[{c}]\n3\n"),
                 ),
-                _ => (
+                3 => (
                     format!(
                         "fn main() {{ m := [[{a}], [{b}]]; x := [{c}]; h := if 1 > 2 {{ x }} else {{ m[0] }}; h = [{b}]; print(m[0]); print(h) }}"
                     ),
                     format!("[{a}]\n[{b}]\n"),
+                ),
+                // Round-7 shapes (brief §0): join exact/element,
+                // if-value borrowing, depth-3, for-store-out,
+                // return container, index base call.
+                4 => (
+                    format!(
+                        "fn f(a, m, c) {{ b := a; if c {{ b = m[0] }} return b }}\nfn main() {{ mm := [[{a}], [{b}]]; r := f([{c}], mm, true); r = [{b}]; e := [{c}]; print(mm[0]); print(e); print(r) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n[{b}]\n"),
+                ),
+                5 => (
+                    format!(
+                        "fn main() {{ print(if 1 < 2 {{ [{a}] }} else {{ [{b}] }}); print(len(if 1 < 2 {{ [{a}] }} else {{ [{b}] }})) }}"
+                    ),
+                    format!("[{a}]\n1\n"),
+                ),
+                6 => (
+                    format!(
+                        "fn main() {{ row := [[[{a}]]][0]; print(row[0]); b := [{c}]; for x in [[{a}], [{b}]] {{ b = x }} print(b) }}"
+                    ),
+                    format!("[{a}]\n[{b}]\n"),
+                ),
+                7 => (
+                    format!(
+                        "fn id(x) => x\nfn f() {{ x := [{a}]; return [id(x)] }}\nfn main() {{ r := f(); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                _ => (
+                    format!(
+                        "fn first(a) => a[0]\nfn main() {{ row := first([[[{a}]]])[0]; e := [{c}]; print(row); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
                 ),
             };
             let (stdout, code) = compile_and_run(&format!("prop-own-{case}"), &src);
@@ -2182,5 +2215,147 @@ mod tests {
         );
         assert_eq!(code, 0, "stdout: {stdout}");
         assert_eq!(stdout, "4000000\n");
+    }
+
+    // ---- audit round 7 (v1.0.3): tests written first, proven
+    // failing at b1d5bf1 before the fix (see commit message) ----
+
+    #[test]
+    fn audit7_sec1_exact_alias_join() {
+        for (name, src, expected) in [
+            ("a7-1a", "fn f(a, m, c) { b := a; if c { b = m[0] } return b }\nfn main() { mm := [[1], [2]]; r := f([9], mm, true); r = [8]; e := [777]; print(mm[0]); print(e); print(r) }", "[1]\n[777]\n[8]\n"),
+            ("a7-1b", "fn f(a, m, c) { b := m[0]; if c { b = a } return b }\nfn main() { mm := [[1], [2]]; r := f([9], mm, false); r = [8]; e := [777]; print(mm[0]); print(e); print(r) }", "[1]\n[777]\n[8]\n"),
+            ("a7-1c", "fn f(a, m, c) { b := [0]; if c { b = a } else { b = m[0] } return b }\nfn main() { mm := [[1], [2]]; r := f([9], mm, false); r = [8]; e := [777]; print(mm[0]); print(e); print(r) }", "[1]\n[777]\n[8]\n"),
+            ("a7-1d", "fn f(a, m) { b := a; i := 0; while i < 1 { b = m[0]; i = i + 1 } return b }\nfn main() { mm := [[1], [2]]; r := f([9], mm); r = [8]; e := [777]; print(mm[0]); print(e); print(r) }", "[1]\n[777]\n[8]\n"),
+            ("a7-1e", "fn f(a, m) { b := a; for x in m { b = x } return b }\nfn main() { mm := [[1], [2]]; r := f([9], mm); r = [8]; e := [777]; print(mm[1]); print(e); print(r) }", "[2]\n[777]\n[8]\n"),
+            ("a7-1f", "fn id(x) => x\nfn f(a, m, c) { b := a; if c { b = m[0] } d := b; return id(d) }\nfn main() { mm := [[1], [2]]; r := f([9], mm, true); r = [8]; e := [777]; print(mm[0]); print(e); print(r) }", "[1]\n[777]\n[8]\n"),
+            // Controls: exact+fresh, exact+local, two exact params,
+            // direct return-if (already sound).
+            ("a7-1g", "fn f(a, c) { b := a; if c { b = [5] } return b }\nfn main() { r := f([9], false); print(r); r = [8]; print(r) }", "[9]\n[8]\n"),
+            ("a7-1h", "fn f(a, d, c) { b := a; if c { b = d } return b }\nfn main() { r := f([9], [7], true); print(r) }", "[7]\n"),
+            ("a7-1i", "fn f(a, m, c) { return if c { a } else { m[0] } }\nfn main() { mm := [[1], [2]]; r := f([9], mm, false); r = [8]; print(mm[0]); print(r) }", "[1]\n[8]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit7_sec2_if_value_borrowing() {
+        for (name, src, expected) in [
+            ("a7-2a", "fn main() { print(if 1 < 2 { [1] } else { [2] }) }", "[1]\n"),
+            ("a7-2b", "fn main() { print(len(if 1 < 2 { [7] } else { [8] })) }", "1\n"),
+            ("a7-2c", "fn main() { a := [3]; print(if 1 < 2 { [1] } else { a }); print(a) }", "[1]\n[3]\n"),
+            ("a7-2d", "fn main() { m := [[4]]; print(if 1 > 2 { [1] } else { m[0] }); print(m[0]) }", "[4]\n[4]\n"),
+            ("a7-2e", "fn show(x) => len(x)\nfn main() { print(show(if 1 < 2 { [1, 2] } else { [3] })) }", "2\n"),
+            ("a7-2f", "fn main() { print([if 1 < 2 { [5] } else { [6] }, [777]][0]) }", "[5]\n"),
+            ("a7-2g", "fn main() { print(push(if 1 < 2 { [1] } else { [2] }, 9)) }", "[1, 9]\n"),
+            ("a7-2h", "fn main() { for x in if 1 < 2 { [[1]] } else { [[2]] } { print(x) } }", "[1]\n"),
+            ("a7-2i", "fn main() { print((if 1 < 2 { [[1]] } else { [[2]] })[0]) }", "[1]\n"),
+            ("a7-2j", "fn main() { b := if 1 < 2 { [7] } else { [8] }; print(b) }", "[7]\n"),
+            ("a7-2k", "fn id(x) => x\nfn main() { print(id(if 1 < 2 { [7] } else { [8] })) }", "[7]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit7_sec3_depth3_and_store_out() {
+        for (name, src, expected) in [
+            ("a7-3a", "fn main() { row := [[[1]]][0]; print(row[0]) }", "[1]\n"),
+            ("a7-3b", "fn main() { row := [[[1]]][0][0]; print(row) }", "[1]\n"),
+            ("a7-3c", "fn main() { b := [0]; for x in [[1], [2]] { b = x } print(b) }", "[2]\n"),
+            ("a7-3d", "fn id(x) => x\nfn main() { row := id([[[1]]])[0]; print(row[0]) }", "[1]\n"),
+            ("a7-3e", "fn main() { c := [[[1]]]; print(c[0][0]) }", "[1]\n"),
+            ("a7-3f", "fn main() { print([[[1]]][0][0]) }", "[1]\n"),
+            ("a7-3g", "fn main() { row := [[1], [2]][0]; print(row) }", "[1]\n"),
+            ("a7-3h", "fn main() { b := [0]; m := [[1], [2]]; for x in m { b = x } print(b); print(m[1]) }", "[2]\n[2]\n"),
+            ("a7-3i", "fn main() { c := [[0]]; for x in [[1], [2]] { c[0] = x } print(c[0]) }", "[2]\n"),
+            ("a7-3j", "fn main() { row := [[[[1]]]][0]; print(row[0][0]) }", "[1]\n"),
+            ("a7-3k", "fn main() { for x in [[1], [2]] { for x in [[3]] { print(x) } print(x) } }", "[3]\n[1]\n[3]\n[2]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit7_sa4_sa2_return_container_and_index_base() {
+        for (name, src, expected) in [
+            ("a7-4a", "fn id(x) => x\nfn f() { x := [1]; return [id(x)] }\nfn main() { r := f(); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a7-4b", "fn id(x) => x\nfn f() { x := [1]; return push([], id(x)) }\nfn main() { r := f(); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a7-4c", "fn id(x) => x\nfn wrap(x) => [x]\nfn f() { x := [1]; return wrap(id(x)) }\nfn main() { r := f(); e := [777]; print(r[0]); print(e) }", "[1]\n[777]\n"),
+            ("a7-4d", "fn first(a) => a[0]\nfn main() { row := first([[[7]]])[0]; e := [777]; print(row); print(e) }", "[7]\n[777]\n"),
+            ("a7-4f", "fn id(x) => x\nfn f() { x := [1]; return [[id(x)]] }\nfn main() { r := f(); e := [777]; print(r[0][0]); print(e) }", "[1]\n[777]\n"),
+            ("a7-4e", "fn id(x) => x\nfn f(c) { x := [1]; return if c { [id(x)] } else { [[9]] } }\nfn main() { r := f(true); e := [777]; print(r[0]); print(e); r2 := f(false); print(r2[0]) }", "[1]\n[777]\n[9]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(stdout, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn audit7_leak_shapes_flat() {
+        // SEC7-4: first([[7]]) in a loop must not leak per call.
+        let (stdout, code) = compile_and_run_capped(
+            "a7-leak-first",
+            "fn first(a) => a[0]\nfn main() { i := 0; s := 0; while i < 2000000 { r := first([[7]]); s = s + r[0]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "14000000\n");
+        // SA7-5: mixed param/local return must not leak per call.
+        let (stdout, code) = compile_and_run_capped(
+            "a7-leak-mixed",
+            "fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; i := 0; s := 0; while i < 2000000 { r := f(m[0], false); s = s + r[0]; i = i + 1 } print(s); print(m[0]) }",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "6000000\n[1]\n");
+        // SA-4 id/mixed forms (brief §0 missing tests).
+        let (stdout, code) = compile_and_run_capped(
+            "a7-leak-sa4id",
+            "fn id(x) => x\nfn f(c) { x := [1]; return if c { id(x) } else { [9] } }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(i % 2 == 0); s = s + r[0]; i = i + 1 } print(s) }",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "10000000\n");
+    }
+
+    #[test]
+    fn audit7_missing_round6_tests() {
+        // pick with literal arguments (SEC6-4), auto and clone.
+        let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])); print(pick(false, [5], [[7]])) }";
+        let (stdout, code) = compile_and_run("a7-pick-lit", src);
+        assert_eq!((stdout.as_str(), code), ("[5]\n[7]\n", 0));
+        let (stdout, code) = compile_and_run_policy("a7-pick-lit-clone", src, borrow::Strategy::Clone);
+        assert_eq!((stdout.as_str(), code), ("[5]\n[7]\n", 0));
+        // mixed id form of SEC6-2.
+        let (stdout, code) = compile_and_run(
+            "a7-sec62-id",
+            "fn id(x) => x\nfn f(a, c) { x := [3]; return if c { id(a) } else { x } }\nfn main() { m := [[1], [2]]; r := f(m[0], true); r = [9]; print(m[0]) }",
+        );
+        assert_eq!((stdout.as_str(), code), ("[1]\n", 0));
+    }
+
+    #[test]
+    fn audit7_sa5_decision_reports_actual_strategy() {
+        // Polymorphic clone downgrades to leak; the decision must
+        // say leak, not clone (SA-5). Concrete clone reports clone.
+        let dir = test_dir("a7-sa5");
+        let input = write_source(&dir, "prog.grass", "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }");
+        let decisions = compile_file_with(&input, &dir.join("prog"), false, borrow::Mode::Auto,
+            borrow::Policy { ambiguous_ownership: Some(borrow::Strategy::Clone) }).expect("compile");
+        assert!(decisions.iter().all(|d| d.chosen.as_deref() != Some("clone")), "{decisions:?}");
+        let input = write_source(&dir, "prog2.grass", "fn main() { m := [[1]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; print(b) }");
+        let decisions = compile_file_with(&input, &dir.join("prog2"), false, borrow::Mode::Auto,
+            borrow::Policy { ambiguous_ownership: Some(borrow::Strategy::Clone) }).expect("compile");
+        assert!(decisions.iter().any(|d| d.chosen.as_deref() == Some("clone")), "{decisions:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

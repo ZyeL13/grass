@@ -1,6 +1,6 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! v0.5 grammar (the whole language, for now):
+//! Grass grammar (frozen at v1.0):
 //!
 //! ```text
 //! program     := fn_def+
@@ -429,7 +429,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     1,
                     1,
-                    "no 'fn main' found: v0.5 needs exactly one 'fn main() { ... }' as the entry point",
+                    "no 'fn main' found: Grass needs exactly one 'fn main() { ... }' as the entry point",
                 ));
             }
         };
@@ -522,7 +522,7 @@ impl<'a> Parser<'a> {
                     self.file,
                     name_tok.line,
                     name_tok.column,
-                    "'main' takes no parameters in v0.5 (write 'fn main() { ... }')",
+                    "'main' takes no parameters (write 'fn main() { ... }')",
                 ));
             }
             self.expect(&TokenKind::LBrace, "'{' to open the body of 'main'")?;
