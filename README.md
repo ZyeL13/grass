@@ -1,4 +1,4 @@
-# Grass v2.0.0 — Memory safe. Developer sane. Touch grass.
+# Grass v2.0.1 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -395,7 +395,7 @@ grass/
 ./scripts/test.sh
 ```
 
-207 automated tests (186 Rust + 21 Go) plus the 334-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+208 automated tests (187 Rust + 21 Go) plus the 334-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

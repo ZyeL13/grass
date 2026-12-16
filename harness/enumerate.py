@@ -23,10 +23,16 @@ Modes:
   --corpus    also run harness/corpus/*.grass (audit rounds 4-11)
   --leak      also run loop-amplified leak variants: the suspect
               shape repeated 4x per iteration for 200,000 iterations
-              under an address-space cap (ulimit -v, default
-              16384 KB). A flat (non-leaking) program passes; a
-              program leaking even one small block per suspect
-              allocation exhausts the cap and fails. Leak failures
+              under leak enforcement (default cap 16384 KB): an
+              address-space cap (ulimit -v / RLIMIT_AS) where a
+              trivial probe program can start under it, else
+              (Termux/Android, where bionic/Scudo VA reservations
+              exceed the cap before main) peak-RSS-growth polling
+              with allowance cap/2. A flat (non-leaking) program
+              passes; a program leaking even one small block per
+              suspect allocation exhausts the cap / grows RSS past
+              the allowance and fails. GRASS_LEAK_CAP_MODE=va|rss
+              forces a mode. Leak failures
               are reported separately; names listed in --allow-leak
               FILE (one per line, # comments) are reported as
               allowed and do not affect the exit code. That list is
@@ -345,10 +351,41 @@ def corpus_programs():
 
 
 # ---------------------------------------------------------- running
-def run_capped(argv, timeout, cap_kb=None):
-    """Run argv, cap captured stdout, optional RLIMIT_AS (KB).
+def _vmrss_kb(pid):
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def run_capped(argv, timeout, cap_kb=None, rss_allowance_kb=None,
+               _direct=False):
+    """Run argv, cap captured stdout, optional leak enforcement.
+
+    cap_kb: RLIMIT_AS (KB) address-space cap; a leaking program
+    dies on OOM. rss_allowance_kb: fallback for platforms where a
+    trivial program cannot even start under the VA cap (Termux/
+    Android: bionic/Scudo VA reservations exceed the cap before
+    main) — poll VmRSS and fail if peak-minus-minimum growth
+    exceeds the allowance. Minimum (not first) sample is the
+    baseline, so the pre-exec fork image cannot mask growth.
+    Exactly one of the two is set for leak programs.
+
     Returns (stdout, exit_code, stderr_tail). Exit code is
-    128+signal for signal deaths, -1 on timeout."""
+    128+signal for signal deaths, -1 on timeout, 2 on RSS-leak
+    or unenforceable platform (never a silent pass)."""
+    if rss_allowance_kb is not None and not _direct:
+        # Sample from a dedicated subprocess: harness worker
+        # threads share the GIL, and under contention a fast
+        # child can exit before its poller thread ever runs.
+        # The sampler (this file, --rss-run) is single-threaded.
+        return run_capped(
+            [sys.executable, str(Path(__file__).resolve()),
+             "--rss-run", str(rss_allowance_kb), "--", *argv],
+            timeout + 5)
     def preexec():
         if cap_kb:
             resource.setrlimit(resource.RLIMIT_AS,
@@ -358,12 +395,50 @@ def run_capped(argv, timeout, cap_kb=None):
                                 stderr=subprocess.PIPE, preexec_fn=preexec)
     except OSError as e:
         return "", -2, str(e)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    if rss_allowance_kb is None:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            return out[:OUTPUT_CAP].decode(errors="replace"), -1, "timeout"
+    else:
+        samples = []
+        deadline = time.time() + timeout
+        while proc.poll() is None:
+            kb = _vmrss_kb(proc.pid)
+            if kb is not None:
+                samples.append(kb)
+            if time.time() > deadline:
+                proc.kill()
+                out, err = proc.communicate()
+                return (out[:OUTPUT_CAP].decode(errors="replace"), -1,
+                        "timeout")
+            # Spin until the first sample lands: under thread
+            # contention a fast child can exit before a sleeping
+            # poller ever samples it, which must not read as
+            # "unenforceable" (or worse, pass).
+            if samples:
+                time.sleep(0.001)
         out, err = proc.communicate()
-        return out[:OUTPUT_CAP].decode(errors="replace"), -1, "timeout"
+        if not samples:
+            return ("", 2, "leak test cannot enforce on this platform: "
+                    "VA cap probe failed and no VmRSS samples could "
+                    f"be read from /proc/{proc.pid}/status; refusing "
+                    "to pass silently")
+        # Largest rise above the running minimum: the minimum is
+        # the post-exec baseline (pre-exec fork image is large,
+        # then RSS drops at exec); earlier samples do not count.
+        growth = 0
+        min_so_far = samples[0]
+        for kb in samples:
+            min_so_far = min(min_so_far, kb)
+            growth = max(growth, kb - min_so_far)
+        if growth > rss_allowance_kb:
+            return ("", 2, f"leak: RSS grew {growth} KB (min "
+                    f"{min(samples)} KB, peak {max(samples)} KB, "
+                    f"{len(samples)} samples), allowance "
+                    f"{rss_allowance_kb} KB")
     code = proc.returncode
     if code < 0:
         code = 128 + (-code)
@@ -371,7 +446,33 @@ def run_capped(argv, timeout, cap_kb=None):
             err[:2000].decode(errors="replace"))
 
 
-def check_program(grassc, prog, leak_cap_kb):
+def leak_cap_mode(grassc, cap_kb):
+    """Choose leak enforcement: "va" if a trivial allocating
+    program starts and prints under the RLIMIT_AS cap (glibc/VM),
+    else "rss" (Termux/bionic VA reservations). The
+    GRASS_LEAK_CAP_MODE env var forces a mode (debugging and
+    proving the RSS path bites on the VM)."""
+    forced = os.environ.get("GRASS_LEAK_CAP_MODE")
+    if forced:
+        if forced not in ("va", "rss"):
+            raise SystemExit(f'GRASS_LEAK_CAP_MODE={forced!r}: '
+                             'expected "va" or "rss"')
+        return forced
+    with tempfile.TemporaryDirectory(prefix="grass-harness-probe-") as td:
+        src = Path(td) / "probe.grass"
+        exe = Path(td) / "probe"
+        src.write_text("fn main() { a := [7]; print(a[0]) }\n")
+        _, c_code, _ = run_capped(
+            [str(grassc), "compile", str(src), "-o", str(exe)],
+            COMPILE_TIMEOUT)
+        if c_code != 0:
+            raise SystemExit("leak cap probe failed to compile; "
+                             "cannot choose enforcement mode")
+        out, code, _ = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap_kb)
+    return "va" if (code == 0 and out == "7\n") else "rss"
+
+
+def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
     result = {"name": prog.name, "kind": prog.kind, "source": prog.source}
     try:
         if prog.oracle_source is not None:
@@ -401,8 +502,13 @@ def check_program(grassc, prog, leak_cap_kb):
                           actual={"stdout": c_out, "exit": c_code,
                                   "stderr": c_err})
             return result
-        cap = leak_cap_kb if prog.kind == "leak" else None
-        out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
+        if prog.kind == "leak" and leak_mode == "rss":
+            out, code, err = run_capped(
+                [str(exe)], RUN_TIMEOUT,
+                rss_allowance_kb=leak_cap_kb // 2)
+        else:
+            cap = leak_cap_kb if prog.kind == "leak" else None
+            out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
     result["actual"] = {"stdout": out, "exit": code, "stderr": err}
     if out == exp_out and code == exp_code:
         result["status"] = "pass"
@@ -414,6 +520,17 @@ def check_program(grassc, prog, leak_cap_kb):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--rss-run"]:
+        # Sampler subprocess: --rss-run ALLOWANCE_KB -- CMD...
+        allowance = int(argv[1])
+        assert argv[2] == "--"
+        out, code, err = run_capped(argv[3:], RUN_TIMEOUT,
+                                    rss_allowance_kb=allowance,
+                                    _direct=True)
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+        return code
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--grassc", default=None,
                     help="path to grassc (default: compiler/target/debug/grassc "
@@ -463,10 +580,18 @@ def main(argv=None):
             if line:
                 allowed.add(line)
 
+    leak_mode = (leak_cap_mode(grassc, args.leak_cap_kb)
+                 if any(p.kind == "leak" for p in progs) else "va")
+    if any(p.kind == "leak" for p in progs):
+        print(f"leak enforcement: {leak_mode} "
+              f"(cap {args.leak_cap_kb} KB"
+              + (f", RSS growth allowance {args.leak_cap_kb // 2} KB)"
+                 if leak_mode == "rss" else " RLIMIT_AS)"))
     start = time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(
-            lambda p: check_program(grassc, p, args.leak_cap_kb), progs))
+            lambda p: check_program(grassc, p, args.leak_cap_kb,
+                                    leak_mode), progs))
     elapsed = time.time() - start
 
     for r in results:
@@ -521,7 +646,8 @@ def main(argv=None):
              "pass": len(passes), "fail": len(failures),
              "leak_fail": len(leak_failures),
              "leak_allowed": len(leak_allowed),
-             "leak_cap_kb": args.leak_cap_kb, "leak_iters": LEAK_ITERS,
+             "leak_cap_kb": args.leak_cap_kb, "leak_mode": leak_mode,
+             "leak_iters": LEAK_ITERS,
              "results": results}, indent=1))
         print(f"\nwrote {args.json}")
     return 1 if (failures or leak_failures) else 0

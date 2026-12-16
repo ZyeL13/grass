@@ -105,6 +105,20 @@ pkg install python   # proof harness (oracle + enumeration) is Python
 ownership proof gate, not an optional extra. Building and running
 Grass itself does not need Python.
 
+Leak tests on the phone (v2.0.1): the capped leak shapes cannot use
+the desktop mechanism (`ulimit -v` / RLIMIT_AS, 48 MB in the Rust
+tests, 16 MB in the harness) — bionic/Scudo virtual-address
+reservations exceed those caps before `main()` runs, so under
+v2.0.0 all 12 capped Rust tests failed on the phone with exit 2 and
+empty stdout while every other test passed. Since v2.0.1 the leak
+helpers probe first: if a trivial allocating program cannot start
+under the VA cap, they fall back to polling peak RSS growth
+(`/proc/<pid>/status` VmRSS, allowance = cap/2) and fail if resident
+memory grows past it. The harness prints which mode it chose
+(`leak enforcement: va|rss`). `GRASS_LEAK_CAP_MODE=va|rss` forces a
+mode. If neither mechanism can run, the test fails loudly — it
+never passes silently.
+
 ## What Grass does NOT need on the phone
 
 No Docker, no root, no laptop, no LLVM install beyond what `pkg

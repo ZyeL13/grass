@@ -551,13 +551,13 @@ func TestStrictFlagInertUnderRC(t *testing.T) {
 	}
 }
 
-// TestVersionIs200 — v2.0.0 reference-counting release.
-func TestVersionIs200(t *testing.T) {
+// TestVersionIs201 — v2.0.1 Termux leak-cap test fix.
+func TestVersionIs201(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 2.0.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 2.0.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 2.0.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 2.0.1", code, stdout)
 	}
 }
 

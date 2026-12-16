@@ -1569,3 +1569,38 @@ under sharing semantics. Claim is exhaustive-to-the-bound, not
 formal proof. Leaks remaining: none by design; memory is not
 reclaimed only on process exit, runtime trap, or OOM. Phone
 v2.0.0 NOT VERIFIED.
+
+## 30. v2.0.1 — Leak-capped tests work on Termux (16 Dec 2026)
+
+Phone evidence (itel S23, Termux, v2.0.0): build all stages PASS,
+sieve/dialog exact, `test.sh` Rust 174 passed / 12 failed — all 12
+failures were `compile_and_run_capped` leak tests, each exit 2 with
+empty stdout; every non-capped test passed. Root cause assessment:
+the capped helper ran `sh -c "ulimit -v 49152; exec prog"`
+(RLIMIT_AS 48 MB; harness leak mode 16 MB). On Android, bionic/
+Scudo virtual-address reservations exceed those caps before
+`main()` runs, so the program cannot start at all — the failure is
+the enforcement mechanism, not a leak (the same shapes are flat on
+the VM and the harness was 334/334 there).
+
+Fix, same design in the Rust helper and `harness/enumerate.py`:
+probe first — a trivial allocating program must start and print
+under the VA cap. Where it can (glibc/VM), enforcement is unchanged
+RLIMIT_AS. Where it cannot (Termux), fall back to polling VmRSS in
+`/proc/<pid>/status` and fail if peak-minus-minimum growth exceeds
+cap/2 (Rust 24 MB vs ~52 MB leak; harness 8 MB vs ~25 MB+ leak).
+Minimum sample is the baseline so a pre-exec fork image cannot mask
+growth; leaked blocks are touched, so RSS grows however much VA
+the allocator pre-reserved. `GRASS_LEAK_CAP_MODE=va|rss` forces a
+mode. If neither mechanism can run (no VmRSS samples), the test
+panics/fails loudly — never a silent pass. Documented in TERMUX.md
+§6 and harness/README.md. One new unit test
+(`rss_growth_uses_minimum_as_baseline`): 208 tests (187 Rust + 21
+Go). Version 2.0.1 everywhere.
+
+VM verification: `scripts/test.sh` green, 0 skips, harness 334/334
+(VA mode, unchanged); harness also 334/334 forced RSS mode.
+Leak-bite proof: temporary release-no-op injection (not committed)
+made `audit10_sec3_borrowing_leaks_flat` fail in RSS mode with
+"RSS grew 282028 KB, allowance 24576 KB"; injection reverted.
+Phone v2.0.1 NOT VERIFIED until zyel re-runs `test.sh` on Termux.

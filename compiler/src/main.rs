@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.0.1";
 
 fn usage() -> String {
     format!(
@@ -2240,26 +2240,175 @@ mod tests {
         result
     }
 
-    /// Leak assertion: run under a virtual-memory cap. A per-call
-    /// leak (~26 B/call x 2M = ~52 MB) blows the cap and the
-    /// program dies on OOM; a leak-free loop stays flat.
+    /// Leak assertion. A per-call leak (~26 B/call x 2M = ~52 MB)
+    /// must fail; a leak-free loop stays flat. Two mechanisms:
+    ///
+    /// - VA cap (preferred, unchanged on glibc/VM): `ulimit -v`
+    ///   (RLIMIT_AS); a leaking program dies on OOM.
+    /// - RSS growth (fallback): poll VmRSS in /proc/<pid>/status
+    ///   and fail if peak-minus-minimum growth exceeds cap/2.
+    ///   Needed on Termux/Android, where bionic/Scudo virtual-
+    ///   address reservations exceed a 48 MB RLIMIT_AS before
+    ///   main() runs, so even a trivial program cannot start
+    ///   under the cap (phone evidence v2.0.0: all 12 capped
+    ///   tests exit 2, empty stdout; every other test passed).
+    ///   RSS growth still bites there: leaked blocks are touched,
+    ///   so resident memory grows ~52 MB however much VA the
+    ///   allocator pre-reserved. Minimum (not first) sample is
+    ///   the baseline, so a pre-exec fork image of the test
+    ///   process cannot mask growth.
+    ///
+    /// The mode is chosen by probing: a trivial allocating
+    /// program must start and print under the cap, else RSS mode.
+    /// GRASS_LEAK_CAP_MODE=va|rss forces a mode (debugging and
+    /// proving the RSS path bites on the VM). If neither mechanism
+    /// can run, the helper panics — a leak test must never pass
+    /// silently because the platform could not enforce it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum CapMode {
+        Va,
+        Rss,
+    }
+
+    fn cap_mode(cap_kb: u64) -> CapMode {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        if let Ok(forced) = std::env::var("GRASS_LEAK_CAP_MODE") {
+            return match forced.as_str() {
+                "va" => CapMode::Va,
+                "rss" => CapMode::Rss,
+                other => panic!(
+                    "GRASS_LEAK_CAP_MODE={other:?}: expected \"va\" or \"rss\""
+                ),
+            };
+        }
+        static CACHE: OnceLock<Mutex<HashMap<u64, CapMode>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(mode) = cache.lock().unwrap().get(&cap_kb) {
+            return *mode;
+        }
+        // Probe outside the lock: compiling takes a moment and
+        // parallel capped tests should not serialize on it. Two
+        // probes racing is harmless (same answer, own temp dirs).
+        let dir = test_dir("cap-probe");
+        let input = write_source(&dir, "probe.grass", "fn main() { a := [7]; print(a[0]) }");
+        let out = dir.join("probe");
+        compile_file(&input, &out, false).expect("cap probe must compile");
+        let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
+        let probe = Command::new("sh").arg("-c").arg(script).output();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = match probe {
+            Ok(o) if o.status.code() == Some(0) && o.stdout == b"7\n" => CapMode::Va,
+            // Cannot start under the cap on this platform (Termux/
+            // bionic VA reservations): fall back to RSS growth.
+            _ => CapMode::Rss,
+        };
+        cache.lock().unwrap().insert(cap_kb, mode);
+        mode
+    }
+
+    /// Parse VmRSS (KB) from /proc/<pid>/status contents.
+    fn parse_vmrss_kb(status: &str) -> Option<u64> {
+        status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+    }
+
+    /// RSS growth (KB): largest rise above the minimum sample
+    /// seen so far. The running minimum is the post-exec
+    /// baseline (a pre-exec fork image is large, then RSS drops
+    /// at exec); growth before that drop does not count.
+    fn rss_growth_kb(samples: &[u64]) -> Option<u64> {
+        let mut min_so_far = *samples.first()?;
+        let mut growth = 0;
+        for &kb in samples {
+            min_so_far = min_so_far.min(kb);
+            growth = growth.max(kb - min_so_far);
+        }
+        Some(growth)
+    }
+
+    fn run_rss_capped(out: &Path, cap_kb: u64) -> (String, i32) {
+        use std::io::Read;
+        let allowance_kb = cap_kb / 2;
+        let mut child = Command::new(out)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run RSS-capped program");
+        let pid = child.id();
+        let mut samples: Vec<u64> = Vec::new();
+        let status = loop {
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                if let Some(kb) = parse_vmrss_kb(&text) {
+                    samples.push(kb);
+                }
+            }
+            match child.try_wait().expect("wait RSS-capped program") {
+                Some(status) => break status,
+                None => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        };
+        let mut stdout = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_string(&mut stdout);
+        }
+        let growth = rss_growth_kb(&samples).unwrap_or_else(|| {
+            panic!(
+                "leak test cannot enforce on this platform: VA cap \
+                 probe failed and no VmRSS samples could be read \
+                 from /proc/{pid}/status; refusing to pass silently"
+            )
+        });
+        assert!(
+            growth <= allowance_kb,
+            "leak: RSS grew {growth} KB (min {} KB, peak {} KB, \
+             {} samples), allowance {allowance_kb} KB (cap {cap_kb} KB)",
+            samples.iter().min().unwrap(),
+            samples.iter().max().unwrap(),
+            samples.len()
+        );
+        (stdout, status.code().unwrap_or(-1))
+    }
+
     fn compile_and_run_capped(name: &str, src: &str, cap_kb: u64) -> (String, i32) {
         let dir = test_dir(name);
         let input = write_source(&dir, "prog.grass", src);
         let out = dir.join("prog");
         compile_file(&input, &out, false).expect("program must compile");
-        let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .output()
-            .expect("run capped program");
-        let result = (
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            output.status.code().unwrap_or(-1),
-        );
+        let result = match cap_mode(cap_kb) {
+            CapMode::Va => {
+                let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
+                let output = Command::new("sh")
+                    .arg("-c")
+                    .arg(script)
+                    .output()
+                    .expect("run capped program");
+                (
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    output.status.code().unwrap_or(-1),
+                )
+            }
+            CapMode::Rss => run_rss_capped(&out, cap_kb),
+        };
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    #[test]
+    fn rss_growth_uses_minimum_as_baseline() {
+        // Pre-exec fork image (large), post-exec baseline, leak.
+        assert_eq!(rss_growth_kb(&[200_000, 3_000, 4_000, 60_000]), Some(57_000));
+        assert_eq!(rss_growth_kb(&[3_000, 3_500]), Some(500));
+        assert_eq!(rss_growth_kb(&[]), None);
+        assert_eq!(
+            parse_vmrss_kb("Name:\tprog\nVmRSS:\t   12345 kB\nVmHWM:\t 20000 kB\n"),
+            Some(12345)
+        );
+        assert_eq!(parse_vmrss_kb("Name:\tprog\n"), None);
     }
 
     #[test]

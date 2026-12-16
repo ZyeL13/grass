@@ -103,7 +103,16 @@ item 1) is what covers the rest on paper.
 `--leak` adds 18 loop-amplified variants: the suspect shape
 repeated 4× per iteration (locals renamed per repeat — Grass
 rejects redeclaration) for 200,000 iterations, run under
-`ulimit -v` (RLIMIT_AS, default 16384 KB). Expected stdout is
+leak enforcement (default cap 16384 KB): `ulimit -v` (RLIMIT_AS)
+where a trivial probe program can start under the cap, else —
+Termux/Android, where bionic/Scudo VA reservations exceed the cap
+before `main()` (v2.0.0 phone evidence: capped tests exit 2, empty
+stdout) — peak-RSS-growth polling of `/proc/<pid>/status` VmRSS
+with allowance cap/2, since leaked blocks are touched and grow
+resident memory however much VA was pre-reserved. The harness
+prints the chosen mode; `GRASS_LEAK_CAP_MODE=va|rss` forces one.
+If neither can run, the leak program fails loudly, never silently.
+Expected stdout is
 oracle-derived: the oracle runs 1,000- and 2,000-iteration
 versions, linearity of the printed total is verified, and the
 total is scaled to 200,000 (the compiled program runs the full
