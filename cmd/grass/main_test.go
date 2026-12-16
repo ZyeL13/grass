@@ -445,33 +445,27 @@ func TestFormatGrass(t *testing.T) {
 	}
 }
 
-// TestInteractiveDialogHonestAboutCloneFallback — audit SEC7-5:
-// choosing Flexible on polymorphic code records clone, but leak
-// actually runs; the dialog must not promise a copy, and the
-// downgrade must be reported after the recompile.
-func TestInteractiveDialogHonestAboutCloneFallback(t *testing.T) {
+// TestInteractiveFlagInertUnderRC — v2.0.0: --interactive is
+// accepted but inert. No dialog, no grass.policy written, sharing
+// semantics, one inert note on stderr.
+func TestInteractiveFlagInertUnderRC(t *testing.T) {
 	grassc := findGrasscForTest(t)
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	src := writeFile(t, dir, "pick.grass",
-		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }\n")
-	cmd := exec.Command(bin, "run", "--interactive", src)
-	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+grassc)
-	cmd.Stdin = strings.NewReader("1\n")
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("grass run --interactive: %v\nstderr:\n%s", err, stderr.String())
+		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { m := [[1]]; r := pick(false, [9], m); r[0] = 5; print(m[0]); print(r) }\n")
+	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", "--interactive", src)
+	if code != 0 || stdout != "[5]\n[5]\n" {
+		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
 	}
-	if stdout.String() != "[5]\n" {
-		t.Fatalf("stdout = %q, want [5]", stdout.String())
+	if !strings.Contains(stderr, "inert since v2.0.0") {
+		t.Fatalf("inert note missing:\n%s", stderr)
 	}
-	if !strings.Contains(stderr.String(), "falls back to Lightweight") {
-		t.Fatalf("dialog does not disclose fallback:\n%s", stderr.String())
+	if strings.Contains(stderr, "Your choice") {
+		t.Fatalf("dialog still asks:\n%s", stderr)
 	}
-	if !strings.Contains(stderr.String(), "actually ran") {
-		t.Fatalf("downgrade not reported:\n%s", stderr.String())
+	if _, err := os.Stat(filepath.Join(dir, "grass.policy")); !os.IsNotExist(err) {
+		t.Fatalf("grass.policy was written under RC (err=%v)", err)
 	}
 }
 
@@ -491,29 +485,32 @@ func TestDanglingPolicySymlinkErrors(t *testing.T) {
 	}
 }
 
-// TestCloneDowngradeDisclosedOnLaterRuns — audit SEC8-3: with a
-// recorded clone policy, a later plain run must still disclose
-// that leak actually ran on unproven types.
-func TestCloneDowngradeDisclosedOnLaterRuns(t *testing.T) {
+// TestPolicyFileInertUnderRC — v2.0.0: a recorded clone policy is
+// validated then ignored; sharing semantics apply, with an inert
+// note instead of a downgrade disclosure.
+func TestPolicyFileInertUnderRC(t *testing.T) {
 	grassc := findGrasscForTest(t)
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	src := writeFile(t, dir, "pick.grass",
-		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }\n")
+		"fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { m := [[1]]; r := pick(false, [9], m); r[0] = 5; print(m[0]) }\n")
 	writeFile(t, dir, "grass.policy", "ambiguous-ownership = \"clone\"\n")
 	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", src)
 	if code != 0 || stdout != "[5]\n" {
 		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "actually ran") {
-		t.Fatalf("clone downgrade silent on later run:\n%s", stderr)
+	if !strings.Contains(stderr, "inert since v2.0.0") {
+		t.Fatalf("policy inert note missing:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "actually ran") || strings.Contains(stderr, "boundary-clone") {
+		t.Fatalf("stale decision note under RC:\n%s", stderr)
 	}
 }
 
-// TestDecisionNotesHonest — audit SEC8-2/SA8-4: declared-leak
-// guidance must not claim a policy setting can change it, and a
-// boundary deep clone must be announced.
-func TestDecisionNotesHonest(t *testing.T) {
+// TestNoDecisionNotesUnderRC — v2.0.0: shapes that used to
+// announce declared-leak / boundary-clone now run silently with
+// sharing semantics.
+func TestNoDecisionNotesUnderRC(t *testing.T) {
 	grassc := findGrasscForTest(t)
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
@@ -523,94 +520,44 @@ func TestDecisionNotesHonest(t *testing.T) {
 	if code != 0 || stdout != "[7]\n" {
 		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
 	}
-	if strings.Contains(stderr, ":0:") || strings.Contains(stderr, "set grass.policy") {
-		t.Fatalf("declared-leak note dishonest or spanless:\n%s", stderr)
+	if stderr != "" {
+		t.Fatalf("expected silent stderr under RC, got:\n%s", stderr)
 	}
 	src = writeFile(t, dir, "clone.grass",
-		"fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; r := f(m[0], true); print(r) }\n")
+		"fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; r := f(m[0], true); r[0] = 99; print(m[0]); print(r) }\n")
 	code, stdout, stderr = runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", src)
-	if code != 0 || stdout != "[1]\n" {
+	if code != 0 || stdout != "[99]\n[99]\n" {
 		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "boundary-clone") {
-		t.Fatalf("boundary clone not announced:\n%s", stderr)
+	if stderr != "" {
+		t.Fatalf("expected silent stderr under RC, got:\n%s", stderr)
 	}
 }
 
-// TestInteractiveEOFReportsLaterDecisions — audit SEC9-6: an
-// undecided decision answered with EOF must not suppress the
-// decision notes that follow it in the list.
-func TestInteractiveEOFReportsLaterDecisions(t *testing.T) {
+// TestStrictFlagInertUnderRC — v2.0.0: --strict no longer
+// refuses ambiguous shapes; it compiles with sharing semantics.
+func TestStrictFlagInertUnderRC(t *testing.T) {
+	grassc := findGrasscForTest(t)
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
-	fake := filepath.Join(dir, "fake-grassc")
-	script := "#!/bin/sh\n" +
-		"o=\"\"\nprev=\"\"\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\n" +
-		"printf '#!/bin/sh\\necho ran\\n' > \"$o\"\nchmod +x \"$o\"\n" +
-		"echo '{\"diagnostics\":[],\"decisions\":[" +
-		"{\"kind\":\"ambiguous-ownership\",\"line\":1,\"column\":1,\"chosen\":null,\"source\":\"undecided\"}," +
-		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}," +
-		"{\"kind\":\"boundary-clone\",\"line\":3,\"column\":1,\"chosen\":\"clone\",\"source\":\"auto\"}]}'\n"
-	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	src := writeFile(t, dir, "amb.grass",
+		"fn main() { m := [[1], [2]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; b[0] = 5; print(m[0]); print(b) }\n")
+	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "run", "--strict", src)
+	if code != 0 || stdout != "[5]\n[5]\n" {
+		t.Fatalf("code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
 	}
-	src := writeFile(t, dir, "hello.grass", helloSource)
-	cmd := exec.Command(bin, "run", "--interactive", src)
-	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+fake)
-	cmd.Stdin = strings.NewReader("")
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("run: %v\nstderr:\n%s", err, stderr.String())
-	}
-	if stdout.String() != "ran\n" {
-		t.Fatalf("stdout = %q", stdout.String())
-	}
-	for _, want := range []string{"declared-leak", "boundary-clone"} {
-		if n := strings.Count(stderr.String(), want); n != 1 {
-			t.Fatalf("%s note count = %d, want exactly 1:\n%s", want, n, stderr.String())
-		}
+	if !strings.Contains(stderr, "inert since v2.0.0") {
+		t.Fatalf("inert note missing:\n%s", stderr)
 	}
 }
 
-// TestInteractiveAnswerDoesNotDuplicateNotes — audit SEC9-6:
-// notes from attempt 0 must not repeat after the recompile.
-func TestInteractiveAnswerDoesNotDuplicateNotes(t *testing.T) {
+// TestVersionIs200 — v2.0.0 reference-counting release.
+func TestVersionIs200(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
-	fake := filepath.Join(dir, "fake-grassc")
-	counter := filepath.Join(dir, "count")
-	script := "#!/bin/sh\n" +
-		"o=\"\"\nprev=\"\"\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\n" +
-		"printf '#!/bin/sh\\necho ran\\n' > \"$o\"\nchmod +x \"$o\"\n" +
-		"n=$(cat " + counter + " 2>/dev/null || echo 0)\n" +
-		"echo $((n + 1)) > " + counter + "\n" +
-		"if [ \"$n\" = \"0\" ]; then\n" +
-		"echo '{\"diagnostics\":[],\"decisions\":[" +
-		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}," +
-		"{\"kind\":\"ambiguous-ownership\",\"line\":1,\"column\":1,\"chosen\":null,\"source\":\"undecided\"}]}'\n" +
-		"else\n" +
-		"echo '{\"diagnostics\":[],\"decisions\":[" +
-		"{\"kind\":\"declared-leak\",\"line\":2,\"column\":1,\"chosen\":\"leak\",\"source\":\"auto\"}]}'\n" +
-		"fi\n"
-	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	src := writeFile(t, dir, "hello.grass", helloSource)
-	cmd := exec.Command(bin, "run", "--interactive", src)
-	cmd.Env = append(os.Environ(), "GRASS_GRASSC="+fake)
-	cmd.Stdin = strings.NewReader("2\n")
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("run: %v\nstderr:\n%s", err, stderr.String())
-	}
-	if n := strings.Count(stderr.String(), "declared-leak"); n != 1 {
-		t.Fatalf("declared-leak note count = %d, want exactly 1:\n%s", n, stderr.String())
+	code, stdout, _ := runGrass(t, bin, nil, "version")
+	if code != 0 || !strings.Contains(stdout, "grass 2.0.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 2.0.0", code, stdout)
 	}
 }
 

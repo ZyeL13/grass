@@ -1,0 +1,1473 @@
+//! Reference-counting placement pass (v2.0.0): HIR -> IR.
+//!
+//! Replaces the v0.6-v1.0.6 provenance/borrow analysis
+//! (`borrow.rs`, deleted). Seven audit rounds (4-11) showed that
+//! model failing structurally: summaries lossy, containment
+//! laundering provenance, joins erasing distinctions. See
+//! OWNERSHIP-FOUNDATION.md for the audit and §6 for this design.
+//!
+//! Invariant: at every program point, each live array block's
+//! refcount equals the number of live references to it (variable
+//! slots + array elements + temporaries + in-flight
+//! arguments/returns), and a block is freed exactly when that
+//! count reaches zero. Reference cycles are impossible (the type
+//! checker's occurs check rejects `T = Array<T>`), so counts
+//! always reach zero.
+//!
+//! Placement is syntactic, one rule for every store (decl/assign
+//! slot, container element, push value, index-assign value, call
+//! argument, return value): an owned reference transfers, a
+//! borrowed reference retains, a scalar does nothing. Values
+//! whose type is not proven travel with a runtime depth tag
+//! (-1 scalar/string, >= 0 array depth); retain/release of such
+//! a value is conditional on the tag, so polymorphic values are
+//! exact too — no declared-leak corner, no boundary clones, no
+//! dialog. `--interactive` / `--strict` / `grass.policy` are
+//! accepted but inert: there is no ownership trade-off left to
+//! ask about.
+
+use std::collections::HashMap;
+
+use crate::ir::{DepthSpec, IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam};
+use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
+
+/// Accepted-but-inert compatibility types (v0.7 dialog retired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Interactive,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Leak,
+    Clone,
+    Reject,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub ambiguous_ownership: Option<Strategy>,
+}
+
+/// Ownership decisions are always empty under RC; the type stays
+/// so the JSON protocol with the Go CLI is unchanged.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub kind: String,
+    pub line: usize,
+    pub column: usize,
+    pub chosen: Option<String>,
+    pub source: String,
+}
+
+/// What is proven about a value's counted-ness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Proven array pointer: retain/release unconditional.
+    Array,
+    /// Proven scalar/string: never counted.
+    Scalar,
+    /// Not proven: travels with a depth tag, conditional count.
+    Unknown,
+}
+
+/// Proof bits accumulated by kind inference. Both bits set means
+/// conflicting proofs (merged shadow variables) -> Unknown/tagged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Proof {
+    array: bool,
+    scalar: bool,
+}
+
+impl Proof {
+    fn array() -> Self {
+        Proof {
+            array: true,
+            scalar: false,
+        }
+    }
+    fn scalar() -> Self {
+        Proof {
+            array: false,
+            scalar: true,
+        }
+    }
+    fn join(&mut self, other: Proof) -> bool {
+        let before = *self;
+        self.array |= other.array;
+        self.scalar |= other.scalar;
+        *self != before
+    }
+    fn kind(&self) -> Kind {
+        match (self.array, self.scalar) {
+            (true, false) => Kind::Array,
+            (false, true) => Kind::Scalar,
+            _ => Kind::Unknown,
+        }
+    }
+}
+
+fn ty_proof(ty: &IrType) -> Proof {
+    match ty {
+        IrType::Array(_) => Proof::array(),
+        IrType::Int | IrType::Str | IrType::Bool => Proof::scalar(),
+        IrType::Unknown => Proof::default(),
+    }
+}
+
+fn depth_of_ty(ty: &IrType) -> i64 {
+    match ty {
+        IrType::Array(elem) => match &**elem {
+            IrType::Array(_) => 1 + depth_of_ty(elem),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnKinds {
+    params: Vec<Proof>,
+    ret: Proof,
+}
+
+/// Kind inference: monotone proof accumulation over the whole
+/// program. A variable/parameter/return is proven-array if any
+/// use or initializer pins it as an array (index base, len, push
+/// base, for array, index-assign target, array-typed context);
+/// proven-scalar likewise (arithmetic, boolean ops, scalar
+/// context). Sound because each rule mirrors a type unification
+/// the checker already performed: if a value is used as an array
+/// anywhere, its type is an array at every instantiation.
+struct Infer<'a> {
+    module: &'a HirModule,
+    fns: HashMap<String, FnKinds>,
+    /// Per function: variable name -> proof (params included).
+    vars: HashMap<String, HashMap<String, Proof>>,
+    /// Per function: variable name -> declared HIR type.
+    var_tys: HashMap<String, HashMap<String, IrType>>,
+}
+
+impl<'a> Infer<'a> {
+    fn new(module: &'a HirModule) -> Self {
+        let mut fns = HashMap::new();
+        let mut vars = HashMap::new();
+        let mut var_tys = HashMap::new();
+        for f in &module.functions {
+            fns.insert(
+                f.name.clone(),
+                FnKinds {
+                    params: vec![Proof::default(); f.params.len()],
+                    ret: Proof::default(),
+                },
+            );
+            let mut v = HashMap::new();
+            let mut t = HashMap::new();
+            for p in &f.params {
+                v.insert(p.clone(), Proof::default());
+                t.insert(p.clone(), IrType::Unknown);
+            }
+            vars.insert(f.name.clone(), v);
+            var_tys.insert(f.name.clone(), t);
+        }
+        Infer {
+            module,
+            fns,
+            vars,
+            var_tys,
+        }
+    }
+
+    fn var_proof(&self, func: &str, name: &str) -> Proof {
+        self.vars
+            .get(func)
+            .and_then(|v| v.get(name))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn prove_var(&mut self, func: &str, name: &str, proof: Proof) -> bool {
+        let entry = self
+            .vars
+            .entry(func.to_string())
+            .or_default()
+            .entry(name.to_string())
+            .or_default();
+        entry.join(proof)
+    }
+
+    fn expr_proof(&self, func: &str, expr: &HirExpr) -> Proof {
+        let mut p = ty_proof(&expr.ty());
+        match expr {
+            HirExpr::Var { name, .. } => {
+                p.join(self.var_proof(func, name));
+            }
+            HirExpr::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                p.join(self.expr_proof(func, then_expr));
+                p.join(self.expr_proof(func, else_expr));
+            }
+            HirExpr::Call { name, .. } => {
+                if let Some(fk) = self.fns.get(name) {
+                    p.join(fk.ret);
+                }
+            }
+            _ => {}
+        }
+        p
+    }
+
+    fn scan_expr(&mut self, func: &str, expr: &HirExpr, ctx: Proof) -> bool {
+        let mut changed = false;
+        match expr {
+            HirExpr::Var { name, .. } => {
+                changed |= self.prove_var(func, name, ctx);
+            }
+            HirExpr::Neg(inner) => {
+                changed |= self.scan_expr(func, inner, Proof::scalar());
+            }
+            HirExpr::Bin { left, right, .. } => {
+                changed |= self.scan_expr(func, left, Proof::scalar());
+                changed |= self.scan_expr(func, right, Proof::scalar());
+            }
+            HirExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                changed |= self.scan_expr(func, cond, Proof::scalar());
+                changed |= self.scan_expr(func, then_expr, ctx);
+                changed |= self.scan_expr(func, else_expr, ctx);
+            }
+            HirExpr::Call { name, args, .. } => {
+                let param_proofs: Vec<Proof> = self
+                    .fns
+                    .get(name)
+                    .map(|fk| fk.params.clone())
+                    .unwrap_or_default();
+                for (i, arg) in args.iter().enumerate() {
+                    let pctx = param_proofs.get(i).copied().unwrap_or_default();
+                    // Only a proven parameter kind is a context;
+                    // an unproven parameter proves nothing.
+                    let pctx = match pctx.kind() {
+                        Kind::Array => Proof::array(),
+                        Kind::Scalar => Proof::scalar(),
+                        Kind::Unknown => Proof::default(),
+                    };
+                    changed |= self.scan_expr(func, arg, pctx);
+                }
+            }
+            HirExpr::ArrayLit { elems, ty } => {
+                let ectx = match ty {
+                    IrType::Array(elem) => ty_proof(elem),
+                    _ => Proof::default(),
+                };
+                for e in elems {
+                    changed |= self.scan_expr(func, e, ectx);
+                }
+            }
+            HirExpr::Index { array, index, .. } => {
+                changed |= self.scan_expr(func, array, Proof::array());
+                changed |= self.scan_expr(func, index, Proof::scalar());
+            }
+            HirExpr::Push { array, value, ty } => {
+                changed |= self.scan_expr(func, array, Proof::array());
+                let vctx = match ty {
+                    IrType::Array(elem) => ty_proof(elem),
+                    _ => Proof::default(),
+                };
+                changed |= self.scan_expr(func, value, vctx);
+            }
+            HirExpr::Len { value, is_string } => {
+                let ctx = if *is_string {
+                    Proof::scalar()
+                } else {
+                    Proof::array()
+                };
+                changed |= self.scan_expr(func, value, ctx);
+            }
+            HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
+        }
+        changed
+    }
+
+    fn scan_stmt(&mut self, func: &str, stmt: &HirStmt) -> bool {
+        let mut changed = false;
+        match stmt {
+            HirStmt::Decl { name, value, .. } => {
+                let p = self.expr_proof(func, value);
+                changed |= self.prove_var(func, name, p);
+                self.var_tys
+                    .entry(func.to_string())
+                    .or_default()
+                    .insert(name.clone(), value.ty());
+                let ctx = self.var_proof(func, name);
+                let ctx = match ctx.kind() {
+                    Kind::Array => Proof::array(),
+                    Kind::Scalar => Proof::scalar(),
+                    Kind::Unknown => Proof::default(),
+                };
+                changed |= self.scan_expr(func, value, ctx);
+            }
+            HirStmt::Assign { name, value, .. } => {
+                let p = self.expr_proof(func, value);
+                changed |= self.prove_var(func, name, p);
+                let ctx = self.var_proof(func, name);
+                let ctx = match ctx.kind() {
+                    Kind::Array => Proof::array(),
+                    Kind::Scalar => Proof::scalar(),
+                    Kind::Unknown => Proof::default(),
+                };
+                changed |= self.scan_expr(func, value, ctx);
+            }
+            HirStmt::IndexAssign {
+                name, index, value, ..
+            } => {
+                changed |= self.prove_var(func, name, Proof::array());
+                changed |= self.scan_expr(func, index, Proof::scalar());
+                let elem_ctx = match self.var_tys.get(func).and_then(|t| t.get(name)) {
+                    Some(IrType::Array(elem)) => ty_proof(elem),
+                    _ => Proof::default(),
+                };
+                changed |= self.scan_expr(func, value, elem_ctx);
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                changed |= self.scan_expr(func, cond, Proof::scalar());
+                for s in then_body.iter().chain(else_body.iter()) {
+                    changed |= self.scan_stmt(func, s);
+                }
+            }
+            HirStmt::While { cond, body } => {
+                changed |= self.scan_expr(func, cond, Proof::scalar());
+                for s in body {
+                    changed |= self.scan_stmt(func, s);
+                }
+            }
+            HirStmt::For {
+                var,
+                array,
+                elem_ty,
+                body,
+                ..
+            } => {
+                changed |= self.scan_expr(func, array, Proof::array());
+                changed |= self.prove_var(func, var, ty_proof(elem_ty));
+                self.var_tys
+                    .entry(func.to_string())
+                    .or_default()
+                    .entry(var.clone())
+                    .or_insert_with(|| elem_ty.clone());
+                for s in body {
+                    changed |= self.scan_stmt(func, s);
+                }
+            }
+            HirStmt::Print { value } => {
+                changed |= self.scan_expr(func, value, ty_proof(&value.ty()));
+            }
+            HirStmt::Return { value, .. } => {
+                let p = self.expr_proof(func, value);
+                if let Some(fk) = self.fns.get_mut(func) {
+                    changed |= fk.ret.join(p);
+                }
+                let ctx = self.fns.get(func).map(|fk| fk.ret).unwrap_or_default();
+                let ctx = match ctx.kind() {
+                    Kind::Array => Proof::array(),
+                    Kind::Scalar => Proof::scalar(),
+                    Kind::Unknown => Proof::default(),
+                };
+                changed |= self.scan_expr(func, value, ctx);
+            }
+            HirStmt::Break | HirStmt::Continue => {}
+        }
+        changed
+    }
+
+    fn run(&mut self) {
+        // Proofs only gain bits; bounded by 2 bits per variable,
+        // parameter and return. Iterate to fixpoint.
+        loop {
+            let mut changed = false;
+            let funcs: Vec<HirFunction> = self.module.functions.clone();
+            for f in &funcs {
+                // Parameter proofs mirror variable proofs.
+                for (i, p) in f.params.iter().enumerate() {
+                    let vp = self.var_proof(&f.name, p);
+                    if let Some(fk) = self.fns.get_mut(&f.name) {
+                        if let Some(pp) = fk.params.get_mut(i) {
+                            changed |= pp.join(vp);
+                        }
+                    }
+                }
+                match &f.body {
+                    HirBody::Expr(expr) => {
+                        let p = self.expr_proof(&f.name, expr);
+                        if let Some(fk) = self.fns.get_mut(&f.name) {
+                            changed |= fk.ret.join(p);
+                        }
+                        let ctx = self.fns.get(&f.name).map(|fk| fk.ret).unwrap_or_default();
+                        let ctx = match ctx.kind() {
+                            Kind::Array => Proof::array(),
+                            Kind::Scalar => Proof::scalar(),
+                            Kind::Unknown => Proof::default(),
+                        };
+                        changed |= self.scan_expr(&f.name, expr, ctx);
+                    }
+                    HirBody::Block(stmts) => {
+                        for s in stmts {
+                            changed |= self.scan_stmt(&f.name, s);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// +1 reference transferred to the consumer.
+    Owned,
+    /// Reference counted by a live slot/element; store retains.
+    Borrowed,
+    Scalar,
+}
+
+struct Eval {
+    value: IrExpr,
+    /// Depth tag expression, present when the source may be
+    /// scalar-or-array (unproven source).
+    tag: Option<IrExpr>,
+    own: Own,
+    kind: Kind,
+    /// Materialised temp slot holding the value, if any.
+    temp: Option<usize>,
+}
+
+#[derive(Clone)]
+struct VarSlot {
+    slot: usize,
+    tag: Option<usize>,
+    kind: Kind,
+    ty: IrType,
+}
+
+struct Lower<'a> {
+    infer: &'a Infer<'a>,
+    func: String,
+    env: HashMap<String, VarSlot>,
+    next_slot: usize,
+    /// Owned temporaries to release at flush: (slot, tag slot).
+    pending: Vec<(usize, Option<usize>)>,
+    /// All param/decl slots to release at return/main exit.
+    releasable: Vec<(usize, Option<usize>, Kind)>,
+    /// Enclosing for loops: (var slot, var tag, var kind, array slot).
+    for_stack: Vec<(usize, Option<usize>, Kind, usize)>,
+    ret_kind: Kind,
+}
+
+impl<'a> Lower<'a> {
+    fn alloc(&mut self) -> usize {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        s
+    }
+
+    fn var_kind(&self, name: &str) -> Kind {
+        self.infer.var_proof(&self.func, name).kind()
+    }
+
+    fn fn_kinds(&self, name: &str) -> (Vec<Kind>, Kind) {
+        match self.infer.fns.get(name) {
+            Some(fk) => (fk.params.iter().map(|p| p.kind()).collect(), fk.ret.kind()),
+            None => (Vec::new(), Kind::Unknown),
+        }
+    }
+
+    fn flush(&mut self, mark: usize, out: &mut Vec<IrInstr>) {
+        for (slot, tag) in self.pending.drain(mark..).rev() {
+            match tag {
+                Some(t) => out.push(IrInstr::ReleaseCond { slot, tag: t }),
+                None => out.push(IrInstr::Release { slot }),
+            }
+        }
+    }
+
+    fn transfer(&mut self, eval: &Eval) {
+        if let Some(temp) = eval.temp {
+            self.pending.retain(|(s, _)| *s != temp);
+        }
+    }
+
+    /// Store an evaluated value into a destination slot (the one
+    /// store rule): owned transfers, borrowed retains (conditional
+    /// on tag), scalar does nothing. `dest_tag` is Some when the
+    /// destination is unproven and must record the depth tag.
+    fn store_into(
+        &mut self,
+        eval: Eval,
+        slot: usize,
+        dest_tag: Option<usize>,
+        out: &mut Vec<IrInstr>,
+    ) {
+        // Materialise the tag into a slot first if we need it for
+        // a conditional retain or the destination records it.
+        let mut tag_slot: Option<usize> = None;
+        if let Some(tag_expr) = &eval.tag {
+            let ts = dest_tag.unwrap_or_else(|| self.alloc());
+            out.push(IrInstr::Store {
+                slot: ts,
+                value: tag_expr.clone(),
+            });
+            tag_slot = Some(ts);
+        }
+        out.push(IrInstr::Store {
+            slot,
+            value: eval.value.clone(),
+        });
+        if let Some(ts) = dest_tag {
+            if eval.tag.is_none() {
+                let tag_value = match eval.kind {
+                    Kind::Array => IrExpr::DepthOf { slot },
+                    _ => IrExpr::Int(-1),
+                };
+                out.push(IrInstr::Store {
+                    slot: ts,
+                    value: tag_value,
+                });
+            }
+        }
+        match eval.own {
+            Own::Owned => self.transfer(&eval),
+            Own::Borrowed => match eval.kind {
+                Kind::Array => match tag_slot {
+                    Some(ts) => out.push(IrInstr::RetainCond { slot, tag: ts }),
+                    None => out.push(IrInstr::Retain { slot }),
+                },
+                Kind::Unknown => {
+                    let ts = tag_slot.expect("unproven borrowed value carries a tag");
+                    out.push(IrInstr::RetainCond { slot, tag: ts });
+                }
+                Kind::Scalar => {}
+            },
+            Own::Scalar => {}
+        }
+    }
+
+    /// Materialise an eval into a fresh temp slot via the store
+    /// rule, returning an owned eval referencing the temp. Used
+    /// where a slot is required (call args, elements, return).
+    fn materialise(&mut self, eval: Eval, dest_kind: Kind, out: &mut Vec<IrInstr>) -> Eval {
+        let slot = self.alloc();
+        let tag_slot = if dest_kind == Kind::Unknown || eval.tag.is_some() {
+            Some(self.alloc())
+        } else {
+            None
+        };
+        let kind = eval.kind;
+        let own = eval.own;
+        self.store_into(eval, slot, tag_slot, out);
+        let new_own = match own {
+            Own::Scalar => Own::Scalar,
+            _ => Own::Owned,
+        };
+        if new_own == Own::Owned && kind != Kind::Scalar {
+            self.pending.push((slot, tag_slot));
+        }
+        Eval {
+            value: IrExpr::Var {
+                slot,
+                ty: IrType::Unknown,
+            },
+            tag: tag_slot.map(|ts| IrExpr::Var {
+                slot: ts,
+                ty: IrType::Int,
+            }),
+            own: new_own,
+            kind,
+            temp: Some(slot),
+        }
+    }
+
+    fn eval(&mut self, expr: &HirExpr, out: &mut Vec<IrInstr>) -> Eval {
+        match expr {
+            HirExpr::Int(n) => Eval {
+                value: IrExpr::Int(*n),
+                tag: None,
+                own: Own::Scalar,
+                kind: Kind::Scalar,
+                temp: None,
+            },
+            HirExpr::Str(s) => Eval {
+                value: IrExpr::Str(s.clone()),
+                tag: None,
+                own: Own::Scalar,
+                kind: Kind::Scalar,
+                temp: None,
+            },
+            HirExpr::Bool(b) => Eval {
+                value: IrExpr::Bool(*b),
+                tag: None,
+                own: Own::Scalar,
+                kind: Kind::Scalar,
+                temp: None,
+            },
+            HirExpr::Var { name, ty, .. } => {
+                let vs = self
+                    .env
+                    .get(name)
+                    .cloned()
+                    .expect("typechecker proved the variable exists");
+                Eval {
+                    value: IrExpr::Var {
+                        slot: vs.slot,
+                        ty: ty.clone(),
+                    },
+                    tag: vs.tag.map(|ts| IrExpr::Var {
+                        slot: ts,
+                        ty: IrType::Int,
+                    }),
+                    own: if vs.kind == Kind::Scalar {
+                        Own::Scalar
+                    } else {
+                        Own::Borrowed
+                    },
+                    kind: vs.kind,
+                    temp: None,
+                }
+            }
+            HirExpr::Neg(inner) => {
+                let e = self.eval(inner, out);
+                Eval {
+                    value: IrExpr::Neg(Box::new(e.value)),
+                    tag: None,
+                    own: Own::Scalar,
+                    kind: Kind::Scalar,
+                    temp: None,
+                }
+            }
+            HirExpr::Bin {
+                op,
+                left,
+                right,
+                ty,
+            } => {
+                let ir_op = match op {
+                    crate::types::HirBinOp::Add => IrBinOp::Add,
+                    crate::types::HirBinOp::Sub => IrBinOp::Sub,
+                    crate::types::HirBinOp::Mul => IrBinOp::Mul,
+                    crate::types::HirBinOp::Div => IrBinOp::Div,
+                    crate::types::HirBinOp::Mod => IrBinOp::Mod,
+                    crate::types::HirBinOp::Eq => IrBinOp::Eq,
+                    crate::types::HirBinOp::Ne => IrBinOp::Ne,
+                    crate::types::HirBinOp::Lt => IrBinOp::Lt,
+                    crate::types::HirBinOp::Le => IrBinOp::Le,
+                    crate::types::HirBinOp::Gt => IrBinOp::Gt,
+                    crate::types::HirBinOp::Ge => IrBinOp::Ge,
+                    crate::types::HirBinOp::And => IrBinOp::And,
+                    crate::types::HirBinOp::Or => IrBinOp::Or,
+                };
+                if matches!(ir_op, IrBinOp::And | IrBinOp::Or) {
+                    // Short-circuit: materialise the result and
+                    // flush right-side temporaries inside the
+                    // right branch, where they were created.
+                    let mark = self.pending.len();
+                    let l = self.eval(left, out);
+                    let l_temp = self.materialise(l, Kind::Scalar, out);
+                    self.flush(mark, out);
+                    let result = self.alloc();
+                    let mut rhs_out = Vec::new();
+                    let rmark = self.pending.len();
+                    let r = self.eval(right, &mut rhs_out);
+                    let r_temp = self.materialise(r, Kind::Scalar, &mut rhs_out);
+                    rhs_out.push(IrInstr::Store {
+                        slot: result,
+                        value: IrExpr::Bin {
+                            op: IrBinOp::Ne,
+                            left: Box::new(r_temp.value),
+                            right: Box::new(IrExpr::Int(0)),
+                            ty: IrType::Bool,
+                        },
+                    });
+                    self.flush(rmark, &mut rhs_out);
+                    let decided = if matches!(ir_op, IrBinOp::Or) { 1 } else { 0 };
+                    out.push(IrInstr::If {
+                        cond: IrExpr::Bin {
+                            op: IrBinOp::Ne,
+                            left: Box::new(l_temp.value),
+                            right: Box::new(IrExpr::Int(0)),
+                            ty: IrType::Bool,
+                        },
+                        then_body: if matches!(ir_op, IrBinOp::Or) {
+                            vec![IrInstr::Store {
+                                slot: result,
+                                value: IrExpr::Int(decided),
+                            }]
+                        } else {
+                            rhs_out.clone()
+                        },
+                        else_body: if matches!(ir_op, IrBinOp::Or) {
+                            rhs_out
+                        } else {
+                            vec![IrInstr::Store {
+                                slot: result,
+                                value: IrExpr::Int(decided),
+                            }]
+                        },
+                    });
+                    return Eval {
+                        value: IrExpr::Var {
+                            slot: result,
+                            ty: IrType::Bool,
+                        },
+                        tag: None,
+                        own: Own::Scalar,
+                        kind: Kind::Scalar,
+                        temp: None,
+                    };
+                }
+                let l = self.eval(left, out);
+                let r = self.eval(right, out);
+                Eval {
+                    value: IrExpr::Bin {
+                        op: ir_op,
+                        left: Box::new(l.value),
+                        right: Box::new(r.value),
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own: Own::Scalar,
+                    kind: Kind::Scalar,
+                    temp: None,
+                }
+            }
+            HirExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+                ty,
+                ..
+            } => {
+                let mark = self.pending.len();
+                let c = self.eval(cond, out);
+                let c_temp = self.materialise(c, Kind::Scalar, out);
+                self.flush(mark, out);
+                let kind = {
+                    let mut p = ty_proof(ty);
+                    p.join(self.infer.expr_proof(&self.func, then_expr));
+                    p.join(self.infer.expr_proof(&self.func, else_expr));
+                    p.kind()
+                };
+                let slot = self.alloc();
+                let tag_slot = self.alloc();
+                let mut then_out = Vec::new();
+                let bmark = self.pending.len();
+                let t = self.eval(then_expr, &mut then_out);
+                self.store_into(t, slot, Some(tag_slot), &mut then_out);
+                self.flush(bmark, &mut then_out);
+                let mut else_out = Vec::new();
+                let bmark = self.pending.len();
+                let e = self.eval(else_expr, &mut else_out);
+                self.store_into(e, slot, Some(tag_slot), &mut else_out);
+                self.flush(bmark, &mut else_out);
+                out.push(IrInstr::If {
+                    cond: c_temp.value,
+                    then_body: then_out,
+                    else_body: else_out,
+                });
+                let own = if kind == Kind::Scalar {
+                    Own::Scalar
+                } else {
+                    Own::Owned
+                };
+                if own == Own::Owned {
+                    self.pending.push((slot, Some(tag_slot)));
+                }
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: Some(IrExpr::Var {
+                        slot: tag_slot,
+                        ty: IrType::Int,
+                    }),
+                    own,
+                    kind,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::Call { name, args, ty, .. } => {
+                let mark = self.pending.len();
+                let (param_kinds, ret_kind) = self.fn_kinds(name);
+                let mut flat_args: Vec<IrExpr> = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let pk = param_kinds.get(i).copied().unwrap_or(Kind::Unknown);
+                    let e = self.eval(arg, out);
+                    let m = self.materialise(e, pk, out);
+                    // The argument reference transfers to the
+                    // parameter slot; the callee releases it.
+                    self.transfer(&m);
+                    flat_args.push(m.value);
+                    if pk == Kind::Unknown {
+                        flat_args.push(m.tag.expect("unproven arg materialised with tag"));
+                    }
+                }
+                let slot = self.alloc();
+                let tag_slot = if ret_kind == Kind::Unknown {
+                    Some(self.alloc())
+                } else {
+                    None
+                };
+                out.push(IrInstr::CallStore {
+                    slot,
+                    tag: tag_slot,
+                    name: name.clone(),
+                    args: flat_args,
+                });
+                // Argument sub-temporaries die after the call.
+                self.flush(mark, out);
+                let kind = {
+                    let mut p = ty_proof(ty);
+                    if ret_kind == Kind::Array {
+                        p.join(Proof::array());
+                    } else if ret_kind == Kind::Scalar {
+                        p.join(Proof::scalar());
+                    }
+                    p.kind()
+                };
+                let own = if kind == Kind::Scalar && ret_kind != Kind::Unknown {
+                    Own::Scalar
+                } else {
+                    Own::Owned
+                };
+                if own == Own::Owned {
+                    self.pending.push((slot, tag_slot));
+                }
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: tag_slot.map(|ts| IrExpr::Var {
+                        slot: ts,
+                        ty: IrType::Int,
+                    }),
+                    own,
+                    kind,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::ArrayLit { elems, ty } => {
+                let mark = self.pending.len();
+                let elem_kind = match ty {
+                    IrType::Array(elem) => ty_proof(elem).kind(),
+                    _ => Kind::Unknown,
+                };
+                let mut elem_values = Vec::new();
+                let mut first_tag: Option<usize> = None;
+                for elem in elems {
+                    let e = self.eval(elem, out);
+                    let m = self.materialise(e, elem_kind, out);
+                    self.transfer(&m);
+                    if first_tag.is_none() {
+                        if let Some(IrExpr::Var { slot: ts, .. }) = &m.tag {
+                            first_tag = Some(*ts);
+                        }
+                    }
+                    elem_values.push(m.value);
+                }
+                let depth = match ty {
+                    IrType::Array(elem) => match &**elem {
+                        IrType::Array(_) => DepthSpec::Const(depth_of_ty(ty)),
+                        IrType::Unknown => match first_tag {
+                            Some(ts) => DepthSpec::FromTag(ts),
+                            None => DepthSpec::Const(0),
+                        },
+                        _ => DepthSpec::Const(0),
+                    },
+                    _ => DepthSpec::Const(0),
+                };
+                let slot = self.alloc();
+                out.push(IrInstr::ArrayLit {
+                    slot,
+                    elems: elem_values,
+                    depth,
+                });
+                self.flush(mark, out);
+                self.pending.push((slot, None));
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own: Own::Owned,
+                    kind: Kind::Array,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::Index { array, index, ty } => {
+                let base = self.eval(array, out);
+                let base_slot = match &base.value {
+                    IrExpr::Var { slot, .. } if base.temp.is_none() => *slot,
+                    _ => {
+                        let m = self.materialise(base, Kind::Array, out);
+                        // If the base was owned, its pending release
+                        // stays: the element is borrowed from it
+                        // until the statement ends. materialise
+                        // registered a pending entry for the temp;
+                        // keep exactly one.
+                        m.temp.expect("materialised base has a temp slot")
+                    }
+                };
+                let idx = self.eval(index, out);
+                let idx_temp = self.materialise(idx, Kind::Scalar, out);
+                out.push(IrInstr::BoundsCheck {
+                    slot: base_slot,
+                    index: idx_temp.value.clone(),
+                });
+                let kind = ty_proof(ty).kind();
+                Eval {
+                    value: IrExpr::Index {
+                        array: Box::new(IrExpr::Var {
+                            slot: base_slot,
+                            ty: IrType::Unknown,
+                        }),
+                        index: Box::new(idx_temp.value),
+                        ty: ty.clone(),
+                    },
+                    tag: if kind == Kind::Unknown {
+                        Some(IrExpr::TagFromDepth {
+                            array_slot: base_slot,
+                        })
+                    } else {
+                        None
+                    },
+                    own: if kind == Kind::Scalar {
+                        Own::Scalar
+                    } else {
+                        Own::Borrowed
+                    },
+                    kind,
+                    temp: None,
+                }
+            }
+            HirExpr::Push { array, value, ty } => {
+                let mark = self.pending.len();
+                let base = self.eval(array, out);
+                let base_m = self.materialise(base, Kind::Array, out);
+                let elem_kind = match ty {
+                    IrType::Array(elem) => ty_proof(elem).kind(),
+                    _ => Kind::Unknown,
+                };
+                let v = self.eval(value, out);
+                let v_m = self.materialise(v, elem_kind, out);
+                self.transfer(&v_m);
+                let depth = match ty {
+                    IrType::Array(elem) => match &**elem {
+                        IrType::Array(_) => DepthSpec::Const(depth_of_ty(ty)),
+                        IrType::Unknown => {
+                            let ts = match &v_m.tag {
+                                Some(IrExpr::Var { slot: ts, .. }) => *ts,
+                                _ => {
+                                    let ts = self.alloc();
+                                    out.push(IrInstr::Store {
+                                        slot: ts,
+                                        value: IrExpr::Int(-1),
+                                    });
+                                    ts
+                                }
+                            };
+                            DepthSpec::MaxBaseTag {
+                                base: Box::new(base_m.value.clone()),
+                                tag: ts,
+                            }
+                        }
+                        _ => DepthSpec::Const(0),
+                    },
+                    _ => DepthSpec::Const(0),
+                };
+                let slot = self.alloc();
+                out.push(IrInstr::Push {
+                    slot,
+                    base: base_m.value,
+                    value: v_m.value,
+                    depth,
+                });
+                // Base temporary (if owned) dies after the copy.
+                self.flush(mark, out);
+                self.pending.push((slot, None));
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own: Own::Owned,
+                    kind: Kind::Array,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::Len { value, is_string } => {
+                let e = self.eval(value, out);
+                Eval {
+                    value: IrExpr::Len {
+                        value: Box::new(e.value),
+                        is_string: *is_string,
+                    },
+                    tag: None,
+                    own: Own::Scalar,
+                    kind: Kind::Scalar,
+                    temp: None,
+                }
+            }
+        }
+    }
+
+    fn release_slot(&self, slot: usize, tag: Option<usize>, kind: Kind, out: &mut Vec<IrInstr>) {
+        match kind {
+            Kind::Array => out.push(IrInstr::Release { slot }),
+            Kind::Unknown => {
+                if let Some(ts) = tag {
+                    out.push(IrInstr::ReleaseCond { slot, tag: ts });
+                }
+            }
+            Kind::Scalar => {}
+        }
+    }
+
+    fn release_for_stack(&self, out: &mut Vec<IrInstr>) {
+        for (var_slot, var_tag, var_kind, arr_slot) in self.for_stack.iter().rev() {
+            self.release_slot(*var_slot, *var_tag, *var_kind, out);
+            out.push(IrInstr::Release { slot: *arr_slot });
+        }
+    }
+
+    fn stmt(&mut self, stmt: &HirStmt, out: &mut Vec<IrInstr>) {
+        let mark = self.pending.len();
+        match stmt {
+            HirStmt::Decl { name, value, .. } => {
+                let kind = self.var_kind(name);
+                let e = self.eval(value, out);
+                let m = self.materialise(e, kind, out);
+                let slot = self.alloc();
+                let tag = if kind == Kind::Unknown {
+                    Some(self.alloc())
+                } else {
+                    None
+                };
+                // Release the previous iteration's value (slot is
+                // null on first execution; release is null-safe).
+                self.release_slot(slot, tag, kind, out);
+                self.transfer(&m);
+                out.push(IrInstr::Store {
+                    slot,
+                    value: m.value,
+                });
+                if let (Some(ts), Some(tag_expr)) = (tag, m.tag) {
+                    out.push(IrInstr::Store {
+                        slot: ts,
+                        value: tag_expr,
+                    });
+                }
+                self.env.insert(
+                    name.clone(),
+                    VarSlot {
+                        slot,
+                        tag,
+                        kind,
+                        ty: value.ty(),
+                    },
+                );
+                self.releasable.push((slot, tag, kind));
+            }
+            HirStmt::Assign { name, value, .. } => {
+                let vs = self.env.get(name).cloned().expect("declared variable");
+                let e = self.eval(value, out);
+                let m = self.materialise(e, vs.kind, out);
+                self.release_slot(vs.slot, vs.tag, vs.kind, out);
+                self.transfer(&m);
+                out.push(IrInstr::Store {
+                    slot: vs.slot,
+                    value: m.value,
+                });
+                if let (Some(ts), Some(tag_expr)) = (vs.tag, m.tag) {
+                    out.push(IrInstr::Store {
+                        slot: ts,
+                        value: tag_expr,
+                    });
+                }
+            }
+            HirStmt::IndexAssign {
+                name, index, value, ..
+            } => {
+                let vs = self.env.get(name).cloned().expect("declared variable");
+                let idx = self.eval(index, out);
+                let idx_m = self.materialise(idx, Kind::Scalar, out);
+                out.push(IrInstr::BoundsCheck {
+                    slot: vs.slot,
+                    index: idx_m.value.clone(),
+                });
+                let elem_ty = match &vs.ty {
+                    IrType::Array(elem) => (**elem).clone(),
+                    _ => IrType::Unknown,
+                };
+                let elem_kind = ty_proof(&elem_ty).kind();
+                let e = self.eval(value, out);
+                let m = self.materialise(e, elem_kind, out);
+                self.transfer(&m);
+                let depth = match &elem_ty {
+                    IrType::Array(_) => Some(DepthSpec::Const(depth_of_ty(&vs.ty))),
+                    IrType::Unknown => match &m.tag {
+                        Some(IrExpr::Var { slot: ts, .. }) => Some(DepthSpec::MaxOldTag(*ts)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                out.push(IrInstr::IndexStore {
+                    slot: vs.slot,
+                    index: idx_m.value,
+                    value: m.value,
+                    depth,
+                });
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c = self.eval(cond, out);
+                let c_m = self.materialise(c, Kind::Scalar, out);
+                self.flush(mark, out);
+                let mut then_out = Vec::new();
+                for s in then_body {
+                    self.stmt(s, &mut then_out);
+                }
+                let mut else_out = Vec::new();
+                for s in else_body {
+                    self.stmt(s, &mut else_out);
+                }
+                out.push(IrInstr::If {
+                    cond: c_m.value,
+                    then_body: then_out,
+                    else_body: else_out,
+                });
+                return;
+            }
+            HirStmt::While { cond, body } => {
+                let mut cond_out = Vec::new();
+                let cmark = self.pending.len();
+                let c = self.eval(cond, &mut cond_out);
+                let c_m = self.materialise(c, Kind::Scalar, &mut cond_out);
+                self.flush(cmark, &mut cond_out);
+                let mut body_out = Vec::new();
+                for s in body {
+                    self.stmt(s, &mut body_out);
+                }
+                out.push(IrInstr::While {
+                    cond_instrs: cond_out,
+                    cond: c_m.value,
+                    body: body_out,
+                });
+                return;
+            }
+            HirStmt::For {
+                var,
+                array,
+                elem_ty,
+                body,
+                ..
+            } => {
+                let arr = self.eval(array, out);
+                let arr_m = self.materialise(arr, Kind::Array, out);
+                self.transfer(&arr_m);
+                let arr_slot = arr_m.temp.expect("array materialised");
+                let idx_slot = self.alloc();
+                let first_slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot: idx_slot,
+                    value: IrExpr::Int(0),
+                });
+                out.push(IrInstr::Store {
+                    slot: first_slot,
+                    value: IrExpr::Int(1),
+                });
+                let var_kind = self.var_kind(var);
+                let var_slot = self.alloc();
+                let var_tag = if var_kind == Kind::Unknown {
+                    Some(self.alloc())
+                } else {
+                    None
+                };
+                let shadowed = self.env.insert(
+                    var.clone(),
+                    VarSlot {
+                        slot: var_slot,
+                        tag: var_tag,
+                        kind: var_kind,
+                        ty: elem_ty.clone(),
+                    },
+                );
+                // Condition instructions advance the index (so
+                // continue still advances), guarded by first flag.
+                let cond_instrs = vec![IrInstr::If {
+                    cond: IrExpr::Bin {
+                        op: IrBinOp::Eq,
+                        left: Box::new(IrExpr::Var {
+                            slot: first_slot,
+                            ty: IrType::Int,
+                        }),
+                        right: Box::new(IrExpr::Int(1)),
+                        ty: IrType::Bool,
+                    },
+                    then_body: vec![IrInstr::Store {
+                        slot: first_slot,
+                        value: IrExpr::Int(0),
+                    }],
+                    else_body: vec![IrInstr::Store {
+                        slot: idx_slot,
+                        value: IrExpr::Bin {
+                            op: IrBinOp::Add,
+                            left: Box::new(IrExpr::Var {
+                                slot: idx_slot,
+                                ty: IrType::Int,
+                            }),
+                            right: Box::new(IrExpr::Int(1)),
+                            ty: IrType::Int,
+                        },
+                    }],
+                }];
+                let cond = IrExpr::Bin {
+                    op: IrBinOp::Lt,
+                    left: Box::new(IrExpr::Var {
+                        slot: idx_slot,
+                        ty: IrType::Int,
+                    }),
+                    right: Box::new(IrExpr::Len {
+                        value: Box::new(IrExpr::Var {
+                            slot: arr_slot,
+                            ty: IrType::Unknown,
+                        }),
+                        is_string: false,
+                    }),
+                    ty: IrType::Bool,
+                };
+                let mut body_out = Vec::new();
+                // Element store: retain new, release old, store.
+                let elem_temp = self.alloc();
+                body_out.push(IrInstr::Store {
+                    slot: elem_temp,
+                    value: IrExpr::Index {
+                        array: Box::new(IrExpr::Var {
+                            slot: arr_slot,
+                            ty: IrType::Unknown,
+                        }),
+                        index: Box::new(IrExpr::Var {
+                            slot: idx_slot,
+                            ty: IrType::Int,
+                        }),
+                        ty: elem_ty.clone(),
+                    },
+                });
+                let elem_tag_temp = self.alloc();
+                body_out.push(IrInstr::Store {
+                    slot: elem_tag_temp,
+                    value: IrExpr::TagFromDepth {
+                        array_slot: arr_slot,
+                    },
+                });
+                match var_kind {
+                    Kind::Array => body_out.push(IrInstr::Retain { slot: elem_temp }),
+                    Kind::Unknown => body_out.push(IrInstr::RetainCond {
+                        slot: elem_temp,
+                        tag: elem_tag_temp,
+                    }),
+                    Kind::Scalar => {}
+                }
+                self.release_slot(var_slot, var_tag, var_kind, &mut body_out);
+                body_out.push(IrInstr::Store {
+                    slot: var_slot,
+                    value: IrExpr::Var {
+                        slot: elem_temp,
+                        ty: elem_ty.clone(),
+                    },
+                });
+                if let Some(ts) = var_tag {
+                    body_out.push(IrInstr::Store {
+                        slot: ts,
+                        value: IrExpr::Var {
+                            slot: elem_tag_temp,
+                            ty: IrType::Int,
+                        },
+                    });
+                }
+                self.for_stack.push((var_slot, var_tag, var_kind, arr_slot));
+                for s in body {
+                    self.stmt(s, &mut body_out);
+                }
+                self.for_stack.pop();
+                out.push(IrInstr::While {
+                    cond_instrs,
+                    cond,
+                    body: body_out,
+                });
+                self.release_slot(var_slot, var_tag, var_kind, out);
+                out.push(IrInstr::Release { slot: arr_slot });
+                match shadowed {
+                    Some(old) => {
+                        self.env.insert(var.clone(), old);
+                    }
+                    None => {
+                        self.env.remove(var);
+                    }
+                }
+                self.flush(mark, out);
+                return;
+            }
+            HirStmt::Print { value } => {
+                let e = self.eval(value, out);
+                out.push(IrInstr::Print { value: e.value });
+            }
+            HirStmt::Return { value, .. } => {
+                let e = self.eval(value, out);
+                let m = self.materialise(e, self.ret_kind, out);
+                self.transfer(&m);
+                self.flush(mark, out);
+                self.release_for_stack(out);
+                for (slot, tag, kind) in self.releasable.clone().iter().rev() {
+                    self.release_slot(*slot, *tag, *kind, out);
+                }
+                out.push(IrInstr::Return {
+                    value: m.value,
+                    tag: if self.ret_kind == Kind::Unknown {
+                        m.tag
+                    } else {
+                        None
+                    },
+                });
+                return;
+            }
+            HirStmt::Break => out.push(IrInstr::Break),
+            HirStmt::Continue => out.push(IrInstr::Continue),
+        }
+        self.flush(mark, out);
+    }
+
+    fn function(&mut self, func: &HirFunction) -> IrFunction {
+        self.func = func.name.clone();
+        self.env.clear();
+        self.next_slot = 0;
+        self.pending.clear();
+        self.releasable.clear();
+        self.for_stack.clear();
+        let (param_kinds, ret_kind) = self.fn_kinds(&func.name);
+        self.ret_kind = if func.name == "main" {
+            Kind::Scalar
+        } else {
+            ret_kind
+        };
+        let mut params = Vec::new();
+        for (i, name) in func.params.iter().enumerate() {
+            let kind = param_kinds.get(i).copied().unwrap_or(Kind::Unknown);
+            let slot = self.alloc();
+            let tag = if kind == Kind::Unknown {
+                Some(self.alloc())
+            } else {
+                None
+            };
+            params.push(IrParam { slot, tag });
+            self.env.insert(
+                name.clone(),
+                VarSlot {
+                    slot,
+                    tag,
+                    kind,
+                    ty: IrType::Unknown,
+                },
+            );
+            self.releasable.push((slot, tag, kind));
+        }
+        let mut body = Vec::new();
+        match &func.body {
+            HirBody::Expr(expr) => {
+                let mark = self.pending.len();
+                let e = self.eval(expr, &mut body);
+                let m = self.materialise(e, self.ret_kind, &mut body);
+                self.transfer(&m);
+                self.flush(mark, &mut body);
+                for (slot, tag, kind) in self.releasable.clone().iter().rev() {
+                    self.release_slot(*slot, *tag, *kind, &mut body);
+                }
+                body.push(IrInstr::Return {
+                    value: m.value,
+                    tag: if self.ret_kind == Kind::Unknown {
+                        m.tag
+                    } else {
+                        None
+                    },
+                });
+            }
+            HirBody::Block(stmts) => {
+                for s in stmts {
+                    self.stmt(s, &mut body);
+                }
+                if func.name == "main" {
+                    for (slot, tag, kind) in self.releasable.clone().iter().rev() {
+                        self.release_slot(*slot, *tag, *kind, &mut body);
+                    }
+                } else {
+                    // Fallthrough (unreachable when every path
+                    // returns): release and return a scalar.
+                    for (slot, tag, kind) in self.releasable.clone().iter().rev() {
+                        self.release_slot(*slot, *tag, *kind, &mut body);
+                    }
+                    body.push(IrInstr::Return {
+                        value: IrExpr::Int(0),
+                        tag: if self.ret_kind == Kind::Unknown {
+                            Some(IrExpr::Int(-1))
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+        IrFunction {
+            name: func.name.clone(),
+            params,
+            ret_tag: func.name != "main" && self.ret_kind == Kind::Unknown,
+            body,
+        }
+    }
+}
+
+/// Lower a typechecked HIR module to RC IR.
+pub fn lower(module: &HirModule) -> IrModule {
+    let mut infer = Infer::new(module);
+    infer.run();
+    let mut lower = Lower {
+        infer: &infer,
+        func: String::new(),
+        env: HashMap::new(),
+        next_slot: 0,
+        pending: Vec::new(),
+        releasable: Vec::new(),
+        for_stack: Vec::new(),
+        ret_kind: Kind::Scalar,
+    };
+    let functions = module.functions.iter().map(|f| lower.function(f)).collect();
+    IrModule { functions }
+}

@@ -1479,3 +1479,93 @@ Controls passed at base (direct borrowed return, caller-variable
 argument, concrete borrowed clone, recursive growth, direct
 element aliasing, fresh-vs-local headline).
 201 tests (180 Rust + 21 Go).
+
+## 29. v2.0.0 — Reference counting replaces provenance ownership (16 Dec 2026)
+
+Round-11 REJECT: three execution-confirmed HIGHs. SEC11-1
+`FreshBorrowed` laundered a borrowed element (`[a[0]][0]` and
+wrap/push/local/borrowing/index-assign/push-base forms printed
+`[777]/[7]/[777]`, depth-3 segfaulted); SA11-2 an owned risky
+container returned Fresh (`[777]/[777]`); SA11-3 consumed-argument
+escape marking gaps (`[777]/[777]`, `1/[777]/[777]`). Seventh
+consecutive REJECT (rounds 4–11). Zyel's directive: stop patching
+triggers one by one; re-audit the ownership model from the
+foundation and prove the invariant before implementing.
+
+Foundation audit (`OWNERSHIP-FOUNDATION.md`): the provenance model
+maintained "exactly one owner, freed exactly once" through local
+annotations over Pos × Prov × VarState × Summary × boundaries ×
+type-provenness; information was lost at summaries, containment
+laundering, and joins, so each fix's mechanism hosted the next
+HIGH. Candidates compared: clone-on-store, RC, arena, prove
+provenance, GC/regions/borrow checker/monomorphization+ownership.
+Chosen: reference counting, harness first. Zyel approved:
+"Gas RC: bangun harness bukti dulu, baru implementasi".
+
+Phase 1, proof harness before implementation (`harness/`):
+independent oracle interpreter written from README/examples
+(shared-reference semantics, shares no code with the compiler),
+exhaustive-to-a-bound enumeration (272 generated: 15 producers ×
+12 placements + 33 return-escape bodies × {fresh-temp, live-var} +
+depth-3 + stash/sink + controls; ≤2 helpers + main, depth ≤3, one
+suspect per program, sentinel `[777]`), round 4–11 trigger corpus
+(44), leak mode (18 loop-amplified shapes under `ulimit -v`
+16384 KB; calibration: flat control passes at 6144 KB, nested leak
+fails to 24576 KB). Against v1.0.6: 272/334 pass (corpus 32/44,
+enum 236/272, leak 4/18) — all 12 round-11 corpus programs fail,
+rounds 4–10 corpus 32/32 pass, plus generated return-escape
+UAFs/crashes, 11 boundary-clone semantic divergences, 6
+use-after-move rejections, 14 leak failures. Recorded in
+`harness/V106-RESULTS.md`. Only then was RC implemented.
+
+Phase 2, RC as built (`compiler/src/rc.rs` replaces `borrow.rs`,
+deleted): header `[refcount][length][depth]`; one store rule for
+decl/assign slot, container element, push value, index-assign
+value, call argument, return — owned transfers, borrowed retains,
+scalar does nothing; recursive release frees nested elements;
+released slots are nulled so loop re-entry cannot double-release.
+Deviation from the foundation doc's stage (b)(1), recorded in
+`OWNERSHIP-FOUNDATION.md` §6: a header-flag announced leak is not
+sound, because an unproven value can escape to a counted consumer
+more than once (`b := a[0]`; `use(b); use(b)`) and the second
+release underflows — announcing does not fix the count. Shipped
+design closes the corner exactly: unproven values travel with a
+runtime depth tag (`-1` scalar/string, `>=0` array depth) in a
+second slot/argument/return word, retain/release conditional on
+the tag, container depth set from the element tag at construction.
+Invariant: refcount equals live references (slots + elements +
+temporaries + in-flight arguments/returns), free exactly at zero,
+no leak corner, monomorphization not needed for exactness. Cost:
+3-word header, retain/release at stores, one tag word in flight
+for polymorphic values only. Reference cycles are impossible
+(occurs check rejects infinite types), so no cycle collector.
+Definite assignment moved into the type checker: a variable
+declared in a branch/loop and used after is still a compile error
+(`may not be initialized here`).
+
+Semantics changes (grammar unchanged, hence major bump):
+sharing/write-through everywhere (containment no longer clones);
+use-after-move errors gone — previously rejected programs compile;
+dialog retired: `--interactive`/`--strict`/`grass.policy` accepted
+and validated (dangling symlink still errors) but inert with a
+one-line note, decision JSON always empty, no policy written.
+That retires the v0.7 signature feature; stated plainly in README.
+Examples rewritten: `dialog.grass` prints `[5]/[5]`,
+`ownership.grass` is the RC proof program. Version 2.0.0
+everywhere (Cargo, grassc, Go CLI).
+
+Evidence: harness 334/334 against release grassc (corpus 44/44,
+enum 272/272, leak 18/18, zero allow-leak entries;
+`harness/V200-RESULTS.md`), integrated into `scripts/test.sh`
+(missing python3 fails loudly; Termux `pkg install python`).
+207 automated tests (186 Rust + 21 Go), 0 skips; clippy 0
+warnings, go vet/gofmt clean; all 12 examples exact vs the oracle.
+New RC tests: cycles as type errors, duplicate unproven escape
+exact in a capped loop, stash/pick/sink/first/wrap sharing,
+nested arrays freed in a capped loop, for-store-inside-while
+regression (the nulled-slot bug the harness caught at 332/334),
+dialog sharing. Audit-shape tests from rounds 6–10 re-asserted
+under sharing semantics. Claim is exhaustive-to-the-bound, not
+formal proof. Leaks remaining: none by design; memory is not
+reclaimed only on process exit, runtime trap, or OOM. Phone
+v2.0.0 NOT VERIFIED.

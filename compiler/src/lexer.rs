@@ -274,7 +274,11 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     ));
                 }
                 tokens.push(Token {
-                    kind: if c == '&' { TokenKind::AndAnd } else { TokenKind::OrOr },
+                    kind: if c == '&' {
+                        TokenKind::AndAnd
+                    } else {
+                        TokenKind::OrOr
+                    },
                     line,
                     column: start_col,
                 });
@@ -427,7 +431,11 @@ mod tests {
 
     #[test]
     fn lexes_hello_world() {
-        let toks = lex("test.grass", "fn main() {\n    print(\"Hello, Grass\")\n}\n").unwrap();
+        let toks = lex(
+            "test.grass",
+            "fn main() {\n    print(\"Hello, Grass\")\n}\n",
+        )
+        .unwrap();
         let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
         assert_eq!(
             kinds,
@@ -476,7 +484,11 @@ mod tests {
 
     #[test]
     fn lexes_v02_operators_and_keywords() {
-        let toks = lex("test.grass", "x := 1 + 2 * 3\nif x >= 10 { print(x) } else { print(0) }\nwhile x != 0 { x = x - 1 }").unwrap();
+        let toks = lex(
+            "test.grass",
+            "x := 1 + 2 * 3\nif x >= 10 { print(x) } else { print(0) }\nwhile x != 0 { x = x - 1 }",
+        )
+        .unwrap();
         let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
         assert_eq!(
             kinds,

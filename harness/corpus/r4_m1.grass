@@ -1,0 +1,6 @@
+# corpus r4_m1 - audit trigger, expected output from harness/oracle.py
+fn main() { a := [1]
+ b := [2]
+ print(if true { a } else { b })
+ print(a)
+ print(len(if false { a } else { b })) }

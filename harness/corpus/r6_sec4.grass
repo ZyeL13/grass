@@ -1,0 +1,6 @@
+# corpus r6_sec4 - audit trigger, expected output from harness/oracle.py
+fn first(a) => a[0]
+fn main() { r := first([[7]])
+ e := [777]
+ print(r)
+ print(e) }

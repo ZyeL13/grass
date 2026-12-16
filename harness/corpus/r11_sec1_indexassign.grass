@@ -1,0 +1,9 @@
+# corpus r11_sec1_indexassign - audit trigger, expected output from harness/oracle.py
+fn f(a) => [a[0]][0]
+fn main() { m := [[7]]
+ c := [[0]]
+ c[0] = f(m)
+ e := [777]
+ print(m[0])
+ print(c[0])
+ print(e) }

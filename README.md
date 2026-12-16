@@ -1,29 +1,33 @@
-# Grass v1.0.6 — Memory safe. Developer sane. Touch grass.
+# Grass v2.0.0 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
-Grass is a new programming language: Rust-level safety with Go-level
-simplicity, Python-inspired syntax. Its identity is the **Interactive
-Compiler** — *"a language that asks before it assumes."*
+Grass is a new programming language: Rust-inspired safety with
+Go-level simplicity, Python-inspired syntax. Ownership is
+**reference counting** (v2.0.0): arrays are shared, writes alias,
+and the last reference frees — exactly, with no garbage collector
+and no ownership annotations.
 
 Repo: https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
-**v0.6 is the first version that frees memory.** v0.3 proved the
-language can compose (functions), v0.4 gave it a type system
-(`compiler/src/types.rs`, immutable-by-default variables), v0.5 put
-arrays on the heap. v0.6 adds **ownership** (`compiler/src/borrow.rs`):
-every array has exactly one owner, the compiler inserts the `free`
-calls, and using an array after giving it away is a compile error —
-Rust-style safety, inferred, with no annotations and no garbage
-collector. **v0.7 is the first version that asks.** Where ownership
-is genuinely ambiguous — an `if` value owned on one branch and
-borrowed on the other — Grass presents the trade-off instead of
-assuming: `--interactive` asks once and records the answer in
-`grass.policy` next to the source, `--strict` refuses without a
-policy, and the default auto mode picks the safe answer and states
-its cost. Every strategy on offer is memory-safe; they differ only
-in cost. Human confirmation never replaces the safety proof.
+**v2.0.0 replaced the ownership model, not the grammar.** v0.6–v1.0.6
+tracked provenance (moves, borrows, boundary deep-clones, declared
+leaks) and asked the programmer about ambiguous cases (the v0.7
+Interactive Compiler dialog). Seven consecutive independent audits
+(rounds 4–11) rejected that model: every fix closed its headline
+shapes and a HIGH remained one boundary deeper. The foundation audit
+(`OWNERSHIP-FOUNDATION.md`) concluded the invariant could not be
+maintained through local annotations, so v2.0.0 counts references
+instead: every array block is `[refcount][length][depth][elems...]`,
+retain/release are inserted at syntactic sites, and values whose
+type is not proven (polymorphic parameters/locals/returns) travel
+with a runtime depth tag so their counting is exact too — no
+declared-leak corner. The dialog retired with the ambiguity it
+asked about: `--interactive`, `--strict` and `grass.policy` are
+accepted and validated but inert. That is a real loss of a signature
+feature, stated plainly; what it bought is an invariant that can be
+stated in one sentence and checked exhaustively to a bound (below).
 
 ```grass
 fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
@@ -63,33 +67,36 @@ out-of-range index prints `grass: index 5 out of bounds (array length
 immutable array's elements cannot change either; `:=` / `let mut`
 arrays can be index-assigned.
 
-Ownership (v0.6): every array has exactly one owner. `b := a`
-*moves* the array — `a` is empty afterwards, and using it is a
-compile error that names where the array went (`cannot use 'a': its
-array was moved to 'b'`). Assigning `a` a new array revives it.
-Looking at an array does not take it: `len(a)`, `a[0]`, `print(a)`,
-and passing it to a function that only looks are *borrows*. Storing
-a call result that may be the argument itself (`c := id(b)`) moves
-it; an element (`row := m[0]`) is borrowed from its array, never
-owned. Owned arrays are freed at the end of `main`, on reassignment,
-each loop iteration for loop-declared arrays, and at statement end
-for temporaries like `print([1, 2])`. Numbers, strings and booleans
-still copy freely. Honest limits, stated not hidden (the full
-list): elements of a dropped nested array are not freed yet (only
-the outer block), and replacing an element leaks the old element;
-a variable that owns on one branch and borrows on another is not
-dropped; an `if` value mixing a moved variable with a borrowed
-element is treated as borrowed, leaking the variable side;
-recursive summaries assume the result may alias any parameter,
-and may leak an untaken fresh argument. Boundary deep clones
-(see limits below) are announced as `boundary-clone` decisions.
-Each is a possible leak in rare cases, never a double-free or a
-dangling pointer — and borrowed-element safety is load-bearing on
-the nested-element leak, so nested freeing must re-audit every
-borrowed-element case before it lands. See
-`examples/ownership.grass`. (Audit round 4 found a use-after-free
-in the first v0.6.0 version of this analysis; v0.6.1 fixes it —
-BUILD-REPORT §17.)
+Ownership (v2.0.0, reference counting): `b := a` *shares* the
+array — both names stay usable, and a write through one is visible
+through the other. There are no moves and no use-after-move errors.
+Passing an array to a function, storing a call result, taking an
+element out of a container (`row := m[0]`, `row := first(m)`),
+storing into a container or `push` — all share, all alias
+truthfully. The compiler inserts retain/release at every store,
+return, reassignment, loop iteration and scope exit; when a
+refcount reaches zero the block is freed, recursively for nested
+arrays. Numbers, strings and booleans copy freely. Reference cycles
+cannot be constructed — the type checker's occurs check rejects
+infinite types (`a[0] = a` is a type error) — so RC needs no cycle
+collector. Costs, stated not hidden: a 3-word header per array
+block, retain/release instructions at stores, and one extra tag
+word in flight for polymorphic values only. See
+`examples/ownership.grass` and `examples/dialog.grass`.
+
+The invariant: **refcount equals live references** (slots +
+elements + temporaries + in-flight arguments/returns), freed
+exactly at zero. Evidence, honestly bounded: a proof harness
+(`harness/`) with an independent oracle interpreter checks 334
+programs — exhaustive enumeration to a stated bound (272 generated:
+15 producers × 12 placements + 33 return-escape bodies × caller
+forms, depth ≤3, sentinel-observed), the round 4–11 trigger corpus
+(44), and 18 leak shapes flat under a memory cap. The harness was
+built first and proven against v1.0.6, where it caught all round-11
+HIGHs (272/334 pass); under RC it passes 334/334 with no leak
+allowances. That is exhaustive-to-the-bound evidence, not a formal
+proof — ASan/Valgrind/enumeration are dynamic detection, and the
+claim is exactly as strong as the bound in `harness/README.md`.
 
 ```grass
 fn sum_from(a, i) => if i >= len(a) { 0 } else { a[i] + sum_from(a, i + 1) }
@@ -103,11 +110,13 @@ fn main() {
 }
 ```
 
-v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (201 automated tests), and known limits are
-leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
-is a whole program in the language. 1.x candidates: RC fallback,
-maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
+v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
+only ownership semantics (sharing everywhere, use-after-move errors
+gone, dialog inert) — hence the major bump. What exists is tested
+(207 automated tests + the 334-program proof harness).
+`examples/sieve.grass` is a whole program in the language. Future
+candidates: maps, package manager, LSP, LLVM backend, JSON/HTTP arc
+— all parked until the foundation passes audit.
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -116,32 +125,29 @@ lines; `grass fmt --check` verifies without writing. Line content
 is otherwise untouched.
 
 Block functions (v0.9): `fn name(params) { ... return expr }`
-alongside one-line `=>` bodies. Every path must return (checked),
-parameters are mutable, owned locals drop at the return after the
-value is stored, and return provenance joins into the same summary
-machinery as expression bodies. See `examples/blockfn.grass`.
+alongside one-line `=>` bodies. Every path must return (checked)
+and parameters are mutable. See `examples/blockfn.grass`.
 
 Collections QoL (v0.8): `push(a, v)` returns a grown copy —
-write `a = push(a, v)`; the original keeps its owner, so borrowers
-stay valid. Exact-size allocation, no capacity header: building by
+write `a = push(a, v)`; the original is untouched and the elements
+are shared with the copy. Exact-size allocation: building by
 repeated push copies O(n^2) words, stated here rather than hidden.
-`for x in a { ... }` walks an array (x is a borrowed element),
+`for x in a { ... }` walks an array (x aliases each element),
 `break`/`continue` work in both loops, and `&&`/`||` short-circuit
 (`x != 0 && 10 / x > 1` is safe). See `examples/collections.grass`.
 
-The dialog (v0.7): `b := if c { x } else { m[0] }` is owned on one
-branch and borrowed on the other. Three strategies, all safe:
-**Flexible** (`clone`) copies the borrowed branch so `b` is fully
-owned, at the cost of a copy; **Lightweight** (`leak`) treats `b`
-as borrowed — no copy, but the owned branch may leak; **Fast**
-(`reject`) refuses the program so you restructure. Auto mode picks
-Lightweight and says so; `--interactive` asks and writes
-`ambiguous-ownership = "..."` to `grass.policy`; `--strict` errors
-until a policy exists. The compiler core (`grassc`) never prompts:
-it reports decisions as JSON and the Go CLI renders the dialogue —
-see `examples/dialog.grass`.
+The dialog (v0.7, retired v2.0.0): `b := if c { x } else { m[0] }`
+used to be owned on one branch and borrowed on the other, and Grass
+asked which cost you preferred (Flexible/clone, Lightweight/leak,
+Fast/reject), recording the answer in `grass.policy`. Reference
+counting has no such trade-off: `b` shares, the write aliases, the
+last reference frees. `--interactive`, `--strict` and
+`grass.policy` are still accepted (the policy file is validated, a
+dangling symlink still errors) but inert, with a one-line note —
+old invocations keep working and change nothing. See
+`examples/dialog.grass`.
 
-The v1.0 grammar is frozen as exactly this shape:
+The grammar (frozen at v1.0.0, unchanged in v2.0.0) is exactly this shape:
 
 ```text
 program     := fn_def+
@@ -176,39 +182,19 @@ call        := ident "(" [expr ("," expr)*] ")"
 
 Values are 64-bit integers, strings, booleans, and arrays of those
 (nested arrays work; printing them does not — print the elements).
-Anything else is a clean diagnostic, not a crash. Deliberate v1.0
-limits (each with a diagnostic, never a silent miscompile): no
-string or array comparison, no string indexing, no chained
-comparisons (`a < b < c`), no type annotations, division or
-remainder by zero traps at runtime, integer overflow wraps
-silently, nested array elements are not freed yet (only the outer block;
-borrowed-element safety depends on this), and a value whose
-provenance is not proven owned-fresh on all paths — borrowed
-from a fresh temporary, exactly aliasing a dropping local, a
-borrowed element contained in a container/call/push/index-assign
-result (`[a[0]]`, `wrap(a[0])`, `push(a, v)`), or a recursive
-result that may be an element of a fresh argument — whose type is not
-proven concrete leaks instead of dangling: declared as a
-`declared-leak` decision and honoured (the container really
-leaks, temporary frees are stripped, and local drops that
-would free the leaked value are suppressed; audit
-SEC7-4/SA8-2/SA9-3/SEC10-1). Where such a value's type is proven (by
-the value, its elements, or the assignment target — never by an
-unrelated call argument, audit SA10-1), the
-compiler deep-copies it at the ownership boundary instead —
-return, store, call argument, index-assign, push value, and
-container element are all boundaries, with no shape
-exceptions; when that copy changes observable aliasing
-(writes through the copy do not alias the original) it is
-announced as a `boundary-clone` decision, never silent
-(audit SA8-4/SEC9-5, rounds 9-10; direct borrowing such as
-`row := m[0]` still aliases truthfully, containment clones).
-A recursive function whose result may
-alias several parameters may leak an untaken fresh argument;
-that limit is stated here rather than cloned around, because
-cloning would break move semantics. Type and
-ownership errors point at the exact line *and* column; the message
-always names the variable or operator involved.
+Anything else is a clean diagnostic, not a crash. Deliberate limits
+(each with a diagnostic, never a silent miscompile): no string or
+array comparison, no string indexing, no chained comparisons
+(`a < b < c`), no type annotations, division or remainder by zero
+traps at runtime, integer overflow wraps silently. A variable
+declared inside a branch or loop and used after it is a compile
+error (`may not be initialized here`) — definite assignment is
+checked, because reading it could load an empty slot. Memory:
+arrays are freed exactly when their last reference goes away,
+nested elements included; the only ways memory is not reclaimed
+are process exit, a runtime trap (div-by-zero, out-of-bounds), and
+out-of-memory itself. Type errors point at the exact line *and*
+column; the message always names the variable or operator involved.
 
 ## Architecture
 
@@ -224,7 +210,7 @@ GO  ·  grass CLI            cmd/grass/        (Go 1.27)
     |    grassc compile <file> -o <out> --diagnostics-json
     v
 RUST · grassc               compiler/         (Rust 1.100.1)
-    |  lexer -> parser -> AST -> types (HIR) -> borrow -> IR
+    |  lexer -> parser -> AST -> types (HIR) -> rc -> IR
     |  Cranelift codegen -> object file -> link with `cc`
     v
 Native executable (puts "Hello, Grass")
@@ -310,32 +296,32 @@ and runs the Hello World. Full steps: [TERMUX.md](TERMUX.md).
 | `grass version` | Versions of `grass` and of the `grassc` it found. |
 | `grass fmt [--check] <file>` | Conservative formatter (reindent, trim, collapse blank lines); `--check` verifies without writing. |
 
-`run` / `build` / `check` accept `--interactive` (ask about
-ambiguous ownership, record the answer in `grass.policy`) and
-`--strict` (refuse ambiguous ownership without a policy).
+`run` / `build` / `check` accept `--interactive` and `--strict`
+for compatibility; both are inert since v2.0.0 (one-line note),
+as is a `grass.policy` file next to the source (validated, then
+ignored).
 
 `grassc` lookup order: `$GRASS_GRASSC` → next to the `grass` binary
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v1.0 (1.x candidates)
+## What is deliberately NOT in v2.0.0
 
-- RC fallback, user-facing `clone()`, freeing nested array elements
-- More decision kinds (v0.7 asks about ambiguous ownership only)
-- Package manager, modules, imports
+- Maps, package manager, modules, imports
 - LSP / `grass test`
-- Type annotations, custom types,
-  string/array comparison, string indexing, maps,
-  `main:` as an entry point (`fn main()` stays)
-- LLVM backend, codegen optimisations (Cranelift `opt_level = none` on purpose; the compiler's own Cargo release profile is `opt-level = 2`)
+- Type annotations, custom types, string/array comparison,
+  string indexing, `main:` as an entry point (`fn main()` stays)
+- LLVM backend, codegen optimisations (Cranelift `opt_level = none`
+  on purpose; the compiler's own Cargo release profile is
+  `opt-level = 2`)
+- A user-facing `clone()` — sharing is the semantics now; copy
+  explicitly with `push` tricks if you need independence
 
-Each of those is a later version. The v0.7 scope was chosen by zyel
-on 13 Dec 2026: the interactive dialog + policy file, on top of the
-v0.6 ownership foundation. The wider "Grass
-Native Expression v0" proposal (`=>` function bodies, `type`
-declarations, `|>` pipelines, `?` error propagation, `match`) is a
-roadmap, not one version — see `ROADMAP.md` and `BUILD-REPORT.md`
-§12–§17.
+Each of those is a later version, gated on the foundation passing
+audit first. The wider "Grass Native Expression v0" proposal
+(`type` declarations, `|>` pipelines, `?` error propagation,
+`match`) is a roadmap, not one version — see `ROADMAP.md` and
+`BUILD-REPORT.md` §12–§29.
 
 ## Troubleshooting
 
@@ -370,8 +356,8 @@ grass/
 ├── examples/functions.grass  everyday untyped functions
 ├── examples/letmut.grass  the v0.4 proof program (let / let mut / :=)
 ├── examples/arrays.grass  the v0.5 proof program (arrays + bubble sort)
-├── examples/ownership.grass  the v0.6 proof program (moves, borrows, drops)
-├── examples/dialog.grass  the v0.7 proof program (asks before it assumes)
+├── examples/ownership.grass  the v2.0.0 proof program (sharing, write-through, nested freeing)
+├── examples/dialog.grass  the retired-dialog program (sharing; flags inert)
 ├── examples/collections.grass  the v0.8 proof program (push/for/logic)
 ├── examples/blockfn.grass  the v0.9 proof program (block functions)
 ├── examples/sieve.grass  the v1.0 proof program (sieve + stats)
@@ -388,13 +374,19 @@ grass/
 │       ├── lexer.rs     source text -> tokens (+ lexer tests)
 │       ├── ast.rs       tokens -> AST (parser) (+ parser tests)
 │       ├── types.rs     AST -> typecheck + HIR (inference, let/mut)
-│       ├── borrow.rs    HIR -> ownership analysis (moves, drops)
-│       ├── ir.rs        HIR -> Grass IR (slots + lowering)
+│       ├── rc.rs        HIR -> RC placement (retain/release, depth tags)
+│       ├── ir.rs        Grass IR (slots + RC instructions)
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
 │       └── diag.rs      diagnostics (human + JSON)
+├── harness/             proof harness: oracle + enumeration + corpus + leak
+│   ├── oracle.py        independent interpreter (shared-reference semantics)
+│   ├── enumerate.py     334-program gate vs a given grassc
+│   ├── corpus/          round 4–11 trigger programs (44)
+│   └── V106-RESULTS.md  harness vs v1.0.6 (catches round-11 HIGHs)
+├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
-    └── test.sh          run the whole test suite (cargo test + go test)
+    └── test.sh          cargo test + go test + proof harness
 ```
 
 ## Tests
@@ -403,7 +395,7 @@ grass/
 ./scripts/test.sh
 ```
 
-201 automated tests (180 Rust + 21 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+207 automated tests (186 Rust + 21 Go) plus the 334-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -435,21 +427,15 @@ grass/
   index-assigning an immutable array, array equality, printing a
   nested array), inference soundness (infinite type refused; a
   caller defined before its callee is still type-checked against
-  what the callee demands), ownership (move and revive, use-after-move
-  naming the new owner at the exact column, borrow vs move through
-  `id`, borrowed elements surviving reassignment, `wrap` consuming
-  its argument, loop declarations dropping the previous iteration,
-  temporaries freed, recursive results aliasing their argument,
-  maybe-moved in a branch, declared-in-branch used after, moving
-  twice into one literal, index-assigning a moved array, numbers
-  still copying), audit-round regressions written test-first
-  (rounds 6-10: provenance/join/temp discipline, stored push over
-  fresh bases, declared leaks honoured, silent-leak shapes under
-  a memory cap, decision reporting, boundary risk markers
-  propagated through containers/calls/push/index, contained
-  borrowed elements, mention-only markers, borrowing-position
-  temporaries), deterministic
-  fuzzing (6,000 cases, compiler must never panic), property
+  what the callee demands),   ownership under RC (use-after-move legal sharing, id/wrap/stash/
+  pick/sink aliasing, branch alias, same array twice in one literal,
+  index-assign through alias, declared-in-branch still rejected,
+  reference cycles as type errors, duplicate unproven escape exact
+  in a loop under a memory cap, nested arrays freed in a loop,
+  for-store-inside-while regression, dialog sharing), audit-round
+  regression shapes from rounds 6–10 re-asserted under sharing
+  semantics (exact stdout, no decisions announced), silent-leak
+  shapes flat under a memory cap, deterministic fuzzing (6,000 cases, compiler must never panic), property
   ownership sentinels (23 shapes), golden diagnostics, a `while`
   condition
   that is itself an
@@ -462,16 +448,18 @@ grass/
   hello.o` works; a failed link never deletes a pre-existing `.o` file;
   the `grassc` lookup order (PATH beats a stale checkout, no
   debug fallback, `$GRASS_GRASSC` wins over all); `grass version`
-  rejecting extra arguments; the interactive dialog disclosing
-  the clone fallback and reporting the downgrade on later runs;
-  dangling `grass.policy` symlinks erroring; decision notes
-  (declared-leak guidance, boundary-clone announcement) staying
-  honest; interactive EOF not suppressing later decision notes
-  and answered dialogs not duplicating them; and a directory
-  `$GRASS_GRASSC` rejected clearly.
+  rejecting extra arguments; `--interactive` / `--strict` /
+  `grass.policy` inert under RC (note printed, no dialog, no policy
+  written, sharing semantics); dangling `grass.policy` symlinks
+  still erroring; no decision notes under RC; `grass version`
+  reporting 2.0.0; and a directory `$GRASS_GRASSC` rejected clearly.
+
+- **Proof harness** (`harness/`): oracle-checked enumeration +
+  corpus + leak gate described above; `V106-RESULTS.md` records it
+  catching the v1.0.6 failures before RC existed.
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§28 for the audit
-follow-up and the v0.2–v1.0.6 build records, including the
-round 4–10 ownership audits (each REJECT fixed test-first).
+come back silently. See `BUILD-REPORT.md` §8–§29 for the audit
+follow-up and build records, including the round 4–11 ownership
+audits and the v2.0.0 foundation replacement.

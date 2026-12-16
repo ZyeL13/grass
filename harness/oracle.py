@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""Oracle interpreter for Grass — the semantic reference for the RC harness.
+
+Written from README.md (grammar + stated semantics) and examples/*.grass.
+Shares no code with compiler/ (borrow.rs / codegen.rs / types.rs).
+
+Semantics defined here (the observable contract RC v2.0.0 must preserve):
+  * Shared references: arrays are heap objects; assignment, argument
+    passing, container storage, index reads and returns all alias the
+    same object. Writes through one alias are visible through every
+    other alias (write-through). There is no move semantics and no
+    use-after-move in the oracle: `b := a; print(a)` prints the array.
+  * push(a, v) returns a NEW outer array (grown copy) whose elements
+    are the same objects as a's elements plus v; `a` itself is
+    unchanged in length.
+  * Integers are signed 64-bit, wrapping on overflow (+, -, *, unary -).
+    Division truncates toward zero; % takes the sign of the dividend
+    (C semantics, as in the compiled programs).
+  * Division / remainder by zero traps: the program exits nonzero
+    with no extra output (132 = 128 + SIGILL for /, 136 = 128 +
+    SIGFPE for %, mirroring the compiled traps).
+  * Index out of bounds prints, to stdout,
+        grass: index <i> out of bounds (array length <n>)
+    and exits 1. This applies to reads and index-assignments.
+  * print: ints decimal, bools `true`/`false`, strings raw, arrays
+    one level: [1, 2] / [true, false] / [a, b] (elements separated by
+    ", "). Nested arrays are not printable in Grass (compile error in
+    the compiler); the oracle renders a nested element recursively so
+    it never crashes on such a program, but harness programs must not
+    rely on that rendering.
+  * len works on arrays and strings. && / || short-circuit.
+  * A step limit (default 5,000,000 statement/expression steps) stops
+    runaway programs; exceeding it exits 124 with a note on stderr.
+
+CLI:  python3 harness/oracle.py file.grass
+stdout is the program's stdout; the exit code mirrors the program.
+Parse/runtime type errors (programs the compiler would reject) exit 2
+with the message on stderr — the harness treats those as oracle errors,
+not as expected program behaviour.
+"""
+import sys
+
+sys.setrecursionlimit(100000)
+
+I64_MIN = -(1 << 63)
+MASK = (1 << 64) - 1
+
+
+def wrap(n):
+    n &= MASK
+    return n - (1 << 64) if n >= (1 << 63) else n
+
+
+class GrassError(Exception):
+    """Parse error or oracle-side type error (compiler would reject)."""
+
+
+class Trap(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class ReturnExc(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+class BreakExc(Exception):
+    pass
+
+
+class ContinueExc(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- lexer
+KEYWORDS = {
+    "fn", "let", "mut", "if", "else", "while", "for", "in",
+    "break", "continue", "return", "print", "len", "push",
+    "true", "false",
+}
+MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
+SINGLE = set("+-*/%<>=!(){}[],;")
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "0": "\0"}
+
+
+class Tok:
+    __slots__ = ("kind", "val", "line")
+
+    def __init__(self, kind, val, line):
+        self.kind, self.val, self.line = kind, val, line
+
+    def __repr__(self):
+        return f"Tok({self.kind},{self.val!r})"
+
+
+def lex(src):
+    toks, i, line, n = [], 0, 1, len(src)
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            i += 1
+        elif c in " \t\r":
+            i += 1
+        elif c == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c.isdigit():
+            j = i
+            while j < n and src[j].isdigit():
+                j += 1
+            toks.append(Tok("num", int(src[i:j]), line))
+            i = j
+        elif c == '"':
+            j, out = i + 1, []
+            while j < n and src[j] != '"':
+                if src[j] == "\\" and j + 1 < n:
+                    out.append(ESCAPES.get(src[j + 1], src[j + 1]))
+                    j += 2
+                elif src[j] == "\n":
+                    raise GrassError(f"line {line}: unterminated string")
+                else:
+                    out.append(src[j])
+                    j += 1
+            if j >= n:
+                raise GrassError(f"line {line}: unterminated string")
+            toks.append(Tok("str", "".join(out), line))
+            i = j + 1
+        elif c.isalpha() or c == "_":
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            toks.append(Tok(word if word in KEYWORDS else "ident", word, line))
+            i = j
+        elif src[i:i + 2] in MULTI:
+            toks.append(Tok(src[i:i + 2], src[i:i + 2], line))
+            i += 2
+        elif c in SINGLE:
+            toks.append(Tok(c, c, line))
+            i += 1
+        else:
+            raise GrassError(f"line {line}: unexpected character {c!r}")
+    toks.append(Tok("eof", None, line))
+    return toks
+
+
+# ---------------------------------------------------------------- parser
+# AST nodes are tuples: (tag, ...)
+class Parser:
+    def __init__(self, toks):
+        self.toks, self.pos = toks, 0
+
+    def peek(self):
+        return self.toks[self.pos]
+
+    def next(self):
+        t = self.toks[self.pos]
+        self.pos += 1
+        return t
+
+    def expect(self, kind):
+        t = self.next()
+        if t.kind != kind:
+            raise GrassError(f"line {t.line}: expected {kind!r}, got {t.kind!r}")
+        return t
+
+    def accept(self, kind):
+        if self.peek().kind == kind:
+            self.next()
+            return True
+        return False
+
+    def parse_program(self):
+        fns = {}
+        while self.peek().kind != "eof":
+            name, params, body = self.parse_fn()
+            if name in fns:
+                raise GrassError(f"duplicate function {name}")
+            fns[name] = (params, body)
+        if "main" not in fns:
+            raise GrassError("no fn main")
+        return fns
+
+    def parse_fn(self):
+        self.expect("fn")
+        name = self.expect("ident").val
+        self.expect("(")
+        params = []
+        if self.peek().kind != ")":
+            params.append(self.expect("ident").val)
+            while self.accept(","):
+                params.append(self.expect("ident").val)
+        self.expect(")")
+        if self.accept("=>"):
+            return name, params, ("expr", self.parse_expr())
+        self.expect("{")
+        body = self.parse_stmts()
+        self.expect("}")
+        return name, params, ("block", body)
+
+    def parse_stmts(self):
+        stmts = []
+        while self.peek().kind not in ("}", "eof"):
+            if self.accept(";"):
+                continue
+            stmts.append(self.parse_stmt())
+            self.accept(";")
+        return stmts
+
+    def parse_block(self):
+        self.expect("{")
+        body = self.parse_stmts()
+        self.expect("}")
+        return body
+
+    def parse_stmt(self):
+        t = self.peek()
+        if t.kind == "let":
+            self.next()
+            self.accept("mut")
+            name = self.expect("ident").val
+            self.expect("=")
+            return ("decl", name, self.parse_expr())
+        if t.kind == "if":
+            return self.parse_if_stmt()
+        if t.kind == "while":
+            self.next()
+            cond = self.parse_expr()
+            return ("while", cond, self.parse_block())
+        if t.kind == "for":
+            self.next()
+            var = self.expect("ident").val
+            self.expect("in")
+            arr = self.parse_expr()
+            return ("for", var, arr, self.parse_block())
+        if t.kind == "break":
+            self.next()
+            return ("break",)
+        if t.kind == "continue":
+            self.next()
+            return ("continue",)
+        if t.kind == "return":
+            self.next()
+            return ("return", self.parse_expr())
+        if t.kind == "print":
+            self.next()
+            self.expect("(")
+            e = self.parse_expr()
+            self.expect(")")
+            return ("print", e)
+        if t.kind == "ident":
+            # declaration / assignment / index-assignment / expr-statement
+            save = self.pos
+            name = self.next().val
+            if self.accept(":="):
+                return ("decl", name, self.parse_expr())
+            if self.peek().kind == "=":
+                self.next()
+                return ("assign", name, self.parse_expr())
+            if self.peek().kind == "[":
+                # tentatively index-assignment: ident [expr] ([expr])* = expr
+                indices = []
+                ok = True
+                while self.accept("["):
+                    indices.append(self.parse_expr())
+                    self.expect("]")
+                if self.peek().kind == "=":
+                    self.next()
+                    return ("index_assign", name, indices, self.parse_expr())
+                ok = False
+                if not ok:
+                    self.pos = save
+            else:
+                self.pos = save
+        # expression statement (e.g. a call for its side effects)
+        return ("expr_stmt", self.parse_expr())
+
+    def parse_if_stmt(self):
+        self.expect("if")
+        cond = self.parse_expr()
+        then = self.parse_block()
+        els = []
+        if self.accept("else"):
+            if self.peek().kind == "if":
+                els = [self.parse_if_stmt()]
+            else:
+                els = self.parse_block()
+        return ("if", cond, then, els)
+
+    # expressions, lowest to highest precedence (README grammar)
+    def parse_expr(self):
+        if self.peek().kind == "if":
+            return self.parse_if_expr()
+        return self.parse_or()
+
+    def parse_if_expr(self):
+        self.expect("if")
+        cond = self.parse_expr()
+        self.expect("{")
+        then = self.parse_expr()
+        self.expect("}")
+        self.expect("else")
+        if self.peek().kind == "if":
+            els = self.parse_if_expr()
+        else:
+            self.expect("{")
+            els = self.parse_expr()
+            self.expect("}")
+        return ("if_expr", cond, then, els)
+
+    def parse_or(self):
+        e = self.parse_and()
+        while self.accept("||"):
+            e = ("bin", "||", e, self.parse_and())
+        return e
+
+    def parse_and(self):
+        e = self.parse_cmp()
+        while self.accept("&&"):
+            e = ("bin", "&&", e, self.parse_cmp())
+        return e
+
+    def parse_cmp(self):
+        e = self.parse_add()
+        if self.peek().kind in ("==", "!=", "<", "<=", ">", ">="):
+            op = self.next().kind
+            e = ("bin", op, e, self.parse_add())
+        return e
+
+    def parse_add(self):
+        e = self.parse_mul()
+        while self.peek().kind in ("+", "-"):
+            op = self.next().kind
+            e = ("bin", op, e, self.parse_mul())
+        return e
+
+    def parse_mul(self):
+        e = self.parse_unary()
+        while self.peek().kind in ("*", "/", "%"):
+            op = self.next().kind
+            e = ("bin", op, e, self.parse_unary())
+        return e
+
+    def parse_unary(self):
+        if self.accept("-"):
+            return ("un", "-", self.parse_unary())
+        if self.accept("!"):
+            return ("un", "!", self.parse_unary())
+        return self.parse_postfix()
+
+    def parse_postfix(self):
+        e = self.parse_primary()
+        while self.accept("["):
+            idx = self.parse_expr()
+            self.expect("]")
+            e = ("index", e, idx)
+        return e
+
+    def parse_primary(self):
+        t = self.next()
+        if t.kind == "num":
+            return ("num", wrap(t.val))
+        if t.kind == "str":
+            return ("str", t.val)
+        if t.kind == "true":
+            return ("bool", True)
+        if t.kind == "false":
+            return ("bool", False)
+        if t.kind == "len":
+            self.expect("(")
+            e = self.parse_expr()
+            self.expect(")")
+            return ("len", e)
+        if t.kind == "push":
+            self.expect("(")
+            a = self.parse_expr()
+            self.expect(",")
+            v = self.parse_expr()
+            self.expect(")")
+            return ("push", a, v)
+        if t.kind == "if":
+            self.pos -= 1
+            return self.parse_if_expr()
+        if t.kind == "(":
+            e = self.parse_expr()
+            self.expect(")")
+            return e
+        if t.kind == "[":
+            elems = []
+            if self.peek().kind != "]":
+                elems.append(self.parse_expr())
+                while self.accept(","):
+                    elems.append(self.parse_expr())
+            self.expect("]")
+            return ("array", elems)
+        if t.kind == "ident":
+            if self.accept("("):
+                args = []
+                if self.peek().kind != ")":
+                    args.append(self.parse_expr())
+                    while self.accept(","):
+                        args.append(self.parse_expr())
+                self.expect(")")
+                return ("call", t.val, args)
+            return ("var", t.val)
+        raise GrassError(f"line {t.line}: unexpected {t.kind!r} in expression")
+
+
+# ---------------------------------------------------------------- runtime
+class Env:
+    """Lexical scope chain. Values are Python int/bool/str/list; lists
+    are shared by reference, which is exactly Grass aliasing."""
+
+    def __init__(self, parent=None):
+        self.vars = {}
+        self.parent = parent
+
+    def declare(self, name, value):
+        self.vars[name] = value
+
+    def lookup(self, name):
+        e = self
+        while e is not None:
+            if name in e.vars:
+                return e.vars[name]
+            e = e.parent
+        raise GrassError(f"undeclared variable {name}")
+
+    def assign(self, name, value):
+        e = self
+        while e is not None:
+            if name in e.vars:
+                e.vars[name] = value
+                return
+            e = e.parent
+        raise GrassError(f"assignment to undeclared variable {name}")
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def render(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "[" + ", ".join(render(e) for e in v) + "]"
+    raise GrassError(f"cannot print {v!r}")
+
+
+class Oracle:
+    def __init__(self, fns, step_limit=5_000_000, out=None):
+        self.fns = fns
+        self.steps = 0
+        self.step_limit = step_limit
+        self.out = out if out is not None else sys.stdout.write
+
+    def step(self):
+        self.steps += 1
+        if self.steps & 1023 == 0 and self.steps > self.step_limit:
+            raise Trap(124)
+
+    def call(self, name, args):
+        if name not in self.fns:
+            raise GrassError(f"call to undefined function {name}")
+        params, (kind, body) = self.fns[name]
+        if len(args) != len(params):
+            raise GrassError(f"{name} takes {len(params)} args, got {len(args)}")
+        env = Env()
+        for p, a in zip(params, args):
+            env.declare(p, a)
+        if kind == "expr":
+            return self.eval(body, env)
+        try:
+            self.exec_stmts(body, env)
+        except ReturnExc as r:
+            return r.value
+        return 0
+
+    def exec_stmts(self, stmts, env):
+        for s in stmts:
+            self.exec_stmt(s, env)
+
+    def exec_block(self, stmts, env):
+        self.exec_stmts(stmts, Env(env))
+
+    def exec_stmt(self, s, env):
+        self.step()
+        tag = s[0]
+        if tag == "decl":
+            env.declare(s[1], self.eval(s[2], env))
+        elif tag == "assign":
+            env.assign(s[1], self.eval(s[2], env))
+        elif tag == "index_assign":
+            _, name, indices, rhs = s
+            target = env.lookup(name)
+            for idx_expr in indices[:-1]:
+                target = self.index(target, self.eval(idx_expr, env))
+            idx = self.eval(indices[-1], env)
+            value = self.eval(rhs, env)
+            self.check_index(target, idx)
+            target[idx] = value
+        elif tag == "if":
+            if self.truthy(self.eval(s[1], env)):
+                self.exec_block(s[2], env)
+            else:
+                self.exec_block(s[3], env)
+        elif tag == "while":
+            loop_env = Env(env)  # reused; cleared per iteration (no closures)
+            while self.truthy(self.eval(s[1], env)):
+                self.step()
+                loop_env.vars.clear()
+                try:
+                    self.exec_stmts(s[2], loop_env)
+                except ContinueExc:
+                    continue
+                except BreakExc:
+                    break
+        elif tag == "for":
+            arr = self.eval(s[2], env)
+            if not isinstance(arr, list):
+                raise GrassError("for over non-array")
+            # Iterate over a snapshot of the element references: the
+            # elements themselves are shared (write-through works),
+            # but push-rebinding the container does not extend the loop.
+            loop_env = Env(env)
+            for elem in list(arr):
+                self.step()
+                loop_env.vars.clear()
+                loop_env.declare(s[1], elem)
+                try:
+                    self.exec_stmts(s[3], loop_env)
+                except ContinueExc:
+                    continue
+                except BreakExc:
+                    break
+        elif tag == "break":
+            raise BreakExc()
+        elif tag == "continue":
+            raise ContinueExc()
+        elif tag == "return":
+            raise ReturnExc(self.eval(s[1], env))
+        elif tag == "print":
+            self.out(render(self.eval(s[1], env)) + "\n")
+        elif tag == "expr_stmt":
+            self.eval(s[1], env)
+        else:
+            raise GrassError(f"unknown statement {tag}")
+
+    def truthy(self, v):
+        if not isinstance(v, bool):
+            raise GrassError(f"condition is not a bool: {v!r}")
+        return v
+
+    def check_index(self, arr, idx):
+        if not isinstance(arr, list):
+            raise GrassError("indexing a non-array")
+        if not is_int(idx):
+            raise GrassError("index is not an int")
+        if idx < 0 or idx >= len(arr):
+            self.out(f"grass: index {idx} out of bounds (array length {len(arr)})\n")
+            raise Trap(1)
+
+    def index(self, arr, idx):
+        self.check_index(arr, idx)
+        return arr[idx]
+
+    def eval(self, e, env):
+        self.step()
+        tag = e[0]
+        if tag in ("num", "str", "bool"):
+            return e[1]
+        if tag == "var":
+            return env.lookup(e[1])
+        if tag == "array":
+            return [self.eval(x, env) for x in e[1]]
+        if tag == "index":
+            return self.index(self.eval(e[1], env), self.eval(e[2], env))
+        if tag == "len":
+            v = self.eval(e[1], env)
+            if isinstance(v, (list, str)):
+                return len(v)
+            raise GrassError("len of non-array/string")
+        if tag == "push":
+            arr = self.eval(e[1], env)
+            val = self.eval(e[2], env)
+            if not isinstance(arr, list):
+                raise GrassError("push onto non-array")
+            return arr + [val]  # grown copy; elements shared
+        if tag == "call":
+            return self.call(e[1], [self.eval(a, env) for a in e[2]])
+        if tag == "if_expr":
+            return self.eval(e[2] if self.truthy(self.eval(e[1], env)) else e[3], env)
+        if tag == "un":
+            v = self.eval(e[2], env)
+            if e[1] == "-":
+                if not is_int(v):
+                    raise GrassError("unary - on non-int")
+                return wrap(-v)
+            if not isinstance(v, bool):
+                raise GrassError("unary ! on non-bool")
+            return not v
+        if tag == "bin":
+            return self.eval_bin(e[1], e[2], e[3], env)
+        raise GrassError(f"unknown expression {tag}")
+
+    def eval_bin(self, op, lhs, rhs, env):
+        if op == "&&":
+            if not self.truthy(self.eval(lhs, env)):
+                return False
+            return self.truthy(self.eval(rhs, env))
+        if op == "||":
+            if self.truthy(self.eval(lhs, env)):
+                return True
+            return self.truthy(self.eval(rhs, env))
+        a = self.eval(lhs, env)
+        b = self.eval(rhs, env)
+        if op in ("+", "-", "*", "/", "%"):
+            if not (is_int(a) and is_int(b)):
+                raise GrassError(f"arithmetic on non-int: {a!r} {op} {b!r}")
+            if op == "+":
+                return wrap(a + b)
+            if op == "-":
+                return wrap(a - b)
+            if op == "*":
+                return wrap(a * b)
+            if b == 0:
+                raise Trap(132 if op == "/" else 136)  # div/mod trap
+            if op == "/":
+                if a == I64_MIN and b == -1:
+                    return I64_MIN  # wraps, like overflow
+                q = abs(a) // abs(b)
+                return wrap(-q if (a < 0) != (b < 0) else q)
+            r = abs(a) % abs(b)
+            return -r if a < 0 else r
+        if op in ("==", "!="):
+            if isinstance(a, (list, str)) or isinstance(b, (list, str)):
+                raise GrassError("no string/array comparison in Grass")
+            return (a == b) if op == "==" else (a != b)
+        if op in ("<", "<=", ">", ">="):
+            if not (is_int(a) and is_int(b)):
+                raise GrassError("comparison on non-int")
+            return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+        raise GrassError(f"unknown operator {op}")
+
+
+def run_source(src, step_limit=5_000_000):
+    """Return (stdout, exit_code). Raises GrassError for programs the
+    compiler would reject (parse/type errors)."""
+    fns = Parser(lex(src)).parse_program()
+    chunks = []
+    oracle = Oracle(fns, step_limit=step_limit, out=chunks.append)
+    try:
+        oracle.call("main", [])
+        code = 0
+    except Trap as t:
+        code = t.code
+    except RecursionError:
+        raise GrassError("recursion too deep for oracle")
+    return "".join(chunks), code
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("usage: oracle.py file.grass", file=sys.stderr)
+        return 2
+    try:
+        with open(argv[1]) as f:
+            src = f.read()
+    except OSError as e:
+        print(f"oracle: {e}", file=sys.stderr)
+        return 2
+    try:
+        out, code = run_source(src)
+    except GrassError as e:
+        print(f"oracle: {e}", file=sys.stderr)
+        return 2
+    sys.stdout.write(out)
+    if code == 124:
+        print("oracle: step limit exceeded", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

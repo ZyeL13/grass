@@ -1,0 +1,7 @@
+# corpus r11_sec1_borrowing - audit trigger, expected output from harness/oracle.py
+fn f(a) => [a[0]][0]
+fn main() { m := [[7]]
+ print(len(f(m)))
+ e := [777]
+ print(m[0])
+ print(e) }

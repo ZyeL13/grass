@@ -1,0 +1,49 @@
+# Audit-shape regression corpus (rounds 4–11)
+
+Each `.grass` file is a self-contained trigger program from an audit
+round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**
+hand-written: it is computed by `harness/oracle.py` (shared-reference
+semantics) at harness run time. Run with:
+
+```bash
+python3 harness/enumerate.py --grassc <path> --corpus
+```
+
+Sources:
+
+- Rounds 8–11: headline HIGH triggers from the audit reports
+  (round 8 = v1.0.3, round 9 = v1.0.4, round 10 = v1.0.5,
+  round 11 = v1.0.6), including the reviewer-executed variants where
+  the static headline shape did not compile (see skipped list below).
+- Rounds 4–7: the `audit*` regression tests in `compiler/src/main.rs`
+  and BUILD-REPORT.md §17, §23–§25, reduced to the headline shape per
+  finding (the full variant matrices live in the enumeration
+  templates in `harness/enumerate.py`).
+
+Round 11 coverage (the currently-open HIGHs): `r11_sec1*` (SEC11-1,
+`[a[0]][0]` laundering through wrap/push/local/index-assign/push-base/
+borrowing/depth-3), `r11_sa2*` (SA11-2), `r11_sa3a`/`r11_sa3b`
+(SA11-3 triggers A and B).
+
+## Skipped triggers (compile errors by design)
+
+These audit shapes are rejected by the type/move checker itself, so
+they cannot be oracle programs; they belong in compiler unit tests
+(cycle-impossibility / type-error regression tests), not here:
+
+- SA8-2 headline `fn f(x) { b := [x]; for e in [[x]] { b = e } … }`
+  — use-after-move compile error; reviewer variant is `r8_sa2`.
+- SA9-3 headline `return [if c { a } else { x }]` with `x := [a]`
+  — infinite-type compile error; variant is `r9_sa3`.
+- SA10-2 headline recursive `grow(e, 0)` at the wrong element type
+  — type error; reviewer variant is `r10_sa2`.
+- Round-4 H1 polymorphic equality on arrays/strings — must stay a
+  compile error; no oracle program.
+- Cycle shapes `a[0] = a`, mutual `a[0] = b; b[0] = a`, `stash(a, a)`
+  — infinite-type errors; load-bearing for RC (no cycles), keep as
+  type-error tests in the compiler suite.
+- Leak-only findings (SEC8-1, SEC9-4, SEC10-3, SEC11-2, SA9-4,
+  SA10-5, SA11-4/5) have no stdout signature; their shapes are
+  represented in leak mode (`--leak`) instead of as corpus programs.
+- Announcement/decision-reporting findings (SEC8-2, SA9-7, SEC11-4)
+  are CLI/JSON behaviour, not program semantics; not in this corpus.

@@ -1,0 +1,8 @@
+# corpus r11_sec1_pushbase - audit trigger, expected output from harness/oracle.py
+fn f(a) => [a[0]][0]
+fn main() { m := [[7]]
+ r := push(f(m), 9)
+ e := [777]
+ print(m[0])
+ print(r)
+ print(e) }

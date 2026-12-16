@@ -1,0 +1,10 @@
+# corpus r11_sa3a - audit trigger, expected output from harness/oracle.py
+fn stash(c,v) { c[0] = v
+ return [0] }
+fn f(a) { m := [[0]]
+ r := stash(m, a[0])
+ return m }
+fn main() { r := f([[7]])
+ e := [777]
+ print(r[0])
+ print(e) }

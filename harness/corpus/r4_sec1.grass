@@ -1,0 +1,11 @@
+# corpus r4_sec1 - audit trigger, expected output from harness/oracle.py
+fn main() {
+ m := [[1],[2]]
+ x := [9]
+ b := if 1 > 2 { x } else { m[0] }
+ b = [5]
+ c := [777]
+ print(m[0])
+ print(c)
+ print(b)
+}

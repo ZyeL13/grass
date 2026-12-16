@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Exhaustive-to-a-bound small-program harness for Grass RC v2.0.0.
+
+Generates a deterministic list of small programs from a template
+grammar that covers every reference-placement row (decl store,
+container store, push value/base, index-assign, call argument,
+return escape via helper, if-value, for store-out, while-loop store,
+second local, depth 2-3 nesting, sentinel allocation after the
+suspect), computes the expected stdout/exit with the independent
+oracle (harness/oracle.py, shared-reference semantics), compiles each
+program with a given grassc, runs it, and compares stdout + exit code.
+
+Bound (the claim is "exhaustive to this bound", never unqualified
+proof): <=2 helper functions + main, <=~10 statements in main, array
+depth <=3, one suspect value per program placed in exactly one
+placement row, producers drawn from the fixed producer list below,
+sentinel [777] allocated after the suspect and printed with the
+original and the suspect so a use-after-free that reuses the freed
+slot is observable in stdout. See harness/README.md.
+
+Modes:
+  (default)   enumeration programs only
+  --corpus    also run harness/corpus/*.grass (audit rounds 4-11)
+  --leak      also run loop-amplified leak variants: the suspect
+              shape repeated 4x per iteration for 200,000 iterations
+              under an address-space cap (ulimit -v, default
+              16384 KB). A flat (non-leaking) program passes; a
+              program leaking even one small block per suspect
+              allocation exhausts the cap and fails. Leak failures
+              are reported separately; names listed in --allow-leak
+              FILE (one per line, # comments) are reported as
+              allowed and do not affect the exit code. That list is
+              where the announced (b)(1) unproven-element corner
+              belongs, if it is retained.
+
+CLI:
+  python3 harness/enumerate.py --grassc <path> [--corpus] [--leak]
+      [--limit N] [--json out.json] [--allow-leak FILE]
+      [--leak-cap-kb KB] [--jobs N] [--list]
+Exit code is nonzero iff there are failures (allowed leaks excluded).
+Python stdlib only. Each program is compiled in a temp dir outside
+the repo; captured output is capped.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import oracle  # noqa: E402
+
+LEAK_ITERS = 200_000
+LEAK_REPEAT = 4
+DEFAULT_LEAK_CAP_KB = 16_384
+OUTPUT_CAP = 65_536
+COMPILE_TIMEOUT = 20
+RUN_TIMEOUT = 10
+
+HELPERS = {
+    "id": "fn id(x) => x\n",
+    "first": "fn first(a) => a[0]\n",
+    "wrap": "fn wrap(x) => [x]\n",
+    "pick": "fn pick(c, x, y) => if c { x } else { y }\n",
+    "stash": "fn stash(c, v) { c[0] = v\n return [0] }\n",
+    "sink": "fn sink(c, v) { c[0] = v\n return 0 }\n",
+    "grow": "fn grow(a, n) => if n == 0 { a } else { grow(push(a, [1]), n - 1) }\n",
+    "pushw": "fn pushw(a, v) => push(a, v)\n",
+}
+
+
+class Program:
+    def __init__(self, name, source, kind="enum", oracle_source=None,
+                 oracle_scale=1):
+        self.name, self.source, self.kind = name, source, kind
+        # Leak programs: oracle runs a short version and the single
+        # integer it prints is scaled (linearity is verified in
+        # check_program); the compiled program runs the full loop.
+        self.oracle_source = oracle_source
+        self.oracle_scale = oracle_scale
+
+    def __repr__(self):
+        return f"Program({self.name})"
+
+
+def helpers(*names):
+    return "".join(HELPERS[n] for n in names)
+
+
+# ---------------------------------------------------------- main placements
+# Producers of a suspect value from m := [[7], [8]].
+# (name, expr, depth, helpers needed)  depth 1 => [7]-like, 2 => [[7]]-like
+PRODUCERS = [
+    ("elem", "m[0]", 1, ()),
+    ("first", "first(m)", 1, ("first",)),
+    ("id_elem", "id(m[0])", 1, ("id",)),
+    ("contain_index", "[m[0]][0]", 1, ()),
+    ("wrap_index", "wrap(m[0])[0]", 1, ("wrap",)),
+    ("push_index", "push([], m[0])[0]", 1, ()),
+    ("if_elem", "if true { m[0] } else { [9] }", 1, ()),
+    ("if_elem_else", "if false { [9] } else { m[0] }", 1, ()),
+    ("pick_elem", "pick(true, m[0], [9])", 1, ("pick",)),
+    ("container", "[m[0]]", 2, ()),
+    ("wrap", "wrap(m[0])", 2, ("wrap",)),
+    ("push_val", "push([], m[0])", 2, ()),
+    ("id_container", "id([m[0]])", 2, ("id",)),
+    ("contain2_index", "[[m[0]]][0]", 2, ()),
+    ("first_container", "first([m])", 2, ("first",)),
+]
+
+
+def show(var, depth):
+    """Expression printing the innermost [7]-like value of var."""
+    return var if depth == 1 else f"{var}[0]"
+
+
+def write_through(var, depth):
+    if depth == 1:
+        return f"{var}[0] = 99\n"
+    return f"row := {var}[0]\n row[0] = 99\n"
+
+
+def main_placement_programs():
+    progs = []
+    setup = "m := [[7], [8]]\n"
+    for pname, expr, depth, hs in PRODUCERS:
+        head = helpers(*hs)
+        init = "[0]" if depth == 1 else "[[0]]"
+        placements = [
+            # decl store + sentinel + print original/suspect/sentinel
+            ("decl", f"r := {expr}\n e := [777]\n print(m[0])\n print({show('r', depth)})\n print(e)\n"),
+            # decl store + write-through (aliasing observable)
+            ("decl_write", f"r := {expr}\n {write_through('r', depth)} e := [777]\n print(m[0])\n print({show('r', depth)})\n print(e)\n"),
+            # assign store
+            ("assign", f"r := {init}\n r = {expr}\n e := [777]\n print(m[0])\n print({show('r', depth)})\n print(e)\n"),
+            # second local, then reassign the second local (free check)
+            ("second_local", f"r := {expr}\n d := r\n d = {init}\n e := [777]\n print(m[0])\n print(e)\n print(d)\n" if depth == 1 else
+             f"r := {expr}\n d := r\n d = [[0]]\n e := [777]\n print(m[0])\n print(e)\n print(d[0])\n"),
+            # container store
+            ("container_store", f"c := [{expr}]\n e := [777]\n print(m[0])\n print({show('c[0]', depth)})\n print(e)\n"),
+            # push value
+            ("push_value", f"c := push([], {expr})\n e := [777]\n print(m[0])\n print({show('c[0]', depth)})\n print(e)\n"),
+            # index-assign store
+            ("index_assign", f"c := [{init}]\n c[0] = {expr}\n e := [777]\n print(m[0])\n print({show('c[0]', depth)})\n print(e)\n"),
+            # call argument, borrowing position
+            ("call_arg_len", f"print(len({expr}))\n e := [777]\n print(m[0])\n print(e)\n"),
+            # if-value store
+            ("if_value", f"r := if true {{ {expr} }} else {{ {init} }}\n e := [777]\n print(m[0])\n print({show('r', depth)})\n print(e)\n"),
+            # for store-out
+            ("for_store", f"b := {init}\n for e2 in [{expr}] {{ b = e2 }}\n e := [777]\n print(m[0])\n print({show('b', depth)})\n print(e)\n"),
+            # while-loop store (twice: previous iteration's value dies)
+            ("while_store", f"b := {init}\n i := 0\n while i < 2 {{ b = {expr}\n i = i + 1 }}\n e := [777]\n print(m[0])\n print({show('b', depth)})\n print(e)\n"),
+        ]
+        if depth == 1:
+            placements.append(
+                ("push_base", f"r := push({expr}, 9)\n e := [777]\n print(m[0])\n print(r)\n print(e)\n"))
+        else:
+            placements.append(
+                ("push_base", f"r := push({expr}, [9])\n e := [777]\n print(m[0])\n print(r[0])\n print(r[1])\n print(e)\n"))
+        for place, body in placements:
+            src = f"{head}fn main() {{\n {setup} {body}}}\n"
+            progs.append(Program(f"main_{pname}_{place}", src))
+    return progs
+
+
+# ---------------------------------------------------------- return escapes
+# fn f(a) { ... } called with a fresh temporary [[7]] (and, for a
+# subset, with a live caller variable m). This is where rounds 9-11
+# HIGHs live: the caller temporary must not be freed under the result.
+RETURN_BODIES = [
+    # (name, helper names, f definition, print of r, extra main setup/print)
+    ("contain_index", (), "fn f(a) => [a[0]][0]\n", "r", ""),
+    ("wrap_index", ("wrap",), "fn f(a) => wrap(a[0])[0]\n", "r", ""),
+    ("push_index", (), "fn f(a) => push([], a[0])[0]\n", "r", ""),
+    ("id_contain_index", ("id",), "fn f(a) => id([a[0]])[0]\n", "r", ""),
+    ("container", (), "fn f(a) => [a[0]]\n", "r[0]", ""),
+    ("wrap", ("wrap",), "fn f(a) => wrap(a[0])\n", "r[0]", ""),
+    ("push_val", (), "fn f(a) => push([], a[0])\n", "r[0]", ""),
+    ("elem", (), "fn f(a) => a[0]\n", "r", ""),
+    ("first", ("first",), "fn f(a) => first(a)\n", "r", ""),
+    ("id_elem", ("id",), "fn f(a) => id(a[0])\n", "r", ""),
+    ("first_container", ("first",), "fn f(a) => first([a[0]])\n", "r", ""),
+    ("contain2_index", (), "fn f(a) => [[a[0]]][0]\n", "r[0]", ""),
+    ("push_base", (), "fn f(a) => push(a, [9])\n", "r[0]", "print(r[1])\n"),
+    ("pushw_base", ("pushw",), "fn f(a) => pushw(a, [9])\n", "r[0]", "print(r[1])\n"),
+    ("local_contain_index", (), "fn f(a) { b := [a[0]]\n return b[0] }\n", "r", ""),
+    ("local_container", (), "fn f(a) { b := [a[0]]\n return b }\n", "r[0]", ""),
+    ("second_local", (), "fn f(a) { b := [a[0]][0]\n d := b\n return d }\n", "r", ""),
+    ("if_contain", (), "fn f(a) => if true { [a[0]][0] } else { [9] }\n", "r", ""),
+    ("if_contain_else", (), "fn f(a) => if false { [9] } else { [a[0]][0] }\n", "r", ""),
+    ("pick_contain", ("pick",), "fn f(a) => pick(true, [a[0]][0], [9])\n", "r", ""),
+    ("for_store", (), "fn f(a) { b := [[0]]\n for e in a { b = [e] }\n return b }\n", "r[0]", ""),
+    ("for_store_direct", (), "fn f(a) { b := [0]\n for e in a { b = e }\n return b }\n", "r", ""),
+    ("for_store_wrap", ("wrap",), "fn f(a) { b := [[0]]\n for e in a { b = wrap(e) }\n return b }\n", "r[0]", ""),
+    ("while_store", (), "fn f(a) { b := [[0]]\n i := 0\n while i < 1 { b = [a[0]]\n i = i + 1 }\n return b }\n", "r[0]", ""),
+    ("index_assign_local", (), "fn f(x, a) { c := [x]\n c[0] = a[0]\n return c }\n", "r[0]", "CALL2"),
+    ("container_of_contain_index", (), "fn f(a) => [[a[0]][0]]\n", "r[0]", ""),
+    ("grow_elem", ("grow",), "fn f(a) => grow([a[0]], 0)[0]\n", "r", ""),
+    ("grow_direct", ("grow",), "fn f(a) => grow(a, 0)\n", "r[0]", ""),
+    ("grow_push", ("grow",), "fn f(a) => grow(a, 1)\n", "r[0]", "print(r[1])\n"),
+    ("stash_return_container", ("stash",), "fn f(a) { m := [[0]]\n r := stash(m, a[0])\n return m }\n", "r[0]", ""),
+    ("stash_borrowing", ("stash",), "fn f(a) { m := [[0]]\n print(len(stash(m, a[0])))\n return m }\n", "r[0]", ""),
+    ("sink_return_container", ("sink",), "fn f(a) { m := [[0]]\n r := sink(m, a[0])\n return m }\n", "r[0]", ""),
+    ("first_push_temp", ("first",), "fn f(a) => first(push([[a[0]]], [a[0]]))\n", "r[0]", ""),
+]
+
+
+def return_escape_programs():
+    progs = []
+    for name, hs, fdef, show_r, extra in RETURN_BODIES:
+        head = helpers(*hs) + fdef
+        if extra == "CALL2":
+            call, extra = "f([0], [[7]])", ""
+        else:
+            call = "f([[7]])"
+        # fresh-temporary argument: caller temp must survive in result
+        src = (f"{head}fn main() {{\n r := {call}\n e := [777]\n"
+               f" print({show_r})\n {extra} print(e)\n}}\n")
+        progs.append(Program(f"ret_{name}_temp", src))
+        # live caller variable: original must survive, write-through seen
+        if "CALL2" not in fdef and name != "index_assign_local":
+            call_m = call.replace("[[7]]", "m")
+            src = (f"{head}fn main() {{\n m := [[7], [8]]\n r := {call_m}\n"
+                   f" e := [777]\n print(m[0])\n print({show_r})\n {extra} print(e)\n}}\n")
+            progs.append(Program(f"ret_{name}_live", src))
+    # depth-3 variants of the laundering shapes
+    for name, hs, fdef in [
+        ("contain_index", (), "fn f(a) => [a[0]][0]\n"),
+        ("wrap_index", ("wrap",), "fn f(a) => wrap(a[0])[0]\n"),
+        ("container", (), "fn f(a) => [a[0]]\n"),
+        ("elem", (), "fn f(a) => a[0]\n"),
+    ]:
+        head = helpers(*hs) + fdef
+        show_r = "r[0][0]" if name == "container" else "r[0]"
+        src = (f"{head}fn main() {{\n m := [[[7]]]\n r := f(m)\n e := [777]\n"
+               f" print(m[0][0])\n print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret3_{name}_live", src))
+        src = (f"{head}fn main() {{\n r := f([[[7]]])\n e := [777]\n"
+               f" print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret3_{name}_temp", src))
+    return progs
+
+
+# ---------------------------------------------------------- stash / controls
+def stash_and_control_programs():
+    progs = []
+    stash_bodies = [
+        ("stash_main_write", helpers("stash"),
+         "m := [[0]]\n x := [7]\n r := stash(m, x)\n x[0] = 99\n e := [777]\n print(m[0])\n print(e)\n"),
+        ("sink_main_write", helpers("sink"),
+         "m := [[0]]\n x := [7]\n r := sink(m, x)\n x[0] = 99\n e := [777]\n print(m[0])\n print(e)\n"),
+        ("stash_elem", helpers("stash"),
+         "m := [[7], [8]]\n c := [[0]]\n r := stash(c, m[0])\n e := [777]\n print(m[0])\n print(c[0])\n print(e)\n"),
+        ("stash_temp", helpers("stash"),
+         "c := [[0]]\n r := stash(c, [7])\n e := [777]\n print(c[0])\n print(e)\n"),
+    ]
+    for name, head, body in stash_bodies:
+        progs.append(Program(name, f"{head}fn main() {{\n {body}}}\n"))
+    controls = [
+        ("ctl_push_copy", "a := [1, 2]\n b := push(a, 3)\n print(a)\n print(b)\n"),
+        ("ctl_push_shared_elem", "m := [[1]]\n c := push(m, [2])\n row := c[0]\n row[0] = 99\n print(m[0])\n print(c[1])\n"),
+        ("ctl_alias_write", "a := [1]\n b := a\n b[0] = 99\n print(a)\n print(b)\n"),
+        ("ctl_oob", "a := [1, 2, 3]\n print(a[5])\n"),
+        ("ctl_oob_neg", "a := [1, 2, 3]\n print(a[0 - 1])\n"),
+        ("ctl_div_zero", "print(1 / 0)\n"),
+        ("ctl_mod_zero", "print(1 % 0)\n"),
+        ("ctl_wrap_overflow", "print(9223372036854775807 + 1)\n print(-9223372036854775808)\n"),
+        ("ctl_div_mod_sign", "print((0 - 7) / 2)\n print((0 - 7) % 2)\n print(7 % (0 - 2))\n"),
+        ("ctl_short_circuit", "x := 0\n print(x != 0 && 10 / x > 1)\n print(x == 0 || 10 / x > 1)\n"),
+        ("ctl_string_bool", "print(len(\"hello\"))\n print([true, false])\n print([\"a\", \"b\"])\n"),
+        ("ctl_recursion", "print(fib(15))\n"),  # needs fib helper below
+        ("ctl_for_break_continue",
+         "s := 0\n for x in [1, 2, 3, 4] { if x == 2 { continue }\n if x == 4 { break }\n s = s + x }\n print(s)\n"),
+        ("ctl_while_alloc", "i := 0\n s := 0\n while i < 1000 { t := [i, i + 1]\n s = s + t[0]\n i = i + 1 }\n print(s)\n"),
+        ("ctl_nested_write", "m := [[1], [2]]\n row := m[0]\n row[0] = 99\n print(m[0])\n print(m[1])\n"),
+    ]
+    for name, body in controls:
+        head = "fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n" \
+            if name == "ctl_recursion" else ""
+        progs.append(Program(name, f"{head}fn main() {{\n {body}}}\n"))
+    return progs
+
+
+def enumeration_programs():
+    return (main_placement_programs() + return_escape_programs()
+            + stash_and_control_programs())
+
+
+# ---------------------------------------------------------- leak variants
+# Each body allocates the suspect LEAK_REPEAT times per iteration and
+# discards it (r is rebound); s accumulates so the work is observable.
+LEAK_BODIES = [
+    ("leak_nested_literal", "", "r := [[7]]\n s = s + r[0][0]\n"),
+    ("leak_flat_literal", "", "r := [7]\n s = s + r[0]\n"),
+    ("leak_first_temp", helpers("first"), "r := first([[7]])\n s = s + r[0]\n"),
+    ("leak_contain_index_temp", "", "r := [[7]][0]\n s = s + r[0]\n"),
+    ("leak_wrap_elem", helpers("wrap"), "m := [[7]]\n r := wrap(m[0])\n s = s + r[0][0]\n"),
+    ("leak_container_elem", "", "m := [[7]]\n r := [m[0]]\n s = s + r[0][0]\n"),
+    ("leak_push_val", "", "r := push([], [7])\n s = s + r[0][0]\n"),
+    ("leak_push_base", "", "r := push([[7]], [9])\n s = s + r[0][0]\n"),
+    ("leak_if_value", "", "r := if true { [[7]] } else { [[9]] }\n s = s + r[0][0]\n"),
+    ("leak_for_store", "", "b := [0]\n for e in [[7]] { b = e }\n s = s + b[0]\n"),
+    ("leak_ret_contain_index", "fn f(a) => [a[0]][0]\n", "r := f([[7]])\n s = s + r[0]\n"),
+    ("leak_ret_container", "fn f(a) => [a[0]]\n", "r := f([[7]])\n s = s + r[0][0]\n"),
+    ("leak_ret_wrap", helpers("wrap") + "fn f(a) => wrap(a[0])\n", "r := f([[7]])\n s = s + r[0][0]\n"),
+    ("leak_ret_first_push", helpers("first") + "fn f(x) => first(push([[x]], [x]))\n",
+     "r := f([7])\n s = s + r[0][0]\n"),
+    ("leak_stash", helpers("stash"), "c := [[0]]\n q := stash(c, [7])\n s = s + c[0][0]\n"),
+    ("leak_grow", helpers("grow"), "r := grow([[7]], 1)\n s = s + r[0][0]\n"),
+    ("leak_pick", helpers("pick"), "r := pick(true, [[7]], [[9]])\n s = s + r[0][0]\n"),
+    ("leak_borrowing_len", helpers("wrap"),
+     "x := [7]\n b := if true { [4] } else { x }\n s = s + len(wrap(b))\n"),
+]
+
+
+def leak_programs(iters=LEAK_ITERS):
+    progs = []
+    for name, head, body in LEAK_BODIES:
+        # rename locals per repeat: Grass rejects redeclaration
+        repeated = "".join(
+            re.sub(r"\b(r|m|b|c|x|q|e)\b", rf"\g<1>{k}", body)
+            for k in range(LEAK_REPEAT))
+        def make(n):
+            return (f"{head}fn main() {{\n i := 0\n s := 0\n"
+                    f" while i < {n} {{\n {repeated} i = i + 1\n }}\n"
+                    f" print(s)\n}}\n")
+        progs.append(Program(name, make(iters), kind="leak",
+                             oracle_source=make(1000),
+                             oracle_scale=iters // 1000))
+    return progs
+
+
+def corpus_programs():
+    progs = []
+    for path in sorted((HERE / "corpus").glob("*.grass")):
+        progs.append(Program(path.stem, path.read_text(), kind="corpus"))
+    return progs
+
+
+# ---------------------------------------------------------- running
+def run_capped(argv, timeout, cap_kb=None):
+    """Run argv, cap captured stdout, optional RLIMIT_AS (KB).
+    Returns (stdout, exit_code, stderr_tail). Exit code is
+    128+signal for signal deaths, -1 on timeout."""
+    def preexec():
+        if cap_kb:
+            resource.setrlimit(resource.RLIMIT_AS,
+                               (cap_kb * 1024, cap_kb * 1024))
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, preexec_fn=preexec)
+    except OSError as e:
+        return "", -2, str(e)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        return out[:OUTPUT_CAP].decode(errors="replace"), -1, "timeout"
+    code = proc.returncode
+    if code < 0:
+        code = 128 + (-code)
+    return (out[:OUTPUT_CAP].decode(errors="replace"), code,
+            err[:2000].decode(errors="replace"))
+
+
+def check_program(grassc, prog, leak_cap_kb):
+    result = {"name": prog.name, "kind": prog.kind, "source": prog.source}
+    try:
+        if prog.oracle_source is not None:
+            small, exp_code = oracle.run_source(prog.oracle_source)
+            # verify the printed total is linear in iterations
+            src2 = prog.oracle_source.replace("i < 1000", "i < 2000")
+            small2, _ = oracle.run_source(src2)
+            if int(small2) != 2 * int(small):
+                raise oracle.GrassError("leak template not linear")
+            exp_out = f"{int(small) * prog.oracle_scale}\n"
+        else:
+            exp_out, exp_code = oracle.run_source(
+                prog.source, step_limit=50_000_000)
+    except (oracle.GrassError, ValueError) as e:
+        result.update(status="oracle-error", detail=str(e))
+        return result
+    result["expected"] = {"stdout": exp_out, "exit": exp_code}
+    with tempfile.TemporaryDirectory(prefix="grass-harness-") as td:
+        src = Path(td) / "prog.grass"
+        exe = Path(td) / "prog"
+        src.write_text(prog.source)
+        c_out, c_code, c_err = run_capped(
+            [str(grassc), "compile", str(src), "-o", str(exe)],
+            COMPILE_TIMEOUT)
+        if c_code != 0:
+            result.update(status="compile-error",
+                          actual={"stdout": c_out, "exit": c_code,
+                                  "stderr": c_err})
+            return result
+        cap = leak_cap_kb if prog.kind == "leak" else None
+        out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
+    result["actual"] = {"stdout": out, "exit": code, "stderr": err}
+    if out == exp_out and code == exp_code:
+        result["status"] = "pass"
+    elif prog.kind == "leak":
+        result["status"] = "leak-fail"
+    else:
+        result["status"] = "fail"
+    return result
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--grassc", default=None,
+                    help="path to grassc (default: compiler/target/debug/grassc "
+                         "or release, relative to repo root)")
+    ap.add_argument("--corpus", action="store_true", help="also run corpus/")
+    ap.add_argument("--leak", action="store_true", help="also run leak variants")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="run only the first N programs (deterministic order)")
+    ap.add_argument("--json", default=None, help="write full results JSON here")
+    ap.add_argument("--allow-leak", default=None,
+                    help="file listing leak program names allowed to fail")
+    ap.add_argument("--leak-cap-kb", type=int, default=DEFAULT_LEAK_CAP_KB)
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--list", action="store_true",
+                    help="list generated programs and exit")
+    args = ap.parse_args(argv)
+
+    progs = enumeration_programs()
+    if args.corpus:
+        progs += corpus_programs()
+    if args.leak:
+        progs += leak_programs()
+    if args.limit:
+        progs = progs[:args.limit]
+
+    if args.list:
+        for p in progs:
+            print(f"{p.kind}\t{p.name}")
+        print(f"total: {len(progs)}")
+        return 0
+
+    if args.grassc:
+        grassc = Path(args.grassc)
+    else:
+        root = HERE.parent
+        grassc = next((p for p in (root / "compiler/target/debug/grassc",
+                                   root / "compiler/target/release/grassc")
+                       if p.exists()), root / "compiler/target/debug/grassc")
+    if not grassc.exists():
+        print(f"grassc not found: {grassc}", file=sys.stderr)
+        return 2
+
+    allowed = set()
+    if args.allow_leak:
+        for line in Path(args.allow_leak).read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                allowed.add(line)
+
+    start = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        results = list(pool.map(
+            lambda p: check_program(grassc, p, args.leak_cap_kb), progs))
+    elapsed = time.time() - start
+
+    for r in results:
+        if r["status"] == "leak-fail" and r["name"] in allowed:
+            r["status"] = "leak-allowed"
+    failures = [r for r in results
+                if r["status"] in ("fail", "compile-error", "oracle-error")]
+    leak_failures = [r for r in results if r["status"] == "leak-fail"]
+    leak_allowed = [r for r in results if r["status"] == "leak-allowed"]
+    passes = [r for r in results if r["status"] == "pass"]
+
+    by_kind = {}
+    for r in results:
+        by_kind.setdefault(r["kind"], [0, 0])
+        by_kind[r["kind"]][1] += 1
+        if r["status"] == "pass":
+            by_kind[r["kind"]][0] += 1
+    print(f"grassc: {grassc}")
+    print(f"programs: {len(results)}  pass: {len(passes)}  "
+          f"fail: {len(failures)}  leak-fail: {len(leak_failures)}  "
+          f"leak-allowed: {len(leak_allowed)}  ({elapsed:.1f}s)")
+    for kind in sorted(by_kind):
+        print(f"  {kind}: {by_kind[kind][0]}/{by_kind[kind][1]} pass")
+
+    def show(r):
+        print(f"\n--- {r['status'].upper()} {r['name']} ({r['kind']})")
+        print(r["source"].rstrip())
+        if "expected" in r:
+            print(f"expected: exit={r['expected']['exit']} "
+                  f"stdout={r['expected']['stdout']!r}")
+        if "actual" in r:
+            print(f"actual:   exit={r['actual']['exit']} "
+                  f"stdout={r['actual']['stdout']!r}")
+            if r["actual"].get("stderr"):
+                print(f"stderr:   {r['actual']['stderr'][:500]!r}")
+        if r.get("detail"):
+            print(f"detail: {r['detail']}")
+
+    for r in failures:
+        show(r)
+    if leak_failures:
+        print("\n=== leak failures (separate) ===")
+        for r in leak_failures:
+            show(r)
+    if leak_allowed:
+        print("\nleak failures allowed by --allow-leak: "
+              + ", ".join(r["name"] for r in leak_allowed))
+
+    if args.json:
+        Path(args.json).write_text(json.dumps(
+            {"grassc": str(grassc), "total": len(results),
+             "pass": len(passes), "fail": len(failures),
+             "leak_fail": len(leak_failures),
+             "leak_allowed": len(leak_allowed),
+             "leak_cap_kb": args.leak_cap_kb, "leak_iters": LEAK_ITERS,
+             "results": results}, indent=1))
+        print(f"\nwrote {args.json}")
+    return 1 if (failures or leak_failures) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

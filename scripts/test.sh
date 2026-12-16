@@ -4,7 +4,8 @@
 # Usage:
 #   ./scripts/test.sh            # from the repo root
 #
-# Prerequisites: `cargo` and `go` on PATH. The release `grassc` is
+# Prerequisites: `cargo`, `go` and `python3` on PATH (python3 runs
+# the proof harness; on Termux: pkg install python). The release `grassc` is
 # built here, before the Go tests: several of them exercise the real
 # compiler and used to skip silently when it was missing, so a bare
 # run reported "All tests passed" without executing them (audit M1,
@@ -62,5 +63,17 @@ if echo "$go_out" | grep -q -- "--- SKIP"; then
     echo "FAIL: Go tests skipped (see above); not all tests ran" >&2
     exit 1
 fi
+
+echo "== Proof harness (oracle + enumeration + corpus + leak) =="
+# v2.0.0 acceptance gate: 334 programs checked against an
+# independent oracle interpreter, exact stdout, leak shapes flat
+# under a memory cap. No allow-leak entries: RC tagging is exact.
+# A missing python3 fails loudly, like a skip (audit M1) — the
+# harness is the ownership proof, not an optional extra.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: python3 not found; the proof harness cannot run (Termux: pkg install python)" >&2
+    exit 1
+fi
+python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
 
 echo "== All tests passed =="

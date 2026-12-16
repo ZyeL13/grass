@@ -1,0 +1,518 @@
+# Ownership Foundation Audit
+
+Status: design record; IMPLEMENTED as v2.0.0 on 2026-12-16
+(harness-first: `harness/V106-RESULTS.md` proves the gate against
+v1.0.6, `harness/V200-RESULTS.md` records 334/334 under RC; §6
+records the tagging deviation from stage (b)(1)). Phone NOT
+VERIFIED. Written 2026-12-16 after
+audit round 11 (REJECT, 3 execution-confirmed HIGHs), the seventh
+consecutive REJECT (rounds 4–11; round 4 was v0.6.0). Directive:
+stop patching triggers one by one; re-audit the model from the
+foundation and prove the invariant before implementing.
+
+Current state being audited: v1.0.6, `compiler/src/borrow.rs`
+(3,666 lines), provenance tracking with risk/containment markers,
+function summaries, boundary deep-clone / declared-leak, CloneFree,
+joins. 201 tests green. Every round's headline shapes close; a HIGH
+remains one boundary deeper, usually in the mechanism the previous
+fix introduced.
+
+## 1. Why the current model fails structurally
+
+### 1.1 The state space it must track
+
+The analysis must answer, for every array value at every program
+point, "who frees this, and who else can observe it?" It encodes
+the answer in the product of:
+
+- **Position** (`Pos`, 7 variants): Owning, Borrowing, ReturnedArg,
+  ReturnedBorrowed, BorrowedResultArg, BorrowingBranch, ForArray.
+  Each was added by a specific audit round (M1/M2, SEC6-4, SEC7-2,
+  SEC9-3). Position is not a property of the value; it is a property
+  of the *context the value is travelling through*, and contexts
+  compose: a value can be a container element inside a consumed
+  argument inside a borrowing `if` branch inside a `for` array.
+  The enum names 7 points in a space that is really a stack.
+- **Provenance** (`Prov`, 5 variants): NonArray, Fresh, Var(name),
+  Borrowed(sources), AliasVars(names) — where `sources`/`names` are
+  unbounded vectors mixing three kinds of entries: plain variable
+  names, `\0risk:<name>` markers (round 9), `\0borrow:<name>`
+  markers (round 10), plus the `\0fresh-temp` sentinel (round 6).
+  Provenance is a set-valued fact squeezed into a string list.
+- **Per-variable state** (`VarState`, 10 fields): is_array, init,
+  moved (3), own (3), moved_to, borrowed_from, exact_alias_of,
+  exact_param, ty, leak_declared, risky_from. Joins must widen
+  every field correctly; round 7 (SEC7-1) was one field
+  (`exact_alias_of`) joined by union instead of intersection.
+- **Function summaries**: per-parameter `Usage` (4 values, so
+  4^params combinations) × `RetProv` (6 values: NonArray, Fresh,
+  Borrowed, FreshBorrowed, AliasParams, AliasAny). FreshBorrowed
+  was added in round 10 and is the round-11 HIGH (SEC11-1).
+- **Boundaries** (~8 kinds): return, decl/assign store, consumed
+  call argument, index-assign, push value, push base, container
+  element, for-array — each with its own gate over
+  position × provenance × type-provenness, deciding clone /
+  declared-leak / move / borrow / free-temp / suppress-drop.
+- **Type provenness**: whether the value's type is proven concrete
+  (cloneable) — itself context-dependent, because HIR types freeze
+  before unification pins them (SA8-2), so `effective_ty` must
+  reconstruct proof from the value, its elements, or the target —
+  and round 10 (SA10-1) showed it reconstructing proof from an
+  *unrelated argument*, cloning a length out of a non-pointer.
+
+`expr()` alone is ~1,000 lines of transfer rules over this product.
+No human or model holds the whole product in mind; each audit
+round samples it adversarially and finds an unhandled cell.
+
+### 1.2 Where information is lost
+
+Three loss points are structural, not bugs:
+
+1. **Summaries are lossy by design.** A summary must compress
+   everything a function does with a parameter into 4 usage values
+   and everything about its result into 6 return values. Facts
+   that do not fit are dropped, and every dropped fact has been a
+   HIGH: "consumed argument stored *outside* the result"
+   (SA11-3, `stash`), "returned variable contains risky elements"
+   (SA11-2, `risky_from` preserved in state, lost in summary),
+   "result is a borrowed element, not a fresh outer block"
+   (SEC11-1, FreshBorrowed cannot distinguish `[a[0]]` from
+   `[a[0]][0]`). The fix each time is a new summary value or
+   marker; the new value then needs correct handling at every
+   caller boundary kind, and one boundary kind gets it wrong.
+2. **Containment launders.** Provenance describes the outer value.
+   The moment a borrowed element is *contained* (`[a[0]]`,
+   `wrap(a[0])`, `c[0] = a[0]`), the outer value is genuinely
+   Fresh and the danger moves one level in, where provenance
+   cannot see it. Rounds 9–11 are this single fact recurring:
+   risk markers (9), containment markers (10), and then markers
+   lost at summary/escape boundaries (11). A tree-shaped fact
+   (which elements alias what, at what depth) is being tracked by
+   a flat annotation on the root.
+3. **Joins erase.** `join_prov`/`join_state`/`join_ret` must widen,
+   and widening destroys exactly the distinctions the boundaries
+   later need (exact alias vs element borrow, fresh outer vs
+   borrowed element, owned vs ambiguous). Every widening is safe
+   only if every consumer treats the widened value conservatively;
+   the consumers are ~8 boundary gates × 7 positions, each
+   written at a different round.
+
+### 1.3 Why each fix introduces its own HIGH
+
+The pattern across rounds 4–11 is consistent: the fix adds a
+mechanism (borrower sources, exact-alias tracking, declared-leak,
+risk markers, containment markers, FreshBorrowed, CloneFree,
+MoveNullIf), the mechanism is correct at the shapes that motivated
+it, and it is wrong at an adjacent shape because its precondition
+is a provenance fact that some other path does not establish.
+CloneFree frees "ownerless" outers — ownerless-ness is a
+provenance claim (SA10-2, SEC11-1). Declared-leak must suppress
+frees *and* drops *and* caller temporaries — suppression is a
+whole-program obligation discharged locally (SA8-2, SA9-3,
+SEC10-2, SA11-2/3). The compiler is maintaining a distributed
+invariant ("exactly one owner, freed exactly once, after last
+use") through local annotations, with no single place where the
+invariant is stated in a checkable form. That is the structural
+failure. More markers will not fix it; they enlarge the product.
+
+A secondary structural cost: announcement honesty. "Announced,
+never silent, no shape exceptions" has been broader than the
+artifact every round since round 8, because enumerating every
+leak/clone site is the same product-space problem.
+
+## 2. Candidate models
+
+Common ground: arrays are heap blocks `[length][elem…]`, elements
+are uniform i64 words (int / bool / string pointer / array
+pointer), functions are compiled once (polymorphic, untyped),
+types are Hindley–Milner with occurs check. One fact matters for
+several candidates and was verified against v1.0.6: **reference
+cycles are impossible**. `a[0] = a`, mutual `a[0]=b; b[0]=a`, and
+the polymorphic `stash(a, a)` are all type errors, because a
+cycle needs a type `T = Array<T>` and the occurs check rejects
+infinite types. Every array value is a finite tree of blocks
+(possibly with shared subtrees — a DAG, never a cycle).
+
+### a. Clone-on-store / value semantics
+
+Every store, return, and argument pass of an array deep-clones it
+(or copy-on-write over a shared block). No provenance tracking;
+aliasing is never observable except through the variable itself.
+
+- **Invariant:** no two variables, elements, or temporaries ever
+  point into the same block; every block has exactly one
+  reference, freed when that reference dies. Falsifiable by any
+  write-through observation.
+- **Must prove:** every store-like operation clones (a syntactic
+  checklist over HIR node kinds — small), and the clone is deep
+  (by type depth).
+- **Proof method:** exhaustive small-program enumeration against
+  a value-semantics oracle interpreter; the checklist is finite
+  and auditable by inspection.
+- **Semantics impact:** large and visible. Write-through dies:
+  `row := m[0]; row[0] = 99` no longer changes `m`;
+  `dialog.grass` prints `[1]/[5]` unconditionally (the clone
+  strategy becomes the only semantics); `stash(c, v)` becomes a
+  no-op on the caller's `c`. Programs that mutate through an
+  alias — a normal scripting idiom — silently change meaning.
+  This is a language change, not a compiler change.
+- **The unknown-type problem:** deep clone needs the element
+  type. For polymorphic values (`fn id(x) => x` stored at an
+  unknown type) the compiler cannot clone what it cannot prove
+  is an array — today this is exactly where declared-leak
+  lives. Clone-on-store must either leak-and-alias those
+  (invariant false, semantics inconsistent by type provenness —
+  the current disease in miniature), tag values at runtime, or
+  monomorphize. COW additionally needs a refcount header, at
+  which point it is candidate (b) with extra steps.
+- **Size/perf/leaks:** borrow.rs mostly deleted; clone codegen
+  exists. Perf worst of the candidates: every argument pass of
+  a large array copies it, on a phone, in automation loops.
+  Leaks: none if the unknown-type problem is solved; unsolved,
+  it leaks precisely the polymorphic escapes.
+
+### b. Reference counting
+
+Every array block carries a header `[refcount][length][depth]`
+(depth = nesting depth of array elements, 0 for scalar elements;
+strings are static and never counted). Retain when a reference
+is created (store into variable/element, return, argument pass
+that keeps it), release when a reference dies (reassignment,
+scope end, element replacement, temporary end). Release
+decrements; at zero, release elements (if depth > 0) and free.
+No provenance, no summaries, no positions: the rule is local to
+each reference-creating/destroying operation.
+
+- **Invariant:** at every program point, each live block's
+  refcount equals the number of live references to it (variable
+  slots + array elements + in-flight temporaries), and a block
+  is freed exactly when that count reaches zero. Falsifiable by
+  a debug build that audits counts against a shadow reference
+  census, and by any UAF/double-free under ASan.
+- **Must prove:** (i) retain/release placement is balanced on
+  every path — a per-operation checklist, not a per-shape
+  analysis; (ii) cycles cannot form, so counts reach zero —
+  already guaranteed by the type system (verified above), but
+  this becomes a load-bearing language guarantee that must be
+  documented and regression-tested; (iii) element release is
+  sound: depth in the header, not static type, decides whether
+  elements are arrays, so polymorphic containers release
+  correctly without type proof.
+- **The unknown-type problem, honestly:** retain/release can
+  only be emitted where the value is *proven* to be an array;
+  retaining an integer as a pointer is the SA10-1 crash. For
+  values of unproven type (polymorphic parameter stored,
+  unknown-typed return), the compiler must not retain — and
+  then must not release either. Two sound options:
+  (1) *Declared leak, shrunk:* an unproven value stored into a
+  container marks that container's elements as not-counted
+  (a header flag); releasing the container frees the outer
+  block only, elements leak, announced once. The leak surface
+  shrinks from "every boundary shape" to "polymorphic values
+  stored into containers" — one rule, one announcement site.
+  (2) *Monomorphization:* compile each function per concrete
+  instantiation type; then every value's type is proven
+  everywhere and RC is exact, no leaks at all. Instantiation
+  set is finite (a recursive call at a strictly larger type
+  would need an infinite type). Cost: a real change to
+  types.rs/codegen, code size growth, and new failure modes
+  (instantiation explosion on adversarial programs needs a cap
+  and a fallback). This is the clean end-state; (1) is the
+  shippable first step and (2) can replace it later without
+  semantic change.
+- **Semantics impact:** none observable. Aliasing, write-through,
+  `stash`, dialog example under leak strategy (`[5]/[5]`) — all
+  preserved exactly. Use-after-move errors disappear as a
+  concept: `b := a; print(a)` becomes legal and prints the
+  array (a relaxation; previously-rejected programs compile —
+  see §5). Borrowed elements stay valid because the element
+  reference is counted, not because nested freeing is absent —
+  the load-bearing leak is retired, nested arrays are freed
+  fully and recursively.
+- **Size/perf/leaks:** borrow.rs (3,666 lines) is replaced by a
+  placement pass an order of magnitude smaller (retain/release
+  at syntactic sites + scope-end releases; no summaries, no
+  joins, no fixpoint). Codegen: header grows by two words,
+  retain/release are inline increment/decrement + conditional
+  recursive release (a runtime helper emitted per depth or one
+  recursive helper using the header depth). Perf on phone:
+  a few instructions per reference operation; no copying;
+  strictly cheaper than today's boundary clones. Leaks: zero
+  under monomorphization; under option (1), only unproven-type
+  elements stored into containers, announced.
+
+### c. Arena / leak-all, drop only proven locals
+
+Never free anything that escapes its function; free only locals
+proven non-escaping. Documented bounded leak.
+
+- **Invariant:** a block is freed only if no reference to it can
+  outlive the freeing scope. Falsifiable by UAF under ASan.
+- **Must prove:** the escape analysis — which is provenance
+  tracking again, smaller but the same species: "proven
+  non-escaping" through calls needs summaries, and summaries
+  are where rounds 9–11 died. The degenerate form (free
+  nothing at all) proves trivially and leaks everything.
+- **Semantics/perf/leaks:** semantics preserved; perf best;
+  leaks unbounded in loops that allocate escaping arrays —
+  `while` building a result per iteration, the core automation
+  shape, grows memory until the phone kills the process.
+  "Bounded" is false for exactly the programs Grass exists for.
+  Rejected except as the fallback inside (b)(1).
+
+### d. Keep provenance, prove it
+
+Formalize borrow.rs as abstract interpretation: define the
+lattice (Prov × VarState × Summary), prove transfer functions
+monotone and sound w.r.t. a concrete semantics.
+
+- **Invariant:** the abstract state over-approximates ownership
+  on every path; drops are inserted only where the abstraction
+  proves unique ownership. Falsifiable in principle by a
+  counterexample program — which is what audit rounds keep
+  producing.
+- **Feasibility, honestly:** the lattice is not currently a
+  lattice — Prov source lists mix names and markers with ad-hoc
+  join rules, summaries are computed by widening from a seed
+  with no stated concretization, and the transfer function is
+  1,000 lines of context-sensitive rewriting (it inserts clones,
+  strips temps, suppresses drops — it is a program
+  transformation, not just an analysis). Proving this sound is
+  a research-grade formalization (concrete semantics for Grass,
+  simulation relation, mechanized or paper proof over every
+  transfer rule), and every future feature re-opens it. For a
+  solo builder shipping through AI, the proof would be written
+  by the same process that wrote the bugs. Not feasible as the
+  foundation; the enumeration harness in §4 applied to the
+  current model would just be audit round 12 with better tools.
+
+### e. Other options considered
+
+- **Tracing GC:** invariant and proof burden similar to RC but
+  strictly larger implementation (roots, stack scanning,
+  pauses); cycles don't exist so tracing buys nothing over RC.
+  Rejected.
+- **Region/arena per function call:** return values must escape
+  the region — copying at return is clone-on-store for returns
+  only; same unknown-type problem. Rejected.
+- **Rust-style borrow checker with lifetimes:** changes the
+  language surface (annotations or inference failures users must
+  debug), contradicts "as easy as Go", and the checker itself
+  is the same class of analysis that is failing. Rejected.
+- **Monomorphization + ownership (no RC):** exact types make
+  clone-on-store and provenance both easier, but ownership
+  still needs the product-space analysis. Monomorphization's
+  value is as RC's exactness upgrade, (b)(2). 
+
+### Comparison
+
+| | invariant locality | semantics change | unknown-type | leaks | impl. size |
+|---|---|---|---|---|---|
+| a clone-on-store | syntactic | **yes, write-through dies** | unsolved | none if solved | small |
+| b RC | syntactic | none | shrunk leak, or exact via monomorphization | none / announced corner | small–medium |
+| c arena | analysis | none | n/a | **unbounded in loops** | tiny |
+| d prove provenance | whole-program | none | current | current | research-grade |
+
+## 3. Recommendation
+
+**Reference counting (b), staged: (b)(1) first — header
+`[refcount][length][depth]`, retain/release at syntactic sites,
+unproven-type elements stored into containers leak announced via
+a header flag — with monomorphization (b)(2) as a later,
+semantics-preserving exactness upgrade if the announced corner
+ever matters in practice.**
+
+Reasoning, tied to Grass's identity:
+
+- *Compiled scripting for automation/agentic workflow on
+  Android:* automation code mutates through aliases (`stash`
+  shapes, building a result array and filling it through helper
+  functions) and runs loops for a long time on a phone. RC is
+  the only candidate that preserves the first and bounds the
+  second. Clone-on-store breaks the idiom; arena leaks the loop.
+- *"A language that asks before it assumes":* under RC there is
+  no ambiguous-ownership trade-off to ask about — sharing is
+  always safe and always the semantics. The dialog's three
+  strategies (clone/leak/reject) collapse into one correct
+  behavior. **The decision system retires:** `--interactive` /
+  `--strict` / `grass.policy` become accepted-but-inert (with a
+  one-time note) for compatibility, or are removed in the same
+  major bump (§5); `boundary-clone` and `declared-leak`
+  decisions mostly disappear, leaving at most the (b)(1)
+  unproven-element announcement. This is a real loss of a
+  signature feature and should be stated as such: the compiler
+  stops asking because there is nothing left to assume. If
+  "asks before it assumes" is to survive, it should move to
+  decisions that are genuinely the user's (cost limits, effect
+  permissions for the agent arc), not memory safety — human
+  confirmation never replaces the safety proof, and under RC
+  the proof no longer needs the human.
+- *Compiler shows the cost:* RC cost is uniform and statable in
+  one README paragraph (header words, retain/release per
+  reference operation, recursive release). Today's cost story —
+  boundary clones here, declared leaks there, announced when
+  the enumeration is complete — has been falsified seven
+  rounds running. A cost that fits in a paragraph is a cost
+  that can be kept honest.
+- *Trust before agency:* the invariant is local and mechanically
+  checkable (§4). An agent generating Grass code cannot produce
+  a program that dangles, because there is no ownership
+  discipline for generated code to violate — use-after-move,
+  the error an agent would hit constantly, ceases to exist.
+
+## 4. Proof plan, before implementation
+
+"Proven" here cannot mean formal proof of the compiler; no
+candidate offers that at this scale, and claiming it would
+repeat the README overclaim pattern. The strongest honest claim
+available: **the invariant is stated in one sentence, the
+placement rules are a finite syntactic checklist, and both are
+verified by exhaustive enumeration over a bounded program
+fragment plus property testing over generated programs, with an
+oracle that does not share code with the compiler.** Dynamic
+detection (ASan/Valgrind/fuzz) is evidence, not proof; the
+enumeration is what turns evidence into a bounded guarantee.
+
+Artifacts, in order, before any implementation:
+
+1. **Invariant + placement table.** One page: the invariant
+   (§2b), the header layout, and a table of every HIR node kind
+   × {creates reference, destroys reference, neither} with the
+   retain/release emitted. The table is the spec; implementation
+   is transcription. Any HIR node not in the table is a spec
+   bug found on paper.
+2. **Cycle-impossibility regression tests.** The three verified
+   shapes (`a[0]=a`, mutual, `stash(a,a)`) plus generated
+   variants, locked as type-error tests — the type system's
+   occurs check is now load-bearing for memory safety and must
+   be defended as such.
+3. **Oracle interpreter.** A tree-walking interpreter for Grass
+   with plain shared-reference semantics (Python-hosted is
+   fine), written from the README, sharing no code with
+   borrow.rs/codegen. It defines observable semantics:
+   stdout, exit code, write-through behavior.
+4. **Exhaustive small-program enumeration.** Generate all
+   programs up to a small bound (e.g. ≤6 statements, ≤2
+   functions, array depth ≤3, from a template grammar covering
+   every placement-table row: decl, assign, index-assign,
+   container, push, call in every position, return, if-value,
+   for, while with bounded iterations). For each: compile, run
+   under ASan (or a debug runtime that poisons freed blocks and
+   audits refcounts against a shadow census at exit — every
+   block freed exactly once, count never negative, no live
+   block unreachable-but-unfreed except announced (b)(1)
+   corners), compare stdout/exit against the oracle. The
+   enumeration bound and program count are reported with the
+   result; the claim is "exhaustive to bound N", never
+   "proven" unqualified.
+5. **Property tests over generated programs.** Random programs
+   from the same template grammar at larger sizes, same oracle
+   + audit checks, in the permanent suite (replacing the
+   sentinel-shape tests, which are leak-blind and shape-bound).
+6. **Audit-shape regression corpus.** Every trigger program
+   from rounds 4–11, run against the new model, expected
+   output from the oracle. These become ordinary tests, not
+   the design driver.
+
+Acceptance gate for implementation: artifacts 1–3 exist and are
+reviewed; 4–6 are built against the *spec* (they fail against
+v1.0.6 in known ways) before the placement pass is written, so
+the harness is proven to catch the current model's failures
+before it is trusted to bless the new one.
+
+## 5. Migration
+
+- **Grammar:** unchanged. The v1.0 grammar freeze holds; no new
+  syntax. What changes is semantics of ownership, which the
+  freeze did not promise — but README's stability claim ("what
+  exists is tested, known limits are leaks") must be rewritten,
+  and honesty requires a **major version bump (v2.0.0)**: a
+  memory-model change that retires the dialog is not a patch,
+  even though every currently-compiling program keeps its
+  observable behavior (modulo the dialog example, below).
+- **What breaks:**
+  - `examples/dialog.grass`: prints `[5]/[5]` always (today's
+    leak strategy); clone-strategy output `[1]/[5]` is no
+    longer obtainable. Example rewritten or retired.
+  - `examples/ownership.grass`: move semantics narration is
+    wrong under RC; `b := a` shares, `a` stays usable. Rewrite
+    as the RC proof program (aliasing, write-through, loop
+    allocation freed per iteration — now including nested).
+  - Use-after-move compile errors disappear: programs rejected
+    today compile. Golden diagnostics for move errors are
+    deleted; this is a relaxation, but any test or doc promising
+    the error must change.
+  - `grass.policy`, `--interactive`, `--strict`: inert or
+    removed (decision needed; inert-with-note is kinder to
+    existing projects, removal is cleaner at a major bump).
+    Decision JSON kinds `ambiguous-ownership`, `boundary-clone`
+    disappear; `declared-leak` survives only for the (b)(1)
+    corner, if at all.
+  - README ownership/dialog/limits sections and ROADMAP stage 5
+    rewritten; BUILD-REPORT gains the foundation section with
+    enumeration bound and counts.
+- **Test suite reuse:** lexer/parser/types/codegen tests carry
+  over unchanged. borrow.rs tests (the audit-shape corpus) are
+  replaced by §4 artifacts 4–6, with round 4–11 triggers kept
+  as regression programs. Go CLI tests shrink with the dialog.
+  The 201-test count will drop before it rises; report the new
+  count plainly, not as a regression or a triumph.
+- **Phone:** header growth and retain/release are plain integer
+  ops; no new dependencies, no runtime library. build-termux
+  unchanged. Phone verification still required before claiming
+  the new model runs on Termux — as with v1.0.6, not verified
+  until a screenshot says so.
+
+## 6. Implementation design (v2.0.0, decided 2026-12-16)
+
+Deviation from §3 stage (b)(1), recorded honestly: the header-flag
+declared leak is **not** sound as stated, because an unproven value
+can escape to a counted consumer more than once (`b := a[0]` then
+`use(b); use(b)` where `use` takes a proven array): each counted
+consumer releases the one protecting reference, so the second
+release underflows. Announcing the leak does not fix the count.
+The shipped design therefore closes the corner exactly instead of
+leaking it:
+
+- Header `[refcount][length][depth]` as §2b. Depth decides element
+  release; no flag, no declared leak.
+- Values whose type is not proven (polymorphic parameter/local/
+  return/element) travel with a **runtime depth tag** beside the
+  word: `-1` = scalar/string (not counted), `>= 0` = array of that
+  depth. Tag slots/arguments/returns exist only for unproven
+  values; proven arrays and scalars stay one word.
+- Retain/release of an unproven value is conditional on its tag.
+  Every escape retains again, so duplicate escapes are exact.
+- Container depth is set at construction: statically when the
+  element type is proven, from the element tag when it is not
+  (`[x]`, `push(a, x)`, `c[i] = x` update depth from the tag).
+- Invariant (§2b) holds with no leak corner: refcount equals live
+  references (slots + elements + temporaries + in-flight
+  arguments/returns), free exactly at zero. Monomorphization
+  (§2b option 2) is no longer needed for exactness; the tag is
+  the exactness mechanism, at the cost of one extra word in
+  flight for polymorphic values only.
+
+Placement table (HIR node × reference effect). "Store" means
+decl/assign slot, container element, push value, index-assign
+value, call argument, return value — one rule for all stores:
+owned transfers, borrowed retains (conditional on tag if
+unproven), scalar does nothing.
+
+| node | creates | destroys |
+|---|---|---|
+| array literal / push | block rc=1 (owned); elements stored; push copies retain elements if depth>0 | push base temporary after copy |
+| variable / index read | borrowed reference (tag from slot / container depth) | — |
+| call | result owned (tag if return unproven); arguments stored into parameters | argument temporaries after call |
+| if value | materialised owned temporary; branches stored into it | branch temporaries inside branch |
+| decl / assign | new value stored | old slot value released (conditional on old tag) after new is retained |
+| index-assign | value stored into element; depth updated | old element released if depth>0, after bounds check and new retain |
+| for | array retained into hidden slot; element stored into loop var each iteration | previous element, then loop var + hidden array after loop (and on return) |
+| while / if condition, print, len, index base, push base | transient use | owned temporary released after use (conditional on tag) |
+| return / function exit | return value stored to caller | all locals + parameters released (conditional on tags) after return value retained |
+| main exit | — | all locals released |
+
+Dialog/policy retire (§3): `--interactive` / `--strict` /
+`grass.policy` are accepted but inert with a note; decision JSON
+is always empty. Use-after-move errors disappear. Grammar
+unchanged; major bump v2.0.0.

@@ -1,0 +1,8 @@
+# corpus r5_sec1 - audit trigger, expected output from harness/oracle.py
+fn id(a) => a
+fn f() { x := [1,2]
+ return id(x) }
+fn main() { r := f()
+ c := [777,777]
+ print(r)
+ print(c) }

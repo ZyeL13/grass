@@ -1,0 +1,13 @@
+# corpus r4_m2 - audit trigger, expected output from harness/oracle.py
+fn first(a) => a[0]
+fn id(x) => x
+fn main() { a := [1]
+ b := [2]
+ print(len([a,b]))
+ print(a)
+ x := first([a,b])
+ print(x)
+ a = [9]
+ print(x)
+ print(id([a,b])[0])
+ print(a) }

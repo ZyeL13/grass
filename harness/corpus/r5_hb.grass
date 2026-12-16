@@ -1,0 +1,6 @@
+# corpus r5_hb - audit trigger, expected output from harness/oracle.py
+fn main() { m := [[1],[2]]
+ row := m[0]
+ b := row
+ b = [9]
+ print(m[0]) }

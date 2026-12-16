@@ -17,3 +17,6 @@ cmd/grass/grassc
 hello
 # Grass per-project cache (incremental compilation, later versions)
 .grass/cache/
+
+# Python proof harness bytecode
+harness/__pycache__/

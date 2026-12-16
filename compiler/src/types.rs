@@ -131,18 +131,10 @@ pub enum HirExpr {
     Int(i64),
     Str(String),
     Bool(bool),
-    /// A variable use, with the type it was declared as. `mv` is
-    /// set by the borrow analysis (v0.6) when this use *consumes*
-    /// the variable's array (a move): lowering then loads the
-    /// pointer and nulls the slot, so the later drop frees nothing.
-    /// `line`/`column` let the borrow analysis point at the exact
-    /// use in a use-after-move error.
+    /// A variable use, with the type it was declared as.
     Var {
         name: String,
         ty: IrType,
-        line: usize,
-        column: usize,
-        mv: bool,
     },
     Neg(Box<HirExpr>),
     Bin {
@@ -159,9 +151,6 @@ pub enum HirExpr {
         then_expr: Box<HirExpr>,
         else_expr: Box<HirExpr>,
         ty: IrType,
-        /// Span of the `if`, for ownership-decision reporting (v0.7).
-        line: usize,
-        column: usize,
     },
     /// A call. `ty` is the callee's return type as resolved at this
     /// call site (the arguments constrain it).
@@ -169,13 +158,13 @@ pub enum HirExpr {
         name: String,
         args: Vec<HirExpr>,
         ty: IrType,
-        /// Span of the call, for ownership-decision reporting.
-        line: usize,
-        column: usize,
     },
     /// An array literal `[1, 2, 3]` (v0.5). `ty` is the array type;
     /// lowering/codegen allocate it on the heap.
-    ArrayLit { elems: Vec<HirExpr>, ty: IrType },
+    ArrayLit {
+        elems: Vec<HirExpr>,
+        ty: IrType,
+    },
     /// Indexing `a[i]` (v0.5). `ty` is the element type. The bounds
     /// check is emitted by codegen, at runtime.
     Index {
@@ -185,33 +174,14 @@ pub enum HirExpr {
     },
     /// The builtin `len(x)` (v0.5): array length (a load) or string
     /// length (`strlen`). Always a number.
-    Len { value: Box<HirExpr>, is_string: bool },
+    Len {
+        value: Box<HirExpr>,
+        is_string: bool,
+    },
     /// `push(a, v)` (v0.8): grown copy. `ty` is the array type.
-    Push { array: Box<HirExpr>, value: Box<HirExpr>, ty: IrType },
-    /// An owned temporary (v0.6, inserted by the borrow analysis):
-    /// a fresh array used in a borrowing position — `print([1, 2])`,
-    /// `len([1, 2])`, an argument the callee only borrows. Lowering
-    /// stores it in a temporary slot and frees it at the end of the
-    /// enclosing statement (or loop condition), so temporaries do
-    /// not leak either.
-    OwnedTemp(Box<HirExpr>),
-    /// A shallow copy of an array block (v0.7, inserted by the
-    /// borrow analysis when the project's policy chooses "clone"
-    /// for an ambiguous-ownership decision): the result is owned,
-    /// the source is untouched. Elements are copied by value, so
-    /// nested element blocks are still shared.
-    Clone(Box<HirExpr>),
-    /// Deep clone, then free the source's outer block (audit
-    /// SEC9-4): the source is an ownerless temporary expression
-    /// (a push/container/call result), so cloning it without
-    /// freeing the source leaks one block per execution.
-    CloneFree(Box<HirExpr>),
-    /// Deep clone the element at the end of an index chain over
-    /// an ownerless intermediate (`id([[[7]]])[0][0]`), then free
-    /// every level block of the chain (audit SEC9-4 depth leak).
-    CloneChain {
-        base: Box<HirExpr>,
-        indices: Vec<HirExpr>,
+    Push {
+        array: Box<HirExpr>,
+        value: Box<HirExpr>,
         ty: IrType,
     },
 }
@@ -233,10 +203,6 @@ impl HirExpr {
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
             HirExpr::Push { ty, .. } => ty.clone(),
-            HirExpr::OwnedTemp(inner) | HirExpr::Clone(inner) | HirExpr::CloneFree(inner) => {
-                inner.ty()
-            }
-            HirExpr::CloneChain { ty, .. } => ty.clone(),
         }
     }
 }
@@ -246,35 +212,16 @@ impl HirExpr {
 pub enum HirStmt {
     /// Declares a variable. `mutable` is true for `x := ...` and
     /// `let mut x = ...`, false for `let x = ...`. Lowering does not
-    /// read it (slots do not care), but it is kept so later passes
-    /// can — the borrow analysis will need to know which locals may
-    /// change.
+    /// read it (slots do not care).
     Decl {
         name: String,
         value: HirExpr,
         #[allow(dead_code)]
         mutable: bool,
-        /// Set by the borrow analysis (v0.6): free the slot's old
-        /// array before storing. A declaration inside a loop body
-        /// executes every iteration, so the previous iteration's
-        /// array must be dropped, not leaked. `free(NULL)` on the
-        /// first iteration is a no-op (slots start zeroed).
-        drop_old: bool,
-        /// Span, for ownership-decision reporting (audit SEC8-2).
-        line: usize,
-        column: usize,
     },
     /// `x = <expr>` — assigns to a variable declared earlier. The
     /// checker proves the variable exists and is mutable.
-    /// `drop_old` (v0.6, borrow analysis): free the variable's old
-    /// array before storing the new value.
-    Assign {
-        name: String,
-        value: HirExpr,
-        drop_old: bool,
-        line: usize,
-        column: usize,
-    },
+    Assign { name: String, value: HirExpr },
     /// `a[i] = <expr>` — assigns to an array element (v0.5). The
     /// checker proves the variable exists, is a mutable array, the
     /// index is a number, and the value matches the element type.
@@ -283,10 +230,6 @@ pub enum HirStmt {
         name: String,
         index: HirExpr,
         value: HirExpr,
-        /// Where the statement starts, for borrow-analysis errors
-        /// (index-assigning into a moved array).
-        line: usize,
-        column: usize,
     },
     /// `if cond { ... } else { ... }`. An empty `else_body` means
     /// there was no `else`.
@@ -300,37 +243,19 @@ pub enum HirStmt {
     /// `print(<expr>)` — a string, a number, true/false, or an array
     /// of those.
     Print { value: HirExpr },
-    /// Free the array a variable owns (v0.6, inserted by the borrow
-    /// analysis at the end of `main`). The slot holds NULL if the
-    /// array was moved away, and `free(NULL)` is a no-op — that is
-    /// what makes drops safe on every control-flow path.
-    Drop { name: String },
-    /// Null a variable's slot (v0.6, inserted by the borrow
-    /// analysis after a call whose result aliases the variable's
-    /// array and was stored somewhere owning: the ownership moved
-    /// through the call, so the variable must not free it later).
-    MoveNull { name: String },
-    /// Null a variable's slot only if it holds the same array
-    /// as `holder` (audit SA10-5): `b := if c { [4] } else
-    /// { id(x) }` aliases `x` on one path only — an
-    /// unconditional null leaked `x` on the fresh path, and no
-    /// null would double-free on the alias path.
-    MoveNullIf { name: String, holder: String },
     /// `for x in a { ... }` (v0.8). `elem_ty` is the element type.
     For {
         var: String,
         array: HirExpr,
         elem_ty: IrType,
         body: Vec<HirStmt>,
-        line: usize,
-        column: usize,
     },
     /// `break` (v0.8).
     Break,
     /// `continue` (v0.8).
     Continue,
     /// `return <expr>` (v0.9).
-    Return { value: HirExpr, drops: Vec<String>, line: usize, column: usize },
+    Return { value: HirExpr },
 }
 
 /// A function body (HIR): a block of statements (`main` only) or one
@@ -408,7 +333,12 @@ struct Checker<'a> {
     /// Reset for every function. Parameters are recorded as
     /// immutable (function bodies are single expressions, so nothing
     /// can assign to them anyway).
-    env: HashMap<String, (Ty, bool)>,
+    /// name -> (type, mutable, definitely assigned). Definite
+    /// assignment (v2.0.0): a variable declared inside a branch or
+    /// loop may not be initialized on the path that reaches a use,
+    /// and reading it would load a null slot. The borrow analysis
+    /// used to reject this; the checker owns it now.
+    env: HashMap<String, (Ty, bool, bool)>,
     /// Pending equality checks: types that must not resolve to a
     /// string or array, with the comparison's span and operator.
     /// Checked once everything is pinned down.
@@ -626,13 +556,18 @@ impl<'a> Checker<'a> {
             Expr::StrLit { value, .. } => Ok((HirExpr::Str(value.clone()), Ty::Str)),
             Expr::BoolLit { value, .. } => Ok((HirExpr::Bool(*value), Ty::Bool)),
             Expr::Var { name, line, column } => match self.env.get(name) {
-                Some((ty, _)) => Ok((
+                Some((_, _, false)) => Err(self.err(
+                    *line,
+                    *column,
+                    format!(
+                        "variable '{}' may not be initialized here (it is declared inside a branch or loop that may not run; declare it before the branch instead)",
+                        name
+                    ),
+                )),
+                Some((ty, _, _)) => Ok((
                     HirExpr::Var {
                         name: name.clone(),
                         ty: self.ir_ty(ty),
-                        line: *line,
-                        column: *column,
-                        mv: false,
                     },
                     ty.clone(),
                 )),
@@ -856,8 +791,6 @@ impl<'a> Checker<'a> {
                         then_expr: Box::new(then_hir),
                         else_expr: Box::new(else_hir),
                         ty: self.ir_ty(&result_ty),
-                        line: *line,
-                        column: *column,
                     },
                     result_ty,
                 ))
@@ -940,8 +873,6 @@ impl<'a> Checker<'a> {
                         name: name.clone(),
                         args: hir_args,
                         ty: self.ir_ty(&ret_ty),
-                        line: *line,
-                        column: *column,
                     },
                     ret_ty,
                 ))
@@ -1131,7 +1062,7 @@ impl<'a> Checker<'a> {
                 line,
                 column,
             } => {
-                if let Some((_, existing_mutable)) = self.env.get(name) {
+                if let Some((_, existing_mutable, _)) = self.env.get(name) {
                     if *existing_mutable {
                         return Err(self.err(
                             *line,
@@ -1152,19 +1083,21 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 let (hir_value, ty) = self.check_expr(value)?;
-                self.env.insert(name.clone(), (ty, *mutable));
+                self.env.insert(name.clone(), (ty, *mutable, true));
                 Ok(HirStmt::Decl {
                     name: name.clone(),
                     value: hir_value,
                     mutable: *mutable,
-                    drop_old: false,
-                    line: *line,
-                    column: *column,
                 })
             }
-            Stmt::Assign { name, value, line, column } => {
+            Stmt::Assign {
+                name,
+                value,
+                line,
+                column,
+            } => {
                 let (declared, mutable) = match self.env.get(name) {
-                    Some((ty, m)) => (ty.clone(), *m),
+                    Some((ty, m, _)) => (ty.clone(), *m),
                     None => {
                         return Err(self.err(
                             *line,
@@ -1196,12 +1129,12 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("'{}' is {} but this value is {}", name, dd, vd),
                 )?;
+                if let Some(entry) = self.env.get_mut(name) {
+                    entry.2 = true;
+                }
                 Ok(HirStmt::Assign {
                     name: name.clone(),
                     value: hir_value,
-                    drop_old: false,
-                    line: *line,
-                    column: *column,
                 })
             }
             Stmt::IndexAssign {
@@ -1211,8 +1144,8 @@ impl<'a> Checker<'a> {
                 line,
                 column,
             } => {
-                let (declared, mutable) = match self.env.get(name) {
-                    Some((ty, m)) => (ty.clone(), *m),
+                let (declared, mutable, definite) = match self.env.get(name) {
+                    Some((ty, m, d)) => (ty.clone(), *m, *d),
                     None => {
                         return Err(self.err(
                             *line,
@@ -1233,6 +1166,16 @@ impl<'a> Checker<'a> {
                         format!(
                             "cannot assign to an element of '{}': '{}' is immutable (declared with 'let'; use '{} := [...]' or 'let mut {} = [...]' to make it mutable)",
                             name, name, name, name
+                        ),
+                    ));
+                }
+                if !definite {
+                    return Err(self.err(
+                        *line,
+                        *column,
+                        format!(
+                            "variable '{}' may not be initialized here (it is declared inside a branch or loop that may not run; declare it before the branch instead)",
+                            name
                         ),
                     ));
                 }
@@ -1270,17 +1213,12 @@ impl<'a> Checker<'a> {
                     &elem_ty,
                     *line,
                     *column,
-                    format!(
-                        "elements of '{}' are {} but this value is {}",
-                        name, ed, vd
-                    ),
+                    format!("elements of '{}' are {} but this value is {}", name, ed, vd),
                 )?;
                 Ok(HirStmt::IndexAssign {
                     name: name.clone(),
                     index: hir_index,
                     value: hir_value,
-                    line: *line,
-                    column: *column,
                 })
             }
             Stmt::If {
@@ -1299,13 +1237,26 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("'if' needs a true/false condition (found {})", cd),
                 )?;
+                let before: std::collections::HashSet<String> = self.env.keys().cloned().collect();
                 let mut then_hir = Vec::new();
                 for s in then_body {
                     then_hir.push(self.check_stmt(s)?);
                 }
+                // Variables declared in the then-branch are not
+                // initialized on the else path.
+                for (name, entry) in self.env.iter_mut() {
+                    if !before.contains(name) {
+                        entry.2 = false;
+                    }
+                }
                 let mut else_hir = Vec::new();
                 for s in else_body {
                     else_hir.push(self.check_stmt(s)?);
+                }
+                for (name, entry) in self.env.iter_mut() {
+                    if !before.contains(name) {
+                        entry.2 = false;
+                    }
                 }
                 Ok(HirStmt::If {
                     cond: cond_hir,
@@ -1313,7 +1264,12 @@ impl<'a> Checker<'a> {
                     else_body: else_hir,
                 })
             }
-            Stmt::While { cond, body, line, column } => {
+            Stmt::While {
+                cond,
+                body,
+                line,
+                column,
+            } => {
                 let (cond_hir, cond_ty) = self.check_expr(cond)?;
                 let cd = self.describe(&cond_ty);
                 self.unify_or(
@@ -1323,18 +1279,30 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("'while' needs a true/false condition (found {})", cd),
                 )?;
+                let before: std::collections::HashSet<String> = self.env.keys().cloned().collect();
                 self.loop_depth += 1;
                 let mut body_hir = Vec::new();
                 for s in body {
                     body_hir.push(self.check_stmt(s)?);
                 }
                 self.loop_depth -= 1;
+                for (name, entry) in self.env.iter_mut() {
+                    if !before.contains(name) {
+                        entry.2 = false;
+                    }
+                }
                 Ok(HirStmt::While {
                     cond: cond_hir,
                     body: body_hir,
                 })
             }
-            Stmt::For { var, array, body, line, column } => {
+            Stmt::For {
+                var,
+                array,
+                body,
+                line,
+                column,
+            } => {
                 // Nested same-name `for` shadows the outer loop
                 // variable (audit L-A); any other redeclaration is
                 // still an error.
@@ -1344,7 +1312,10 @@ impl<'a> Checker<'a> {
                     return Err(self.err(
                         *line,
                         *column,
-                        format!("'{}' is already declared (the 'for' variable needs a fresh name)", var),
+                        format!(
+                            "'{}' is already declared (the 'for' variable needs a fresh name)",
+                            var
+                        ),
                     ));
                 } else {
                     None
@@ -1359,7 +1330,8 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("'for' needs an array to walk (found {})", ad),
                 )?;
-                self.env.insert(var.clone(), (elem.clone(), false));
+                let before: std::collections::HashSet<String> = self.env.keys().cloned().collect();
+                self.env.insert(var.clone(), (elem.clone(), false, true));
                 self.for_vars.push(var.clone());
                 self.loop_depth += 1;
                 let mut body_hir = Vec::new();
@@ -1379,14 +1351,17 @@ impl<'a> Checker<'a> {
                         self.env.remove(var);
                     }
                 }
+                for (name, entry) in self.env.iter_mut() {
+                    if !before.contains(name) {
+                        entry.2 = false;
+                    }
+                }
                 let elem_ty = self.ir_ty(&self.resolve(&elem));
                 Ok(HirStmt::For {
                     var: var.clone(),
                     array: array_hir,
                     elem_ty,
                     body: body_hir,
-                    line: *line,
-                    column: *column,
                 })
             }
             Stmt::Break { line, column } => {
@@ -1401,7 +1376,11 @@ impl<'a> Checker<'a> {
                 }
                 Ok(HirStmt::Continue)
             }
-            Stmt::Return { value, line, column } => {
+            Stmt::Return {
+                value,
+                line,
+                column,
+            } => {
                 let Some(ret_ty) = self.current_ret.clone() else {
                     return Err(self.err(
                         *line,
@@ -1417,9 +1396,12 @@ impl<'a> Checker<'a> {
                     &ret_ty,
                     *line,
                     *column,
-                    format!("this function returns {} but this 'return' gives {}", rd, vd),
+                    format!(
+                        "this function returns {} but this 'return' gives {}",
+                        rd, vd
+                    ),
                 )?;
-                Ok(HirStmt::Return { value: hir_value, drops: Vec::new(), line: *line, column: *column })
+                Ok(HirStmt::Return { value: hir_value })
             }
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;
@@ -1469,7 +1451,7 @@ impl<'a> Checker<'a> {
         for (param, ty) in func.params.iter().zip(sig.params.iter()) {
             // Parameters are mutable in block bodies (v0.9); in an
             // expression body nothing can assign to them anyway.
-            self.env.insert(param.clone(), (ty.clone(), true));
+            self.env.insert(param.clone(), (ty.clone(), true, true));
         }
         if let FnBody::Block(stmts) = &func.body {
             if !block_returns(stmts) {
@@ -1549,9 +1531,11 @@ impl<'a> Checker<'a> {
 fn block_returns(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
         Stmt::Return { .. } => true,
-        Stmt::If { then_body, else_body, .. } => {
-            !else_body.is_empty() && block_returns(then_body) && block_returns(else_body)
-        }
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => !else_body.is_empty() && block_returns(then_body) && block_returns(else_body),
         _ => false,
     })
 }

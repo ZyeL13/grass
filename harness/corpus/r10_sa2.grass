@@ -1,0 +1,8 @@
+# corpus r10_sa2 - audit trigger, expected output from harness/oracle.py
+fn grow(a,n) => if n == 0 { a } else { grow(push(a,[1]), n-1) }
+fn main() { b := [[0]]
+ for e in [[[7]]] { b = grow(e,0)
+ c := [777]
+ print(e[0])
+ print(b[0])
+ print(c) } }

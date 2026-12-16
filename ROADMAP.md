@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.6), supaya jelas mana yang
+dengan status jujur per versi terakhir (v2.0.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,11 +28,14 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 16 Des 2026: v1.0.6 (audit round 10 fix). Jalur
+Status per 16 Des 2026: v2.0.0 (reference counting). Jalur
 v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.6 adalah fix audit
-round 5–10 (ownership provenance/join/temp/boundary discipline),
-test-first, tanpa fitur baru — fondasi dibuktikan dulu, fitur
-1.x parkir.
+round 5–10; round 11 REJECT lagi, lalu audit fondasi
+(`OWNERSHIP-FOUNDATION.md`) menyimpulkan model provenance tidak
+bisa dipertahankan — v2.0.0 mengganti ownership jadi reference
+counting, grammar tidak berubah, dialog pensiun (flag inert).
+Fondasi dibuktikan dulu, fitur berikutnya parkir sampai audit
+fondasi lolos.
 
 | # | Tahap | Status |
 |---|-------|--------|
@@ -40,15 +43,15 @@ test-first, tanpa fitur baru — fondasi dibuktikan dulu, fitur
 | 2 | Lexer & Tokenizer | ⚠️ Separuh (tanpa INDENT/DEDENT — sengaja) |
 | 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, tanpa error recovery) |
 | 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
-| 5 | Ownership, Borrowing & Memory Strategy (borrow.rs) | ✅ borrow.rs v1 sejak v0.6; dialog interaktif + policy ✅ sejak v0.7 (RC belum) |
-| 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; drop insertion ✅ sejak v0.6) |
+| 5 | Ownership & Memory Strategy (rc.rs) | ✅ reference counting sejak v2.0.0 (borrow.rs + dialog v0.6–v1.0.6 pensiun) |
+| 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; retain/release insertion ✅ sejak v2.0.0) |
 | 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, snippet+caret di CLI ✅ v0.10, tanpa kode error) |
 
 ---
 
 ## 1. Frontend CLI & Build Orchestrator (`cmd/grass`, Go) — ✅ Ada
 
-- Menerima perintah `run`, `build`, `check`, `fmt`, `version` (plus flag `--interactive`/`--strict`), mencari lokasi
+- Menerima perintah `run`, `build`, `check`, `fmt`, `version` (plus flag `--interactive`/`--strict`, inert sejak v2.0.0), mencari lokasi
   binary `grassc`, lalu mengeksekusinya sebagai subprocess dengan
   output diagnostik berformat JSON.
 - Wajib membersihkan temp directory di semua jalur keluar (termasuk
@@ -112,39 +115,49 @@ program).
 Ditolak: `:=` sebagai shorthand `let` immutable, dan `:=` diganti
 emoticon `:)` / `:(` (diusulkan dan ditolak malam yang sama).
 
-## 5. Ownership, Borrowing & Memory Strategy Analyzer (`compiler/src/borrow.rs`) — ✅ v1 sejak v0.6
+## 5. Ownership & Memory Strategy (`compiler/src/rc.rs`) — ✅ RC sejak v2.0.0
 
 **Heap/collections ✅ sejak v0.5 (13 Des 2026):** array literal
 `[1, 2, 3]`, indexing `a[0]` (bounds-check runtime dengan pesan
 error, bukan crash), builtin `len(a)`, index-assignment `a[0] = ...`
-(hanya array mutable), print array. Array dialokasikan di heap via
-`malloc` dengan layout `[length, elem0, ...]`.
+(hanya array mutable), print array.
 
-**borrow.rs v1 ✅ sejak v0.6 (13 Des 2026):** setiap array punya
-satu pemilik. `b := a` memindahkan kepemilikan (move); memakai `a`
-setelahnya adalah compile error yang menyebut array-nya pindah ke
-mana, di baris:kolom yang tepat. Melihat array (`len`, index,
-`print`, argumen fungsi yang hanya melihat) adalah borrow dan tidak
-mengambil apa-apa. Fungsi diringkas (summary per parameter:
-borrow / consumed / may-return) supaya `c := id(b)` memindahkan `b`
-tapi `print(id(b))` tidak, dan elemen (`row := m[0]`) adalah
-pinjaman, bukan milik. Array milik di-free di akhir `main`, saat
-reassignment, tiap iterasi loop untuk deklarasi di dalam loop, dan
-di akhir statement untuk temporary (`print([1, 2])`). Move
-men-null-kan slot sumber dan `free(NULL)` adalah no-op, jadi drop
-aman di semua jalur kontrol. Batas jujur v1: elemen array bersarang
-belum di-free (hanya blok luar), dan variabel yang memiliki di satu
-branch tapi meminjam di branch lain tidak di-drop — kemungkinan
-leak di kasus langka, tidak pernah double-free.
+**Sejarah:** v0.6–v1.0.6 memakai analisis provenance (`borrow.rs`:
+move/borrow, summary fungsi, boundary deep-clone, declared-leak)
+plus dialog interaktif v0.7. Tujuh audit independen berturut-turut
+(round 4–11) REJECT: setiap fix menutup bentuk headline-nya, HIGH
+berikutnya muncul satu boundary lebih dalam, biasanya di mekanisme
+yang diperkenalkan fix sebelumnya. Audit fondasi
+(`OWNERSHIP-FOUNDATION.md`, 16 Des 2026) menyimpulkan invariannya —
+"tepat satu pemilik, di-free tepat sekali" — tidak bisa dijaga lewat
+anotasi lokal atas ruang keadaan Pos × Prov × VarState × Summary ×
+boundary × type-provenness; informasi hilang di summary, containment
+laundering, dan join.
 
-**Yang belum (versi berikutnya):**
+**v2.0.0 — reference counting:** blok array
+`[refcount][length][depth][elem...]`; retain/release disisipkan di
+situs sintaktis (satu aturan store untuk decl/assign/elemen/push/
+index-assign/argumen/return: owned transfer, borrowed retain,
+skalar diam). Nilai yang tipenya tidak terbukti (polimorfik) membawa
+**depth tag** runtime di samping word-nya (-1 skalar/string, ≥0
+array sedalam itu), jadi counting-nya eksak juga — tidak ada sudut
+declared-leak, dan monomorfisasi tidak dibutuhkan untuk eksak.
+Invarian: refcount = jumlah referensi hidup (slot + elemen +
+temporary + argumen/return in-flight), free tepat di nol, rekursif
+untuk array bersarang. Siklus referensi mustahil (occurs check
+menolak tipe tak hingga), jadi tidak perlu cycle collector.
+Semantik: sharing di mana-mana, write-through, error use-after-move
+hilang, dialog/policy inert. Grammar tidak berubah; major bump
+karena semantik berubah. Bukti: proof harness (`harness/`) —
+oracle independen + enumerasi exhaustive-to-bound 272 program +
+korpus trigger round 4–11 (44) + 18 bentuk leak flat di bawah cap
+memori = 334/334, setelah harness yang sama menangkap kegagalan
+v1.0.6 (272/334, semua HIGH round 11). Itu bukti sebatas bound-nya,
+bukan bukti formal. Detail: BUILD-REPORT §29.
 
-- **Minta keputusan jika ada trade-off:** nilai yang dibagi ke banyak
-  pemilik atau ukurannya dinamis di heap — compiler meminta
-  developer memilih eksplisit (misal `clone()`, `ref`, atau smart
-  pointer `rc`/`arc`). Ini nyambung ke identitas Interactive
-  Compiler Grass ("asks before it assumes"). Dialog butuh strategi
-  nyata untuk dipilih; v1 membangun fondasi ownership-nya dulu.
+**Yang belum:** audit independen atas model RC ini sendiri;
+optimasi elisi retain/release (belum perlu); `clone()` user-facing
+(belum diputuskan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 
@@ -154,9 +167,11 @@ dengan stack slot per fungsi).
 **Yang belum ada:**
 
 - **CFG/SSA.** IR saat ini bukan Control Flow Graph / SSA form.
-- **Penyisipan drop/dealokasi deterministik ✅ sejak v0.6:**
-  `borrow.rs` menyisipkan drop/move eksplisit ke HIR, lowering
-  mengubahnya jadi instruksi `Drop`/`MoveVar` di IR.
+- **Penyisipan retain/release deterministik ✅ sejak v2.0.0:**
+  `rc.rs` menurunkan HIR langsung ke IR dengan instruksi
+  Retain/Release (kondisional per depth tag untuk nilai tak
+  terbukti); slot yang di-release di-null-kan supaya re-entry loop
+  tidak release dua kali.
 
 ## 7. Native Codegen & Diagnostic Engine (`codegen.rs` & `diag.rs`) — ⚠️ Separuh besar
 

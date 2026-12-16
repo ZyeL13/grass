@@ -1,0 +1,9 @@
+# corpus r6_sec5 - audit trigger, expected output from harness/oracle.py
+fn wrap(x) => [x]
+fn main() { m := [[1],[2]]
+ row := wrap(m[0])[0]
+ b := row
+ b = [9]
+ e := [777]
+ print(m[0])
+ print(e) }

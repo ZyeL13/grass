@@ -13,11 +13,11 @@
 //! (or prints an empty diagnostics list in JSON mode).
 
 mod ast;
-mod borrow;
 mod codegen;
 mod diag;
 mod ir;
 mod lexer;
+mod rc;
 mod types;
 
 use std::path::{Path, PathBuf};
@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.6";
+const VERSION: &str = "2.0.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v1.0)\n\
+        "grassc {VERSION} — Grass compiler core (v2.0, reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -99,16 +99,22 @@ fn compile_file(
     input: &Path,
     output: &Path,
     as_json: bool,
-) -> Result<Vec<borrow::Decision>, Vec<Diagnostic>> {
-    compile_file_with(input, output, as_json, borrow::Mode::Auto, borrow::Policy::default())
+) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
+    compile_file_with(
+        input,
+        output,
+        as_json,
+        rc::Mode::Auto,
+        rc::Policy::default(),
+    )
 }
 
 /// Parse `grass.policy`: `key = "value"` lines, `#` comments.
 /// Unknown keys/values are errors, never silently ignored — a
 /// policy the compiler does not understand must not look applied.
-fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
+fn parse_policy(path: &Path) -> Result<rc::Policy, Vec<Diagnostic>> {
     let display = path.display().to_string();
-    let mut policy = borrow::Policy::default();
+    let mut policy = rc::Policy::default();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         // An explicitly named policy file that does not exist is
@@ -144,9 +150,9 @@ fn parse_policy(path: &Path) -> Result<borrow::Policy, Vec<Diagnostic>> {
                     ));
                 }
                 policy.ambiguous_ownership = Some(match value {
-                    "leak" => borrow::Strategy::Leak,
-                    "clone" => borrow::Strategy::Clone,
-                    "reject" => borrow::Strategy::Reject,
+                    "leak" => rc::Strategy::Leak,
+                    "clone" => rc::Strategy::Clone,
+                    "reject" => rc::Strategy::Reject,
                     other => {
                         return Err(err(format!(
                             "ambiguous-ownership must be \"leak\", \"clone\" or \"reject\" (got \"{}\")",
@@ -167,9 +173,9 @@ fn compile_file_with(
     input: &Path,
     output: &Path,
     as_json: bool,
-    mode: borrow::Mode,
-    policy: borrow::Policy,
-) -> Result<Vec<borrow::Decision>, Vec<Diagnostic>> {
+    mode: rc::Mode,
+    policy: rc::Policy,
+) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
     let display = input.display().to_string();
     let source = match std::fs::read_to_string(input) {
         Ok(s) => s,
@@ -189,11 +195,12 @@ fn compile_file_with(
     let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
-    // 4. Ownership analysis (borrow.rs: moves, drops, use-after-move
-    //    errors). The rewritten HIR has every free made explicit.
-    let (hir_module, decisions) = borrow::analyze(&display, hir_module, mode, policy)?;
-    // 5. Lower HIR to Grass IR (ir.rs: names -> stack slots).
-    let ir_module = ir::lower(&hir_module);
+    // 4. Reference-counting placement (rc.rs): retain/release at
+    //    syntactic sites, HIR -> slot IR. Mode/policy are inert
+    //    compatibility inputs; decisions are always empty.
+    let _ = (mode, &policy);
+    let decisions: Vec<rc::Decision> = Vec::new();
+    let ir_module = rc::lower(&hir_module);
     // 6. Cranelift: IR -> object file.
     // 7. Link: object file -> executable.
     let obj_path = object_path_for(output);
@@ -236,9 +243,9 @@ fn compile_file_with(
     Ok(decisions)
 }
 
-/// `{"diagnostics":[],"decisions":[{"kind":...,"chosen":...}]}` —
-/// the Go CLI reports auto decisions and asks about undecided ones.
-fn success_json(decisions: &[borrow::Decision]) -> String {
+/// `{"diagnostics":[],"decisions":[]}` — decisions are always
+/// empty under reference counting; the shape is kept for the Go CLI.
+fn success_json(decisions: &[rc::Decision]) -> String {
     let mut out = String::from("{\"diagnostics\":[],\"decisions\":[");
     for (i, d) in decisions.iter().enumerate() {
         if i > 0 {
@@ -273,7 +280,7 @@ enum Action {
         input: PathBuf,
         output: PathBuf,
         as_json: bool,
-        mode: borrow::Mode,
+        mode: rc::Mode,
         policy_path: Option<PathBuf>,
     },
 }
@@ -314,7 +321,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
 
     let mut i = 0usize;
     let mut as_json = false;
-    let mut mode = borrow::Mode::Auto;
+    let mut mode = rc::Mode::Auto;
     let mut policy_path: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -326,17 +333,19 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             "--mode" => {
                 i += 1;
                 if i >= args.len() {
-                    return Err("grassc: error: --mode needs auto, interactive or strict\n".to_string());
+                    return Err(
+                        "grassc: error: --mode needs auto, interactive or strict\n".to_string()
+                    );
                 }
                 mode = match args[i].as_str() {
-                    "auto" => borrow::Mode::Auto,
-                    "interactive" => borrow::Mode::Interactive,
-                    "strict" => borrow::Mode::Strict,
+                    "auto" => rc::Mode::Auto,
+                    "interactive" => rc::Mode::Interactive,
+                    "strict" => rc::Mode::Strict,
                     other => {
                         return Err(format!(
-                            "grassc: error: --mode must be auto, interactive or strict (got '{}')\n",
-                            other
-                        ))
+                        "grassc: error: --mode must be auto, interactive or strict (got '{}')\n",
+                        other
+                    ))
                     }
                 };
             }
@@ -432,7 +441,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 },
-                None => borrow::Policy::default(),
+                None => rc::Policy::default(),
             };
             match compile_file_with(&input, &output, as_json, mode, policy) {
                 Ok(decisions) => {
@@ -551,7 +560,10 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".o") && n != "hello.o" || n.contains("grassc-"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover intermediates: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "leftover intermediates: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -670,9 +682,12 @@ mod tests {
     #[test]
     fn error_redeclare() {
         let dir = test_dir("redeclare");
-        let input = write_source(&dir, "bad.grass", "fn main() {\n    x := 1\n    x := 2\n}\n");
-        let diags =
-            compile_file(&input, &dir.join("out"), false).expect_err("redeclare must fail");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    x := 1\n    x := 2\n}\n",
+        );
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("redeclare must fail");
         assert!(diags[0].message.contains("already declared"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -720,7 +735,10 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("square(\"a\") must fail");
-        assert!(diags[0].message.contains("argument to 'square'"), "{diags:?}");
+        assert!(
+            diags[0].message.contains("argument to 'square'"),
+            "{diags:?}"
+        );
         assert_eq!((diags[0].line, diags[0].column), (3, 11));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -750,7 +768,12 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("type mismatch must fail");
-        assert!(diags[0].message.contains("is a number but this value is a string"), "{diags:?}");
+        assert!(
+            diags[0]
+                .message
+                .contains("is a number but this value is a string"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -762,8 +785,7 @@ mod tests {
             "bad.grass",
             "fn main() {\n    print(\"a\" + \"b\")\n}\n",
         );
-        let diags =
-            compile_file(&input, &dir.join("out"), false).expect_err("string + must fail");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("string + must fail");
         assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -771,10 +793,17 @@ mod tests {
     #[test]
     fn error_non_bool_condition() {
         let dir = test_dir("nonbool-cond");
-        let input = write_source(&dir, "bad.grass", "fn main() {\n    x := 1\n    if x { print(1) }\n}\n");
+        let input = write_source(
+            &dir,
+            "bad.grass",
+            "fn main() {\n    x := 1\n    if x { print(1) }\n}\n",
+        );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("non-bool if must fail");
-        assert!(diags[0].message.contains("needs a true/false condition"), "{diags:?}");
+        assert!(
+            diags[0].message.contains("needs a true/false condition"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -800,9 +829,11 @@ mod tests {
             "bad.grass",
             "fn main() {\n    print(\"a\" == \"b\")\n}\n",
         );
-        let diags =
-            compile_file(&input, &dir.join("out"), false).expect_err("string == must fail");
-        assert!(diags[0].message.contains("cannot compare strings"), "{diags:?}");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("string == must fail");
+        assert!(
+            diags[0].message.contains("cannot compare strings"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -820,7 +851,8 @@ mod tests {
     fn error_empty_main() {
         let dir = test_dir("empty-main");
         let input = write_source(&dir, "bad.grass", "fn main() {\n}\n");
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("empty main must fail");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("empty main must fail");
         assert!(diags[0].message.contains("empty"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -840,7 +872,8 @@ mod tests {
         let dir = test_dir("after-main");
         let src = "fn main() {\n    print(\"x\")\n}\nprint(\"y\")\n";
         let input = write_source(&dir, "bad.grass", src);
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("code after main must fail");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("code after main must fail");
         assert!(diags[0].message.contains("expected 'fn'"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -915,8 +948,12 @@ mod tests {
             "bad.grass",
             "fn square(x) => x * x\nfn main() {\n    print(square(\"a\"))\n}\n",
         );
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("square(\"a\") must fail");
-        assert!(diags[0].message.contains("argument to 'square'"), "{diags:?}");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("square(\"a\") must fail");
+        assert!(
+            diags[0].message.contains("argument to 'square'"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -929,7 +966,10 @@ mod tests {
             "fn add(a, b) => a + b\nfn main() {\n    print(add(1))\n}\n",
         );
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("add(1) must fail");
-        assert!(diags[0].message.contains("expects 2 arguments but got 1"), "{diags:?}");
+        assert!(
+            diags[0].message.contains("expects 2 arguments but got 1"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -962,7 +1002,8 @@ mod tests {
             "bad.grass",
             "fn id(x) => x\nfn main() {\n    y := id(\"a\") + 1\n    print(y)\n}\n",
         );
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("conflicting uses must fail");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("conflicting uses must fail");
         assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1007,8 +1048,8 @@ mod tests {
 
     #[test]
     fn help_after_compile_is_an_unknown_option() {
-        let err = parse_args(&args(&["compile", "--help"]))
-            .expect_err("--help after compile must fail");
+        let err =
+            parse_args(&args(&["compile", "--help"])).expect_err("--help after compile must fail");
         assert!(err.contains("unknown option '--help'"), "{err}");
     }
 
@@ -1163,10 +1204,7 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("mixed array must fail");
-        assert!(
-            diags[0].message.contains("same type"),
-            "{diags:?}"
-        );
+        assert!(diags[0].message.contains("same type"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1180,7 +1218,10 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("indexing a string must fail");
-        assert!(diags[0].message.contains("cannot index a string"), "{diags:?}");
+        assert!(
+            diags[0].message.contains("cannot index a string"),
+            "{diags:?}"
+        );
         let input = write_source(
             &dir,
             "bad2.grass",
@@ -1188,7 +1229,10 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("indexing a number must fail");
-        assert!(diags[0].message.contains("cannot index a number"), "{diags:?}");
+        assert!(
+            diags[0].message.contains("cannot index a number"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1221,25 +1265,19 @@ mod tests {
     #[test]
     fn error_array_equality() {
         let dir = test_dir("array-eq");
-        let input = write_source(
-            &dir,
-            "bad.grass",
-            "fn main() {\n    print([1] == [1])\n}\n",
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print([1] == [1])\n}\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("array == must fail");
+        assert!(
+            diags[0].message.contains("cannot compare arrays"),
+            "{diags:?}"
         );
-        let diags =
-            compile_file(&input, &dir.join("out"), false).expect_err("array == must fail");
-        assert!(diags[0].message.contains("cannot compare arrays"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn error_print_nested_array() {
         let dir = test_dir("print-nested");
-        let input = write_source(
-            &dir,
-            "bad.grass",
-            "fn main() {\n    print([[1]])\n}\n",
-        );
+        let input = write_source(&dir, "bad.grass", "fn main() {\n    print([[1]])\n}\n");
         let diags = compile_file(&input, &dir.join("out"), false)
             .expect_err("printing a nested array must fail");
         assert!(diags[0].message.contains("nested arrays"), "{diags:?}");
@@ -1275,17 +1313,12 @@ mod tests {
             "bad.grass",
             "fn f(x) => g(x)\nfn g(y) => y * 2\nfn main() { print(f(\"hi\")) }\n",
         );
-        let diags =
-            compile_file(&input, &dir.join("out"), false).expect_err("f(\"hi\") must fail");
-        assert!(
-            diags[0].message.contains("expects a number"),
-            "{diags:?}"
-        );
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("f(\"hi\") must fail");
+        assert!(diags[0].message.contains("expects a number"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
-    // ---- v0.6 ownership (borrow.rs) ----
+    // ---- ownership: reference counting (rc.rs, v2.0.0) ----
 
     fn compile_and_run(name: &str, src: &str) -> (String, i32) {
         let dir = test_dir(name);
@@ -1307,9 +1340,9 @@ mod tests {
 
     #[test]
     fn move_and_revive() {
-        // `b := a` moves; reassigning `a` revives it. Both arrays
-        // are dropped once at the end of main (a double-free would
-        // abort in libc, so a clean exit is evidence).
+        // `b := a` shares; reassigning `a` releases its reference.
+        // A double-free would abort in libc, so a clean exit is
+        // evidence the counts are exact.
         let (stdout, code) = compile_and_run(
             "move-revive",
             "fn main() {\n    a := [1, 2, 3]\n    b := a\n    print(b)\n    a = [9, 9]\n    print(a)\n}\n",
@@ -1319,38 +1352,31 @@ mod tests {
     }
 
     #[test]
-    fn error_use_after_move() {
-        let diags = compile_error(
-            "use-after-move",
-            "fn main() {\n    a := [1, 2]\n    b := a\n    print(a)\n}\n",
+    fn use_after_move_is_legal_sharing() {
+        // v2.0.0 RC: `b := a` shares; `a` stays usable and a
+        // write through `b` is visible through `a`.
+        let (stdout, code) = compile_and_run(
+            "use-after-move-legal",
+            "fn main() {\n    a := [1, 2]\n    b := a\n    b[0] = 9\n    print(a)\n    print(b)\n}\n",
         );
-        assert!(
-            diags[0].message.contains("cannot use 'a': its array was moved to 'b'"),
-            "{diags:?}"
-        );
-        assert_eq!((diags[0].line, diags[0].column), (4, 11));
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9, 2]\n[9, 2]\n");
     }
 
     #[test]
-    fn borrow_through_id_then_move_through_id() {
-        // print(id(b)) borrows; c := id(b) moves, because the stored
-        // result may be b's array itself.
+    fn id_result_shares_argument() {
+        // v2.0.0 RC: storing id(b) shares b; b stays usable.
         let (stdout, code) = compile_and_run(
-            "id-borrow-move",
-            "fn id(x) => x\nfn main() {\n    b := [1, 2, 3]\n    print(id(b))\n    print(b)\n    c := id(b)\n    print(c)\n}\n",
+            "id-share",
+            "fn id(x) => x\nfn main() {\n    b := [1, 2, 3]\n    print(id(b))\n    c := id(b)\n    c[0] = 9\n    print(b)\n    print(c)\n}\n",
         );
         assert_eq!(code, 0);
-        assert_eq!(stdout, "[1, 2, 3]\n[1, 2, 3]\n[1, 2, 3]\n");
-        let diags = compile_error(
-            "id-move-use",
-            "fn id(x) => x\nfn main() {\n    b := [1]\n    c := id(b)\n    print(b)\n}\n",
-        );
-        assert!(diags[0].message.contains("moved to 'c'"), "{diags:?}");
+        assert_eq!(stdout, "[1, 2, 3]\n[9, 2, 3]\n[9, 2, 3]\n");
     }
 
     #[test]
     fn element_is_borrowed_not_owned() {
-        // row borrows m[0]: m stays usable, and reassigning row
+        // row shares m[0]: m stays usable, and reassigning row
         // must not free m's element.
         let (stdout, code) = compile_and_run(
             "elem-borrow",
@@ -1361,21 +1387,15 @@ mod tests {
     }
 
     #[test]
-    fn wrap_consumes_its_argument() {
+    fn wrap_shares_its_argument() {
+        // v2.0.0 RC: wrap(c) contains c itself, not a copy, and
+        // c stays usable.
         let (stdout, code) = compile_and_run(
-            "wrap-consume",
-            "fn wrap(x) => [x]\nfn main() {\n    c := [1, 2, 3]\n    w := wrap(c)\n    print(w[0])\n}\n",
+            "wrap-share",
+            "fn wrap(x) => [x]\nfn main() {\n    c := [1, 2, 3]\n    w := wrap(c)\n    inner := w[0]\n    inner[0] = 9\n    print(c)\n    print(w[0])\n}\n",
         );
         assert_eq!(code, 0);
-        assert_eq!(stdout, "[1, 2, 3]\n");
-        let diags = compile_error(
-            "wrap-use-after",
-            "fn wrap(x) => [x]\nfn main() {\n    c := [1]\n    w := wrap(c)\n    print(c)\n}\n",
-        );
-        assert!(
-            diags[0].message.contains("moved to function 'wrap'"),
-            "{diags:?}"
-        );
+        assert_eq!(stdout, "[9, 2, 3]\n[9, 2, 3]\n");
     }
 
     #[test]
@@ -1400,32 +1420,25 @@ mod tests {
 
     #[test]
     fn recursive_result_aliases_argument() {
-        // grow may return its argument (or a fresh array): storing
-        // the result moves the argument, and a fresh argument
-        // passed recursively must not be freed by the caller frame.
+        // grow may return its argument (or a fresh array): under
+        // RC both are exact, and the argument stays usable.
         let (stdout, code) = compile_and_run(
             "grow",
-            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    a := [1]\n    b := grow(a, 2)\n    print(b)\n    c := grow([5], 0)\n    print(c)\n}\n",
+            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    a := [1]\n    b := grow(a, 2)\n    print(b)\n    print(a)\n    c := grow([5], 0)\n    print(c)\n}\n",
         );
         assert_eq!(code, 0);
-        assert_eq!(stdout, "[7]\n[5]\n");
-        let diags = compile_error(
-            "grow-use-after",
-            "fn grow(a, n) => if n == 0 { a } else { grow([7], n - 1) }\nfn main() {\n    a := [1]\n    b := grow(a, 2)\n    print(a)\n}\n",
-        );
-        assert!(diags[0].message.contains("moved to 'b'"), "{diags:?}");
+        assert_eq!(stdout, "[7]\n[1]\n[5]\n");
     }
 
     #[test]
-    fn error_maybe_moved_in_branch() {
-        let diags = compile_error(
-            "maybe-moved",
-            "fn main() {\n    a := [1]\n    c := true\n    if c {\n        b := a\n        print(b)\n    }\n    print(a)\n}\n",
+    fn branch_alias_keeps_original_usable() {
+        // v2.0.0 RC: aliasing inside a branch does not move.
+        let (stdout, code) = compile_and_run(
+            "branch-alias",
+            "fn main() {\n    a := [1]\n    c := true\n    if c {\n        b := a\n        b[0] = 9\n        print(b)\n    }\n    print(a)\n}\n",
         );
-        assert!(
-            diags[0].message.contains("may have been moved in a branch or loop"),
-            "{diags:?}"
-        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9]\n[9]\n");
     }
 
     #[test]
@@ -1441,29 +1454,30 @@ mod tests {
     }
 
     #[test]
-    fn error_move_twice_in_one_literal() {
-        let diags = compile_error(
-            "dup",
-            "fn dup(a) => [a, a]\nfn main() { print(len(dup([1]))) }\n",
+    fn same_array_twice_in_one_literal_shares() {
+        // v2.0.0 RC: [a, a] holds the same array twice; each
+        // element reference is counted separately.
+        let (stdout, code) = compile_and_run(
+            "dup-share",
+            "fn dup(a) => [a, a]\nfn main() { x := [1]; d := dup(x); first := d[0]; first[0] = 9; print(x); print(d[1]); print(len(d)) }\n",
         );
-        assert!(
-            diags[0].message.contains("moved to an array element"),
-            "{diags:?}"
-        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9]\n[9]\n2\n");
     }
 
     #[test]
-    fn error_index_assign_into_moved_array() {
-        let diags = compile_error(
-            "index-assign-moved",
+    fn index_assign_through_alias() {
+        let (stdout, code) = compile_and_run(
+            "index-assign-alias",
             "fn main() {\n    a := [1]\n    b := a\n    a[0] = 9\n    print(b)\n}\n",
         );
-        assert!(diags[0].message.contains("cannot use 'a'"), "{diags:?}");
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "[9]\n");
     }
 
     #[test]
     fn numbers_still_copy() {
-        // Ownership tracks arrays only: moving a number is a copy.
+        // Counting tracks arrays only: numbers and strings copy.
         let (stdout, code) = compile_and_run(
             "numbers-copy",
             "fn id(x) => x\nfn main() {\n    x := 42\n    y := x\n    print(x)\n    print(y)\n    z := id(x)\n    print(x)\n    print(z)\n}\n",
@@ -1471,7 +1485,6 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(stdout, "42\n42\n42\n42\n");
     }
-
 
     // ---- v0.6.1 audit round-4 regressions ----
 
@@ -1576,71 +1589,68 @@ mod tests {
         assert!(err.contains("grassc"), "{err}");
     }
 
-    // ---- v0.7 interactive decisions ----
+    // ---- v0.7 interactive decisions (inert under RC v2.0.0) ----
 
     const AMBIGUOUS: &str = "fn main() {\n    m := [[1], [2]]\n    x := [9]\n    b := if 1 > 2 { x } else { m[0] }\n    b[0] = 5\n    print(m[0])\n    print(b)\n}\n";
 
     #[test]
-    fn decision_auto_leaks_and_reports() {
+    fn decision_auto_inert_sharing() {
+        // v2.0.0 RC: no ambiguous ownership, no decisions; b
+        // shares m[0] so the write is visible in m.
         let dir = test_dir("decision-auto");
         let input = write_source(&dir, "prog.grass", AMBIGUOUS);
         let out = dir.join("prog");
         let decisions = compile_file(&input, &out, false).expect("compiles");
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].kind, "ambiguous-ownership");
-        assert_eq!(decisions[0].chosen.as_deref(), Some("leak"));
-        assert_eq!(decisions[0].source, "auto");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let (stdout, code) = run_binary(&out);
         assert_eq!(code, 0);
-        // Borrowed: b shares m[0], so the write is visible in m.
         assert_eq!(stdout, "[5]\n[5]\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn decision_clone_policy_owns() {
+    fn decision_clone_policy_inert() {
+        // Clone policy is accepted but inert under RC: sharing
+        // semantics, no decisions.
         let dir = test_dir("decision-clone");
         let input = write_source(&dir, "prog.grass", AMBIGUOUS);
         let out = dir.join("prog");
-        let policy = borrow::Policy {
-            ambiguous_ownership: Some(borrow::Strategy::Clone),
+        let policy = rc::Policy {
+            ambiguous_ownership: Some(rc::Strategy::Clone),
         };
         let decisions =
-            compile_file_with(&input, &out, false, borrow::Mode::Auto, policy).expect("compiles");
-        assert_eq!(decisions[0].chosen.as_deref(), Some("clone"));
-        assert_eq!(decisions[0].source, "policy");
+            compile_file_with(&input, &out, false, rc::Mode::Auto, policy).expect("compiles");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let (stdout, code) = run_binary(&out);
         assert_eq!(code, 0);
-        // Cloned: b is independent of m[0].
-        assert_eq!(stdout, "[1]\n[5]\n");
+        assert_eq!(stdout, "[5]\n[5]\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn decision_reject_and_strict_refuse() {
+    fn decision_reject_and_strict_inert() {
+        // Reject policy and strict mode no longer refuse: there
+        // is no ambiguous ownership left to reject.
         let dir = test_dir("decision-reject");
         let input = write_source(&dir, "prog.grass", AMBIGUOUS);
         let out = dir.join("prog");
-        let policy = borrow::Policy {
-            ambiguous_ownership: Some(borrow::Strategy::Reject),
+        let policy = rc::Policy {
+            ambiguous_ownership: Some(rc::Strategy::Reject),
         };
-        let err = compile_file_with(&input, &out, false, borrow::Mode::Auto, policy)
-            .expect_err("reject policy must refuse");
-        assert!(err[0].message.contains("policy rejects"), "{}", err[0].message);
-        let err = compile_file_with(
-            &input,
-            &out,
-            false,
-            borrow::Mode::Strict,
-            borrow::Policy::default(),
-        )
-        .expect_err("strict without policy must refuse");
-        assert!(err[0].message.contains("strict mode"), "{}", err[0].message);
+        let decisions = compile_file_with(&input, &out, false, rc::Mode::Auto, policy)
+            .expect("reject policy is inert");
+        assert!(decisions.is_empty(), "{decisions:?}");
+        let decisions =
+            compile_file_with(&input, &out, false, rc::Mode::Strict, rc::Policy::default())
+                .expect("strict mode is inert");
+        assert!(decisions.is_empty(), "{decisions:?}");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!((stdout.as_str(), code), ("[5]\n[5]\n", 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn decision_interactive_undecided() {
+    fn decision_interactive_inert() {
         let dir = test_dir("decision-interactive");
         let input = write_source(&dir, "prog.grass", AMBIGUOUS);
         let out = dir.join("prog");
@@ -1648,21 +1658,26 @@ mod tests {
             &input,
             &out,
             false,
-            borrow::Mode::Interactive,
-            borrow::Policy::default(),
+            rc::Mode::Interactive,
+            rc::Policy::default(),
         )
-        .expect("compiles provisionally");
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].chosen, None);
+        .expect("compiles");
+        assert!(decisions.is_empty(), "{decisions:?}");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!((stdout.as_str(), code), ("[5]\n[5]\n", 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn policy_file_parses_and_rejects_unknown() {
         let dir = test_dir("policy-parse");
-        let good = write_source(&dir, "grass.policy", "# c\nambiguous-ownership = \"clone\"\n");
+        let good = write_source(
+            &dir,
+            "grass.policy",
+            "# c\nambiguous-ownership = \"clone\"\n",
+        );
         let policy = parse_policy(&good).expect("parses");
-        assert_eq!(policy.ambiguous_ownership, Some(borrow::Strategy::Clone));
+        assert_eq!(policy.ambiguous_ownership, Some(rc::Strategy::Clone));
         let bad = write_source(&dir, "bad.policy", "ambiguous-ownership = \"yolo\"\n");
         assert!(parse_policy(&bad).is_err());
         let unknown = write_source(&dir, "unknown.policy", "speed = \"fast\"\n");
@@ -1697,7 +1712,11 @@ mod tests {
     #[test]
     fn break_outside_loop_errors() {
         let diags = compile_error("break-outside", "fn main() { break }\n");
-        assert!(diags[0].message.contains("outside a loop"), "{}", diags[0].message);
+        assert!(
+            diags[0].message.contains("outside a loop"),
+            "{}",
+            diags[0].message
+        );
     }
 
     #[test]
@@ -1707,7 +1726,10 @@ mod tests {
             "fn main() {\n    a := []\n    i := 0\n    while i < 5 { a = push(a, i * i) i = i + 1 }\n    print(a)\n    b := push(a, 99)\n    print(a)\n    print(b)\n}\n",
         );
         assert_eq!(code, 0);
-        assert_eq!(stdout, "[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16, 99]\n");
+        assert_eq!(
+            stdout,
+            "[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16]\n[0, 1, 4, 9, 16, 99]\n"
+        );
     }
 
     #[test]
@@ -1750,13 +1772,21 @@ mod tests {
             "missing-return",
             "fn f(n) { if n > 0 { return 1 } }\nfn main() { print(f(1)) }\n",
         );
-        assert!(diags[0].message.contains("without returning"), "{}", diags[0].message);
+        assert!(
+            diags[0].message.contains("without returning"),
+            "{}",
+            diags[0].message
+        );
     }
 
     #[test]
     fn return_in_main_errors() {
         let diags = compile_error("return-main", "fn main() { return 1 }\n");
-        assert!(diags[0].message.contains("block-bodied"), "{}", diags[0].message);
+        assert!(
+            diags[0].message.contains("block-bodied"),
+            "{}",
+            diags[0].message
+        );
     }
 
     // ---- audit round 5 (v1.0.1) ----
@@ -1820,32 +1850,79 @@ mod tests {
         }
     }
 
-    /// Frontend pipeline only (lex -> parse -> types -> borrow ->
-    /// IR). Codegen/link are exercised by compile_and_run tests;
-    /// fuzzing targets the stages that consume untrusted source.
+    /// Frontend pipeline only (lex -> parse -> types -> RC
+    /// placement). Codegen/link are exercised by compile_and_run
+    /// tests; fuzzing targets the stages that consume untrusted
+    /// source.
     fn fuzz_frontend(src: &str) {
-        let Ok(tokens) = lexer::lex("fuzz.grass", src) else { return };
-        let Ok(program) = ast::parse("fuzz.grass", &tokens) else { return };
-        let Ok(hir) = types::typecheck("fuzz.grass", &program) else { return };
-        for mode in [borrow::Mode::Auto, borrow::Mode::Strict] {
-            for strategy in [None, Some(borrow::Strategy::Clone), Some(borrow::Strategy::Reject)] {
-                let policy = borrow::Policy { ambiguous_ownership: strategy };
-                if let Ok((hir, _)) = borrow::analyze("fuzz.grass", hir.clone(), mode, policy) {
-                    let _ = ir::lower(&hir);
-                }
-            }
-        }
+        let Ok(tokens) = lexer::lex("fuzz.grass", src) else {
+            return;
+        };
+        let Ok(program) = ast::parse("fuzz.grass", &tokens) else {
+            return;
+        };
+        let Ok(hir) = types::typecheck("fuzz.grass", &program) else {
+            return;
+        };
+        let _ = rc::lower(&hir);
     }
 
     #[test]
     fn fuzz_token_soup_never_panics() {
         const TOKENS: &[&str] = &[
-            "fn", "main", "let", "mut", "if", "else", "while", "for", "in",
-            "break", "continue", "return", "print", "len", "push", "true",
-            "false", "x", "y", "a", "m", "f", "0", "1", "42",
-            "9223372036854775807", "9223372036854775808", "\"s\"", "(", ")",
-            "{", "}", "[", "]", ",", ";", ":=", "=", "=>", "+", "-", "*",
-            "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "#c\n",
+            "fn",
+            "main",
+            "let",
+            "mut",
+            "if",
+            "else",
+            "while",
+            "for",
+            "in",
+            "break",
+            "continue",
+            "return",
+            "print",
+            "len",
+            "push",
+            "true",
+            "false",
+            "x",
+            "y",
+            "a",
+            "m",
+            "f",
+            "0",
+            "1",
+            "42",
+            "9223372036854775807",
+            "9223372036854775808",
+            "\"s\"",
+            "(",
+            ")",
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            ";",
+            ":=",
+            "=",
+            "=>",
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "==",
+            "!=",
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "&&",
+            "||",
+            "#c\n",
         ];
         let mut rng = FuzzRng(0x9E3779B97F4A7C15);
         for case in 0..3000 {
@@ -2121,8 +2198,8 @@ mod tests {
                 "1:19: variable 'y' is not declared (declare it first with 'y := ...' or 'let y = ...')",
             ),
             (
-                "fn main() { a := [1]; b := a; print(a) }",
-                "1:37: cannot use 'a': its array was moved to 'b' (use that instead, or assign 'a' a new array first)",
+                "fn main() { if true { a := [1] } print(a) }",
+                "1:40: variable 'a' may not be initialized here (it is declared inside a branch or loop that may not run; declare it before the branch instead)",
             ),
             (
                 "fn main() { let a = [1]; a[0] = 2 }",
@@ -2144,7 +2221,7 @@ mod tests {
     // ---- audit round 6 (v1.0.2): tests written first, proven
     // failing at 46a7703 before the fix ----
 
-    fn compile_and_run_policy(name: &str, src: &str, strategy: borrow::Strategy) -> (String, i32) {
+    fn compile_and_run_policy(name: &str, src: &str, strategy: rc::Strategy) -> (String, i32) {
         let dir = test_dir(name);
         let input = write_source(&dir, "prog.grass", src);
         let out = dir.join("prog");
@@ -2152,8 +2229,10 @@ mod tests {
             &input,
             &out,
             false,
-            borrow::Mode::Auto,
-            borrow::Policy { ambiguous_ownership: Some(strategy) },
+            rc::Mode::Auto,
+            rc::Policy {
+                ambiguous_ownership: Some(strategy),
+            },
         )
         .expect("program must compile");
         let result = run_binary(&out);
@@ -2186,10 +2265,22 @@ mod tests {
     #[test]
     fn audit6_sec4_fresh_literal_element() {
         for (name, src, expected) in [
-            ("a6-4a", "fn main() { row := [[1], [2]][0]; print(row) }", "[1]\n"),
-            ("a6-4b", "fn first(a) => a[0]\nfn main() { r := first([[7]]); print(r) }", "[7]\n"),
+            (
+                "a6-4a",
+                "fn main() { row := [[1], [2]][0]; print(row) }",
+                "[1]\n",
+            ),
+            (
+                "a6-4b",
+                "fn first(a) => a[0]\nfn main() { r := first([[7]]); print(r) }",
+                "[7]\n",
+            ),
             ("a6-4c", "fn main() { print([[1], [2]][0]) }", "[1]\n"),
-            ("a6-4d", "fn main() { a := [1]; row := [a, [2]][0]; print(row) }", "[1]\n"),
+            (
+                "a6-4d",
+                "fn main() { a := [1]; row := [a, [2]][0]; print(row) }",
+                "[1]\n",
+            ),
         ] {
             let (stdout, code) = compile_and_run(name, src);
             assert_eq!(code, 0, "{name}");
@@ -2281,24 +2372,21 @@ mod tests {
     }
 
     #[test]
-    fn audit5_sec2_clone_policy_actually_active() {
-        // SA-7: this must run with clone policy ON, or it passes
-        // on the vulnerable code too.
+    fn audit5_sec2_clone_policy_inert_under_rc() {
+        // Clone policy used to change semantics; under RC it is
+        // inert and sharing/write-through always applies.
         let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(1 > 2, 5, [7])) }";
-        let (stdout, code) =
-            compile_and_run_policy("a5-clone-int", src, borrow::Strategy::Clone);
+        let (stdout, code) = compile_and_run_policy("a5-clone-int", src, rc::Strategy::Clone);
         assert_eq!(code, 0);
         assert_eq!(stdout, "7\n");
         let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(1 > 2, \"hi\", [\"yo\"])) }";
-        let (stdout, code) =
-            compile_and_run_policy("a5-clone-str", src, borrow::Strategy::Clone);
+        let (stdout, code) = compile_and_run_policy("a5-clone-str", src, rc::Strategy::Clone);
         assert_eq!(code, 0);
         assert_eq!(stdout, "yo\n");
         let src = "fn main() { m := [[1], [5]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; b[0] = 42; print(m[0]); print(b) }";
-        let (stdout, code) =
-            compile_and_run_policy("a5-clone-arr", src, borrow::Strategy::Clone);
+        let (stdout, code) = compile_and_run_policy("a5-clone-arr", src, rc::Strategy::Clone);
         assert_eq!(code, 0);
-        assert_eq!(stdout, "[1]\n[42]\n");
+        assert_eq!(stdout, "[42]\n[42]\n");
     }
 
     #[test]
@@ -2339,17 +2427,61 @@ mod tests {
     #[test]
     fn audit7_sec2_if_value_borrowing() {
         for (name, src, expected) in [
-            ("a7-2a", "fn main() { print(if 1 < 2 { [1] } else { [2] }) }", "[1]\n"),
-            ("a7-2b", "fn main() { print(len(if 1 < 2 { [7] } else { [8] })) }", "1\n"),
-            ("a7-2c", "fn main() { a := [3]; print(if 1 < 2 { [1] } else { a }); print(a) }", "[1]\n[3]\n"),
-            ("a7-2d", "fn main() { m := [[4]]; print(if 1 > 2 { [1] } else { m[0] }); print(m[0]) }", "[4]\n[4]\n"),
-            ("a7-2e", "fn show(x) => len(x)\nfn main() { print(show(if 1 < 2 { [1, 2] } else { [3] })) }", "2\n"),
-            ("a7-2f", "fn main() { print([if 1 < 2 { [5] } else { [6] }, [777]][0]) }", "[5]\n"),
-            ("a7-2g", "fn main() { print(push(if 1 < 2 { [1] } else { [2] }, 9)) }", "[1, 9]\n"),
-            ("a7-2h", "fn main() { for x in if 1 < 2 { [[1]] } else { [[2]] } { print(x) } }", "[1]\n"),
-            ("a7-2i", "fn main() { print((if 1 < 2 { [[1]] } else { [[2]] })[0]) }", "[1]\n"),
-            ("a7-2j", "fn main() { b := if 1 < 2 { [7] } else { [8] }; print(b) }", "[7]\n"),
-            ("a7-2k", "fn id(x) => x\nfn main() { print(id(if 1 < 2 { [7] } else { [8] })) }", "[7]\n"),
+            (
+                "a7-2a",
+                "fn main() { print(if 1 < 2 { [1] } else { [2] }) }",
+                "[1]\n",
+            ),
+            (
+                "a7-2b",
+                "fn main() { print(len(if 1 < 2 { [7] } else { [8] })) }",
+                "1\n",
+            ),
+            (
+                "a7-2c",
+                "fn main() { a := [3]; print(if 1 < 2 { [1] } else { a }); print(a) }",
+                "[1]\n[3]\n",
+            ),
+            (
+                "a7-2d",
+                "fn main() { m := [[4]]; print(if 1 > 2 { [1] } else { m[0] }); print(m[0]) }",
+                "[4]\n[4]\n",
+            ),
+            (
+                "a7-2e",
+                "fn show(x) => len(x)\nfn main() { print(show(if 1 < 2 { [1, 2] } else { [3] })) }",
+                "2\n",
+            ),
+            (
+                "a7-2f",
+                "fn main() { print([if 1 < 2 { [5] } else { [6] }, [777]][0]) }",
+                "[5]\n",
+            ),
+            (
+                "a7-2g",
+                "fn main() { print(push(if 1 < 2 { [1] } else { [2] }, 9)) }",
+                "[1, 9]\n",
+            ),
+            (
+                "a7-2h",
+                "fn main() { for x in if 1 < 2 { [[1]] } else { [[2]] } { print(x) } }",
+                "[1]\n",
+            ),
+            (
+                "a7-2i",
+                "fn main() { print((if 1 < 2 { [[1]] } else { [[2]] })[0]) }",
+                "[1]\n",
+            ),
+            (
+                "a7-2j",
+                "fn main() { b := if 1 < 2 { [7] } else { [8] }; print(b) }",
+                "[7]\n",
+            ),
+            (
+                "a7-2k",
+                "fn id(x) => x\nfn main() { print(id(if 1 < 2 { [7] } else { [8] })) }",
+                "[7]\n",
+            ),
         ] {
             let (stdout, code) = compile_and_run(name, src);
             assert_eq!(code, 0, "{name}");
@@ -2428,7 +2560,7 @@ mod tests {
         let src = "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])); print(pick(false, [5], [[7]])) }";
         let (stdout, code) = compile_and_run("a7-pick-lit", src);
         assert_eq!((stdout.as_str(), code), ("[5]\n[7]\n", 0));
-        let (stdout, code) = compile_and_run_policy("a7-pick-lit-clone", src, borrow::Strategy::Clone);
+        let (stdout, code) = compile_and_run_policy("a7-pick-lit-clone", src, rc::Strategy::Clone);
         assert_eq!((stdout.as_str(), code), ("[5]\n[7]\n", 0));
         // mixed id form of SEC6-2.
         let (stdout, code) = compile_and_run(
@@ -2439,18 +2571,38 @@ mod tests {
     }
 
     #[test]
-    fn audit7_sa5_decision_reports_actual_strategy() {
-        // Polymorphic clone downgrades to leak; the decision must
-        // say leak, not clone (SA-5). Concrete clone reports clone.
+    fn audit7_sa5_no_decisions_under_rc() {
+        // No clone/leak decisions exist under RC, in either the
+        // polymorphic or the concrete shape.
         let dir = test_dir("a7-sa5");
         let input = write_source(&dir, "prog.grass", "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { print(pick(true, [5], [[7]])) }");
-        let decisions = compile_file_with(&input, &dir.join("prog"), false, borrow::Mode::Auto,
-            borrow::Policy { ambiguous_ownership: Some(borrow::Strategy::Clone) }).expect("compile");
-        assert!(decisions.iter().all(|d| d.chosen.as_deref() != Some("clone")), "{decisions:?}");
-        let input = write_source(&dir, "prog2.grass", "fn main() { m := [[1]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; print(b) }");
-        let decisions = compile_file_with(&input, &dir.join("prog2"), false, borrow::Mode::Auto,
-            borrow::Policy { ambiguous_ownership: Some(borrow::Strategy::Clone) }).expect("compile");
-        assert!(decisions.iter().any(|d| d.chosen.as_deref() == Some("clone")), "{decisions:?}");
+        let decisions = compile_file_with(
+            &input,
+            &dir.join("prog"),
+            false,
+            rc::Mode::Auto,
+            rc::Policy {
+                ambiguous_ownership: Some(rc::Strategy::Clone),
+            },
+        )
+        .expect("compile");
+        assert!(decisions.is_empty(), "{decisions:?}");
+        let input = write_source(
+            &dir,
+            "prog2.grass",
+            "fn main() { m := [[1]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; print(b) }",
+        );
+        let decisions = compile_file_with(
+            &input,
+            &dir.join("prog2"),
+            false,
+            rc::Mode::Auto,
+            rc::Policy {
+                ambiguous_ownership: Some(rc::Strategy::Clone),
+            },
+        )
+        .expect("compile");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2534,63 +2686,48 @@ mod tests {
     }
 
     #[test]
-    fn audit8_sa4_w1_announced_clones() {
-        // SA8-4: mixed param/local return deep-clones; the clone
-        // must be announced as a decision, not silent.
+    fn audit8_sa4_w1_no_boundary_clone_under_rc() {
+        // Mixed param/local return shares under RC: the write
+        // through r is visible in m, and nothing is announced.
         let dir = test_dir("a8-sa4");
         let input = write_source(&dir, "prog.grass",
             "fn f(a, c) { x := [3]; return if c { a } else { x } }\nfn main() { m := [[1]]; r := f(m[0], true); r[0] = 99; print(m[0]); print(r) }");
         let decisions = compile_file(&input, &dir.join("prog"), false).expect("compile");
-        assert!(
-            decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
-            "boundary clone not announced: {decisions:?}"
-        );
+        assert!(decisions.is_empty(), "{decisions:?}");
         let (stdout, code) = run_binary(&dir.join("prog"));
-        assert_eq!((stdout.as_str(), code), ("[1]\n[99]\n", 0));
-        // W1: borrowed-vs-variable if in pure borrowing position
-        // needs no decision and compiles under strict.
-        let input = write_source(&dir, "w1.grass",
-            "fn main() { m := [[4]]; x := [5]; print(if 1 < 2 { m[0] } else { x }) }");
-        let decisions = compile_file_with(&input, &dir.join("w1"), false,
-            borrow::Mode::Strict, borrow::Policy::default()).expect("strict compile");
-        assert!(
-            decisions.iter().all(|d| d.kind != "ambiguous-ownership"),
-            "borrowing if-value still ambiguous: {decisions:?}"
+        assert_eq!((stdout.as_str(), code), ("[99]\n[99]\n", 0));
+        // W1 shape compiles under strict (inert) with no decisions.
+        let input = write_source(
+            &dir,
+            "w1.grass",
+            "fn main() { m := [[4]]; x := [5]; print(if 1 < 2 { m[0] } else { x }) }",
         );
+        let decisions = compile_file_with(
+            &input,
+            &dir.join("w1"),
+            false,
+            rc::Mode::Strict,
+            rc::Policy::default(),
+        )
+        .expect("strict compile");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn audit8_sec2_declared_leak_reporting() {
+    fn audit8_sec2_no_declared_leak_under_rc() {
         let dir = test_dir("a8-sec2");
-        // Real span, no duplicates per boundary.
-        let input = write_source(&dir, "dup.grass",
-            "fn f(a) { b := [a][0]; return b }\nfn main() { print(f([7])) }");
-        let decisions = compile_file(&input, &dir.join("dup"), false).expect("compile");
-        let leaks: Vec<_> = decisions.iter().filter(|d| d.kind == "declared-leak").collect();
-        assert_eq!(leaks.len(), 1, "declared-leak must exist exactly once: {decisions:?}");
-        assert!(leaks.iter().all(|d| d.line > 0 && d.column > 0), "0:0 span: {decisions:?}");
-        // No false positive on a NonArray result.
-        let input = write_source(&dir, "sum.grass",
-            "fn main() { s := 0; for x in [[7]] { s = s + x[0] } print(s) }");
-        let decisions = compile_file(&input, &dir.join("sum"), false).expect("compile");
-        assert!(
-            decisions.iter().all(|d| d.kind != "declared-leak"),
-            "false declared-leak: {decisions:?}"
-        );
-        // SA8-2 shape: declared leak carries a real span.
-        let input = write_source(&dir, "sa82.grass",
-            "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); print(r[0]) }");
-        let decisions = compile_file(&input, &dir.join("sa82"), false).expect("compile");
-        assert_eq!(
-            decisions.iter().filter(|d| d.kind == "boundary-clone").count(),
-            1,
-            "SA8-2 boundary clone must be announced exactly once: {decisions:?}"
-        );
-        assert!(
-            decisions.iter().all(|d| d.line > 0 && d.column > 0),
-            "0:0 decision span: {decisions:?}"
-        );
+        for (name, src, expected) in [
+            ("dup", "fn f(a) { b := [a][0]; return b }\nfn main() { print(f([7])) }", "[7]\n"),
+            ("sum", "fn main() { s := 0; for x in [[7]] { s = s + x[0] } print(s) }", "7\n"),
+            ("sa82", "fn f(x) { b := [[0]]; for e in [[x]] { b = e } return b }\nfn main() { r := f([7]); print(r[0]) }", "[7]\n"),
+        ] {
+            let input = write_source(&dir, &format!("{name}.grass"), src);
+            let decisions = compile_file(&input, &dir.join(name), false).expect("compile");
+            assert!(decisions.is_empty(), "{name}: {decisions:?}");
+            let (stdout, code) = run_binary(&dir.join(name));
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2655,18 +2792,12 @@ mod tests {
             assert_eq!(code, 0, "{name}");
             assert_eq!(stdout, expected, "{name}");
         }
-        // The nested shape must not be silent: a declared leak is
-        // announced exactly once (SA9-7 dedup).
+        // Under RC nothing is leaked or announced.
         let dir = test_dir("a9-3dec");
         let input = write_source(&dir, "nested.grass",
             "fn first(a) => a[0]\nfn f(x) => first(first(push([[[x]]], [[x]])))\nfn main() { print(f([7])[0]) }");
         let decisions = compile_file(&input, &dir.join("nested"), false).expect("compile");
-        assert_eq!(
-            decisions.iter().filter(|d| d.kind == "declared-leak").count(),
-            1,
-            "nested borrowed-result leak must be declared exactly once: {decisions:?}"
-        );
-        assert!(decisions.iter().all(|d| d.line > 0 && d.column > 0), "{decisions:?}");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2704,16 +2835,12 @@ mod tests {
             assert_eq!(code, 0, "{name}");
             assert_eq!(stdout, expected, "{name}");
         }
-        // Declaring must be announced exactly once for the headline.
+        // Under RC nothing is leaked or announced.
         let dir = test_dir("a9-sa3dec");
         let input = write_source(&dir, "sa3.grass",
             "fn id(x) => x\nfn f(a) { x := [a]; return [id(x)] }\nfn main() { print(f([7])[0][0]) }");
         let decisions = compile_file(&input, &dir.join("sa3"), false).expect("compile");
-        assert_eq!(
-            decisions.iter().filter(|d| d.kind == "declared-leak").count(),
-            1,
-            "SA9-3 declared leak exactly once: {decisions:?}"
-        );
+        assert!(decisions.is_empty(), "{decisions:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2737,8 +2864,7 @@ mod tests {
             assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
         }
         // Polymorphic temp escape via container / consumed arg:
-        // the leak is unavoidable (unproven type) but must be
-        // declared, never silent, and honoured (exact output).
+        // exact under RC tagging, nothing announced.
         for (name, src, expected) in [
             ("a9-4poly1", "fn f(x) { c := [[[x]][0]]; return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
             ("a9-4poly2", "fn wrap(a) => [a]\nfn f(x) => wrap([[x]][0])\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
@@ -2746,11 +2872,7 @@ mod tests {
             let dir = test_dir(name);
             let input = write_source(&dir, "poly.grass", src);
             let decisions = compile_file(&input, &dir.join("poly"), false).expect("compile");
-            assert_eq!(
-                decisions.iter().filter(|d| d.kind == "declared-leak").count(),
-                1,
-                "{name}: polymorphic container leak must be declared once: {decisions:?}"
-            );
+            assert!(decisions.is_empty(), "{name}: {decisions:?}");
             let (stdout, code) = run_binary(&dir.join("poly"));
             assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -2758,21 +2880,18 @@ mod tests {
     }
 
     #[test]
-    fn audit9_sec5_sa4_announced_and_fresh_local() {
-        // SEC9-5: aliasing-changing clones are announced.
+    fn audit9_sec5_sa4_sharing_and_fresh_local() {
+        // SEC9-5 shapes share under RC; nothing is announced.
         let dir = test_dir("a9-sec5");
         for (name, src, expected) in [
-            ("first", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := first(m); r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
-            ("id-first", "fn id(x) => x\nfn first(a) => a[0]\nfn main() { m := [[1]]; r := id(first(m)); r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
-            ("container", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := [first(m)]; row := r[0]; row[0] = 99; print(m[0]); print(r[0]) }", "[1]\n[99]\n"),
-            ("index", "fn main() { m := [[1]]; r := [m[0]][0]; r[0] = 99; print(m[0]); print(r) }", "[1]\n[99]\n"),
+            ("first", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := first(m); r[0] = 99; print(m[0]); print(r) }", "[99]\n[99]\n"),
+            ("id-first", "fn id(x) => x\nfn first(a) => a[0]\nfn main() { m := [[1]]; r := id(first(m)); r[0] = 99; print(m[0]); print(r) }", "[99]\n[99]\n"),
+            ("container", "fn first(a) => a[0]\nfn main() { m := [[1]]; r := [first(m)]; row := r[0]; row[0] = 99; print(m[0]); print(r[0]) }", "[99]\n[99]\n"),
+            ("index", "fn main() { m := [[1]]; r := [m[0]][0]; r[0] = 99; print(m[0]); print(r) }", "[99]\n[99]\n"),
         ] {
             let input = write_source(&dir, &format!("{name}.grass"), src);
             let decisions = compile_file(&input, &dir.join(name), false).expect("compile");
-            assert!(
-                decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
-                "{name}: silent aliasing clone: {decisions:?}"
-            );
+            assert!(decisions.is_empty(), "{name}: {decisions:?}");
             let (stdout, code) = run_binary(&dir.join(name));
             assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
         }
@@ -2792,8 +2911,7 @@ mod tests {
             let (stdout, code) = compile_and_run_capped(name, src, 49152);
             assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
         }
-        // Container form: exact output both branches (the nested
-        // element block is the documented nested leak).
+        // Container form: exact output both branches.
         let (stdout, code) = compile_and_run(
             "a9-sa4c",
             "fn f(c) { x := [3]; b := if c { [4] } else { x }; return [b] }\nfn main() { e := [777]; print(f(true)[0]); print(f(false)[0]); print(e) }",
@@ -2832,18 +2950,17 @@ mod tests {
             let (stdout, code) = compile_and_run(name, src);
             assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
         }
-        // Contained borrowed element in main clones, announced:
-        // aliasing change is never silent.
+        // Contained element in main shares under RC.
         let dir = test_dir("a10-1dec");
-        let input = write_source(&dir, "c.grass",
-            "fn main() { m := [[1]]; c := [m[0]]; r := c[0]; r[0] = 99; print(m[0]); print(c[0]) }");
-        let decisions = compile_file(&input, &dir.join("c"), false).expect("compile");
-        assert!(
-            decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
-            "contained clone must be announced: {decisions:?}"
+        let input = write_source(
+            &dir,
+            "c.grass",
+            "fn main() { m := [[1]]; c := [m[0]]; r := c[0]; r[0] = 99; print(m[0]); print(c[0]) }",
         );
+        let decisions = compile_file(&input, &dir.join("c"), false).expect("compile");
+        assert!(decisions.is_empty(), "{decisions:?}");
         let (stdout, code) = run_binary(&dir.join("c"));
-        assert_eq!((stdout.as_str(), code), ("[1]\n[99]\n", 0));
+        assert_eq!((stdout.as_str(), code), ("[99]\n[99]\n", 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2957,4 +3074,91 @@ mod tests {
         }
     }
 
+    // ---- v2.0.0 reference counting ----
+
+    #[test]
+    fn rc_cycles_are_type_errors() {
+        // The occurs check rejects infinite types, so no reference
+        // cycle can be constructed; RC never needs a cycle collector.
+        for src in [
+            "fn main() { a := [[1]]; a[0] = a }\n",
+            "fn stash(m, v) { m[0] = v; return 0 }\nfn main() { a := [[1]]; print(stash(a, a)) }\n",
+            "fn main() { a := [[1]]; b := [a]; a[0] = b }\n",
+        ] {
+            let diags = compile_error("rc-cycle", src);
+            assert!(!diags.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn rc_duplicate_unproven_escape_is_exact() {
+        // The shape that breaks a header-flag declared leak: an
+        // unproven value escapes to a counted consumer twice.
+        // Tagging retains per escape, so both releases are exact.
+        let (stdout, code) = compile_and_run(
+            "rc-dup-escape",
+            "fn use(a) => a[0]\nfn f(x) { b := [x][0]; print(use(b) + use(b)); return b }\nfn main() { r := f([7]); e := [777]; print(r); print(e) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("14\n[7]\n[777]\n", 0));
+        let (stdout, code) = compile_and_run_capped(
+            "rc-dup-escape-loop",
+            "fn use(a) => a[0]\nfn f(x) { b := [x][0]; return use(b) + use(b) }\nfn main() { i := 0; s := 0; while i < 2000000 { s = s + f([7]); i = i + 1 } print(s) }\n",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("28000000\n", 0));
+    }
+
+    #[test]
+    fn rc_stash_pick_sink_share() {
+        for (name, src, expected) in [
+            ("rc-stash", "fn stash(m, v) { m[0] = v; return 0 }\nfn main() { c := [[0]]; x := [7]; print(stash(c, x)); x[0] = 9; print(c[0]) }", "0\n[9]\n"),
+            ("rc-pick", "fn pick(c, x, m) => if c { x } else { m[0] }\nfn main() { m := [[1]]; r := pick(false, [9], m); r[0] = 5; print(m[0]); print(r) }", "[5]\n[5]\n"),
+            ("rc-sink", "fn sink(a) { a[0] = 9; return 0 }\nfn main() { x := [1]; print(sink(x)); print(x) }", "0\n[9]\n"),
+            ("rc-first", "fn first(a) => a[0]\nfn main() { m := [[1], [2]]; row := first(m); row[0] = 9; print(m[0]) }", "[9]\n"),
+            ("rc-wrap-id", "fn id(x) => x\nfn wrap(x) => [x]\nfn main() { x := [1]; w := wrap(id(x)); inner := w[0]; inner[0] = 9; print(x) }", "[9]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn rc_nested_arrays_freed_in_loop() {
+        // Nested element blocks are freed recursively; flat under cap.
+        let (stdout, code) = compile_and_run_capped(
+            "rc-nested-loop",
+            "fn main() { i := 0; s := 0; while i < 2000000 { m := [[i], [i + 1]]; s = s + m[1][0]; i = i + 1 } print(s) }\n",
+            49152,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(stdout, "2000001000000\n");
+    }
+
+    #[test]
+    fn rc_for_store_inside_while_regression() {
+        // Released slots are nulled: re-entering a for loop inside
+        // a while must not release the previous element again.
+        let (stdout, code) = compile_and_run(
+            "rc-for-store-while",
+            "fn main() { i := 0; while i < 3 { b := [0]; for e in [[7]] { b = e } print(b); i = i + 1 } }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("[7]\n[7]\n[7]\n", 0));
+        let (stdout, code) = compile_and_run_capped(
+            "rc-for-store-loop",
+            "fn main() { i := 0; s := 0; while i < 200000 { b0 := [0]; for e0 in [[7]] { b0 = e0 } s = s + b0[0]; i = i + 1 } print(s) }\n",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("1400000\n", 0));
+    }
+
+    #[test]
+    fn rc_dialog_example_shares() {
+        // The old dialog example: no clone strategy exists under
+        // RC; both prints see the write.
+        let (stdout, code) = compile_and_run(
+            "rc-dialog",
+            "fn main() { m := [[1], [2]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; b[0] = 5; print(m[0]); print(b) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("[5]\n[5]\n", 0));
+    }
 }

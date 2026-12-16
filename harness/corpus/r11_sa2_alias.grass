@@ -1,0 +1,9 @@
+# corpus r11_sa2_alias - audit trigger, expected output from harness/oracle.py
+fn f(x,a) { c := [x]
+ c[0] = a[0]
+ b := c
+ return b }
+fn main() { r := f([0], [[7]])
+ e := [777]
+ print(r[0])
+ print(e) }

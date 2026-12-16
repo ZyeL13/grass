@@ -1,6 +1,8 @@
-# Ownership in Grass v0.6 — every array has one owner, and the
-# compiler frees it when the owner is done. No garbage collector.
-# Run it: grass run examples/ownership.grass
+# Ownership in Grass v2.0.0 — reference counting.
+# Every array block carries a refcount. Sharing an array retains
+# it; dropping a reference releases it; the last release frees it,
+# recursively for nested arrays. No garbage collector, no moves,
+# no use-after-move errors. Run it: grass run examples/ownership.grass
 
 fn id(x) => x
 fn first(a) => a[0]
@@ -8,38 +10,40 @@ fn first(a) => a[0]
 fn main() {
     a := [1, 2, 3]
     b := a
-    # `b := a` MOVED the array: `a` is empty now. Using `a` here
-    # would be a compile error ("its array was moved to 'b'").
+    # `b := a` SHARES the array. Both names stay usable, and a
+    # write through one is visible through the other.
+    b[0] = 9
+    print(a)
     print(b)
 
-    # Assigning a new array revives `a`.
+    # Reassigning `a` releases its reference; `b` keeps the array.
     a = [9, 9]
     print(a)
-
-    # Borrowing is free: looking at an array does not take it.
-    print(id(b))
     print(b)
 
-    # Storing a call result that may be the argument moves it.
+    # Passing and storing call results shares too.
+    print(id(b))
     c := id(b)
+    c[1] = 7
+    print(b)
     print(c)
 
-    # Storing a borrowed element (`first(m)`) deep-copies it at
-    # the boundary, announced as a boundary-clone decision:
-    # `row` owns its copy, `m` stays usable, nothing frees twice.
+    # An element taken out of a container aliases the element:
+    # `row` IS m[0], not a copy.
     m := [[1, 2], [3, 4]]
     row := first(m)
+    row[0] = 9
     print(row)
+    print(m[0])
     print(m[1])
 
-    # Arrays created in a loop are freed each iteration (the
-    # declaration drops the previous iteration's array), and owned
-    # arrays are freed at the end of main. Temporaries too:
+    # Nested arrays created in a loop are freed each iteration,
+    # elements included; temporaries too. Memory stays flat.
     i := 0
     total := 0
     while i < 100000 {
-        t := [i, i + 1]
-        total = total + t[0]
+        t := [[i], [i + 1]]
+        total = total + t[1][0]
         i = i + 1
     }
     print(total)

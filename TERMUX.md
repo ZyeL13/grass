@@ -94,6 +94,17 @@ Common failures:
 | Linker error mentioning `cc` | No C compiler | `pkg install clang` (normally already present via the rust package) |
 | `grass: could not find 'grassc'` | Binaries not installed side by side | Re-run the script; or `GRASS_GRASSC=$PREFIX/bin/grassc grass run ...` |
 
+## 6. Run the test suite on the phone (optional)
+
+```bash
+pkg install python   # proof harness (oracle + enumeration) is Python
+./scripts/test.sh
+```
+
+`test.sh` fails loudly if `python3` is missing — the harness is the
+ownership proof gate, not an optional extra. Building and running
+Grass itself does not need Python.
+
 ## What Grass does NOT need on the phone
 
 No Docker, no root, no laptop, no LLVM install beyond what `pkg

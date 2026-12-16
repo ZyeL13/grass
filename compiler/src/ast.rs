@@ -258,7 +258,11 @@ pub enum Stmt {
     /// `line`/`column` is kept for later diagnostics; the typechecker
     /// never rejects a print, so it does not read it yet.
     #[allow(dead_code)]
-    Print { expr: Expr, line: usize, column: usize },
+    Print {
+        expr: Expr,
+        line: usize,
+        column: usize,
+    },
     /// `for x in a { ... }` (v0.8).
     For {
         var: String,
@@ -272,7 +276,11 @@ pub enum Stmt {
     /// `continue` (v0.8).
     Continue { line: usize, column: usize },
     /// `return <expr>` (v0.9, block-bodied functions only).
-    Return { value: Expr, line: usize, column: usize },
+    Return {
+        value: Expr,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// How one token is described in an error message, e.g. `'print'` or
@@ -464,7 +472,7 @@ impl<'a> Parser<'a> {
                         "expected a function name after 'fn' but found {}",
                         describe_token(&name_tok)
                     ),
-                ))
+                ));
             }
         };
         if !seen.insert(name.clone()) {
@@ -541,7 +549,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Block(body),
-                line: name_tok.line, column: name_tok.column,
+                line: name_tok.line,
+                column: name_tok.column,
             })
         } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBrace)) {
             // Block-bodied function (v0.9): statements + `return`.
@@ -552,7 +561,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Block(body),
-                line: name_tok.line, column: name_tok.column,
+                line: name_tok.line,
+                column: name_tok.column,
             })
         } else {
             self.expect(&TokenKind::FatArrow, "'=>' or '{' after the parameter list")?;
@@ -563,7 +573,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Expr(expr),
-                line: name_tok.line, column: name_tok.column,
+                line: name_tok.line,
+                column: name_tok.column,
             })
         }
     }
@@ -583,9 +594,9 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => body.push(self.parse_statement()?),
                 None => {
-                    return Err(self.err_here(
-                        "expected '}' to close the block but found end of file",
-                    ));
+                    return Err(
+                        self.err_here("expected '}' to close the block but found end of file")
+                    );
                 }
             }
         }
@@ -633,9 +644,7 @@ impl<'a> Parser<'a> {
         let name_tok = match self.next() {
             Some(t) => t.clone(),
             None => {
-                return Err(self.err_here(
-                    "expected a variable name after 'let' (or 'let mut')",
-                ))
+                return Err(self.err_here("expected a variable name after 'let' (or 'let mut')"))
             }
         };
         let name = match &name_tok.kind {
@@ -745,7 +754,8 @@ impl<'a> Parser<'a> {
             cond,
             then_body,
             else_body,
-            line: if_tok.line, column: if_tok.column,
+            line: if_tok.line,
+            column: if_tok.column,
         })
     }
 
@@ -758,7 +768,8 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While {
             cond,
             body,
-            line: while_tok.line, column: while_tok.column,
+            line: while_tok.line,
+            column: while_tok.column,
         })
     }
 
@@ -804,7 +815,8 @@ impl<'a> Parser<'a> {
         self.optional_semi();
         Ok(Stmt::Print {
             expr,
-            line: print_tok.line, column: print_tok.column,
+            line: print_tok.line,
+            column: print_tok.column,
         })
     }
 
@@ -860,7 +872,10 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "'{' after the 'if' condition")?;
         let then_expr = self.parse_expr()?;
         self.expect(&TokenKind::RBrace, "'}' after the 'then' value")?;
-        self.expect(&TokenKind::Else, "'else' after the 'then' value of an 'if' expression")?;
+        self.expect(
+            &TokenKind::Else,
+            "'else' after the 'then' value of an 'if' expression",
+        )?;
         let else_expr = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
             self.parse_if_expr()?
         } else {
@@ -873,7 +888,8 @@ impl<'a> Parser<'a> {
             cond: Box::new(cond),
             then_expr: Box::new(then_expr),
             else_expr: Box::new(else_expr),
-            line: if_tok.line, column: if_tok.column,
+            line: if_tok.line,
+            column: if_tok.column,
         })
     }
 
@@ -889,7 +905,8 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line, column: op_tok.column,
+                line: op_tok.line,
+                column: op_tok.column,
             };
             if self.peek_comparison_op().is_some() {
                 return Err(self.err_here(
@@ -926,7 +943,8 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line, column: op_tok.column,
+                line: op_tok.line,
+                column: op_tok.column,
             };
         }
         Ok(left)
@@ -947,7 +965,8 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                line: op_tok.line, column: op_tok.column,
+                line: op_tok.line,
+                column: op_tok.column,
             };
         }
         Ok(left)
@@ -995,7 +1014,8 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
-                line: minus_tok.line, column: minus_tok.column,
+                line: minus_tok.line,
+                column: minus_tok.column,
             });
         }
         self.parse_postfix()
@@ -1012,7 +1032,8 @@ impl<'a> Parser<'a> {
             expr = Expr::Index {
                 array: Box::new(expr),
                 index: Box::new(index),
-                line: bracket_tok.line, column: bracket_tok.column,
+                line: bracket_tok.line,
+                column: bracket_tok.column,
             };
         }
         Ok(expr)
@@ -1301,13 +1322,7 @@ mod tests {
                         ..
                     } => {
                         assert!(matches!(&**left, Expr::IntLit { value: 1, .. }));
-                        assert!(matches!(
-                            &**right,
-                            Expr::Binary {
-                                op: BinOp::Mul,
-                                ..
-                            }
-                        ));
+                        assert!(matches!(&**right, Expr::Binary { op: BinOp::Mul, .. }));
                     }
                     other => panic!("expected + at the top, got {other:?}"),
                 }
@@ -1321,7 +1336,15 @@ mod tests {
         // v0.4: `let x = ...` is immutable, `let mut x = ...` is not.
         let prog = parse_ok("fn main() { let x = 1 let mut y = 2 }");
         match &main_block(&prog)[..] {
-            [Stmt::Decl { name: n1, mutable: m1, .. }, Stmt::Decl { name: n2, mutable: m2, .. }] => {
+            [Stmt::Decl {
+                name: n1,
+                mutable: m1,
+                ..
+            }, Stmt::Decl {
+                name: n2,
+                mutable: m2,
+                ..
+            }] => {
                 assert_eq!(n1, "x");
                 assert!(!m1, "let must be immutable");
                 assert_eq!(n2, "y");
@@ -1374,13 +1397,7 @@ mod tests {
                     op: BinOp::Sub,
                     left,
                     ..
-                } => assert!(matches!(
-                    &**left,
-                    Expr::Binary {
-                        op: BinOp::Sub,
-                        ..
-                    }
-                )),
+                } => assert!(matches!(&**left, Expr::Binary { op: BinOp::Sub, .. })),
                 other => panic!("expected - at the top, got {other:?}"),
             },
             other => panic!("expected declaration, got {other:?}"),

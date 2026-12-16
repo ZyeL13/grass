@@ -1,0 +1,8 @@
+# corpus r11_sec1_depth3 - audit trigger, expected output from harness/oracle.py
+fn f(a) => [a[0]][0]
+fn main() { m := [[[7]]]
+ r := f(m)
+ e := [777]
+ print(m[0][0])
+ print(r[0])
+ print(e) }

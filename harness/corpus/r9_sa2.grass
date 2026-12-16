@@ -1,0 +1,9 @@
+# corpus r9_sa2 - audit trigger, expected output from harness/oracle.py
+fn f(a,c) { x := [3]
+ b := if c { a } else { x }
+ return [b] }
+fn main() { m := [[1]]
+ r := f(m[0], false)
+ e := [777]
+ print(r[0])
+ print(e) }

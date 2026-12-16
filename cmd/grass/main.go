@@ -9,7 +9,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,7 +18,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.6"
+const version = "2.0.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -35,8 +34,9 @@ type diagnosticsDoc struct {
 	Decisions   []decision   `json:"decisions"`
 }
 
-// decision is one ownership trade-off grassc met (v0.7). Chosen is
-// nil when interactive mode left it for this CLI to ask about.
+// decision is one ownership trade-off grassc met. Since v2.0.0
+// (reference counting) there are none: the field stays in the JSON
+// shape, always empty, so older tooling keeps parsing.
 type decision struct {
 	Kind   string  `json:"kind"`
 	Line   int     `json:"line"`
@@ -55,9 +55,10 @@ Usage:
   grass fmt [--check] <file.grass>   format a source file in place
   grass version                      show versions of grass and grassc
 
-Ownership trade-offs (v0.7): --interactive asks and records the
-answer in grass.policy next to the source; --strict refuses to
-assume without a policy. Default (auto) chooses safely and says so.
+Ownership is reference counting (v2.0.0): arrays are shared, writes
+alias, and the last reference frees. --interactive / --strict and
+grass.policy are accepted for compatibility but inert — there is no
+ownership trade-off left to decide.
 
 Grammar sketch (full grammar in README):
   fn square(x) => x * x     // a function: no types, body is one expression
@@ -143,7 +144,8 @@ func findGrassc() (string, error) {
 }
 
 // runGrassc runs grassc and returns diagnostics on failure (nil on
-// success) plus any ownership decisions it met.
+// success) plus any ownership decisions it met (always empty since
+// v2.0.0; kept for the JSON shape).
 func runGrassc(input, output, mode, policyPath string) ([]diagnostic, []decision) {
 	grassc, err := findGrassc()
 	if err != nil {
@@ -196,69 +198,6 @@ func parseModeFlags(args []string) ([]string, string, bool) {
 		}
 	}
 	return rest, mode, true
-}
-
-// askAmbiguousOwnership runs the dialogue for one undecided
-// trade-off and records the answer in grass.policy. Returns false
-// when no answer could be read (EOF): the caller then compiles
-// with the safe default for this run only, recording nothing.
-func askAmbiguousOwnership(input string, d decision, policyPath string) (bool, string) {
-	fmt.Fprintf(os.Stderr, "grass: We found an ownership trade-off at %s:%d.\n", input, d.Line)
-	fmt.Fprintln(os.Stderr, "This 'if' value is owned on one branch and borrowed on the other.")
-	fmt.Fprintln(os.Stderr, "How should we handle this?")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "[1] Flexible")
-	fmt.Fprintln(os.Stderr, "    Copy the borrowed branch when its type is proven; the")
-	fmt.Fprintln(os.Stderr, "    result is then fully owned. When the type is not proven")
-	fmt.Fprintln(os.Stderr, "    (polymorphic code), this falls back to Lightweight and")
-	fmt.Fprintln(os.Stderr, "    the compiler reports the strategy that actually ran.")
-	fmt.Fprintln(os.Stderr, "    Costs a copy each time this runs.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "[2] Lightweight")
-	fmt.Fprintln(os.Stderr, "    Treat it as borrowed. No copy, no sharing restriction.")
-	fmt.Fprintln(os.Stderr, "    The owned branch may leak instead of being freed.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "[3] Fast")
-	fmt.Fprintln(os.Stderr, "    Reject it. Restructure the code; no hidden cost.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprint(os.Stderr, "Your choice [2]: ")
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && strings.TrimSpace(line) == "" {
-		fmt.Fprintln(os.Stderr, "grass: no answer read; using Lightweight for this run only.")
-		return false, ""
-	}
-	var strategy string
-	switch strings.TrimSpace(line) {
-	case "", "2":
-		strategy = "leak"
-	case "1":
-		strategy = "clone"
-	case "3":
-		strategy = "reject"
-	default:
-		fmt.Fprintf(os.Stderr, "grass: %q is not 1, 2 or 3; using Lightweight for this run only.\n", strings.TrimSpace(line))
-		return false, ""
-	}
-	// Record the answer as project policy, replacing any old value.
-	var kept []string
-	if existing, err := os.ReadFile(policyPath); err == nil {
-		for _, l := range strings.Split(string(existing), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(l), "ambiguous-ownership") {
-				continue
-			}
-			if strings.TrimSpace(l) != "" {
-				kept = append(kept, l)
-			}
-		}
-	}
-	kept = append(kept, fmt.Sprintf("ambiguous-ownership = %q", strategy))
-	if err := os.WriteFile(policyPath, []byte(strings.Join(kept, "\n")+"\n"), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "grass: could not write %s: %v\n", policyPath, err)
-		return false, ""
-	}
-	fmt.Fprintf(os.Stderr, "grass: recorded ambiguous-ownership = %q in %s\n", strategy, policyPath)
-	return true, strategy
 }
 
 // printDiagnostics renders diagnostics the way a human reads them,
@@ -413,110 +352,18 @@ func cmdFmt(args []string) int {
 // `grass check` leave no binary behind. Exiting here used to leak that
 // temp dir on every compile failure (audit F1). Callers decide the exit
 // code after their defers have run.
-// recordedStrategy reads ambiguous-ownership from grass.policy,
-// or "" when absent/unreadable (grassc reports policy errors).
-func recordedStrategy(policyPath string) string {
-	data, err := os.ReadFile(policyPath)
-	if err != nil {
-		return ""
-	}
-	for _, l := range strings.Split(string(data), "\n") {
-		l = strings.TrimSpace(strings.Split(l, "#")[0])
-		if strings.HasPrefix(l, "ambiguous-ownership") {
-			parts := strings.SplitN(l, "=", 2)
-			if len(parts) == 2 {
-				return strings.Trim(strings.TrimSpace(parts[1]), "\"")
-			}
-		}
-	}
-	return ""
-}
-
-// reportDecision prints one ownership decision honestly, per
-// kind (audit SEC8-2/SEC8-3/SA8-4): declared-leak guidance must
-// not claim a policy setting can change it, boundary clones are
-// announced as aliasing changes, and a clone policy downgraded
-// to leak is disclosed on every run, not only the interactive
-// recompile. Only ambiguous-ownership can be a downgrade.
-func reportDecision(input string, d decision, recorded string) {
-	if d.Chosen == nil {
-		return
-	}
-	switch d.Kind {
-	case "declared-leak":
-		fmt.Fprintf(os.Stderr,
-			"grass: %s:%d: declared-leak — the type is not proven here, so this container leaks instead of being freed (safe; no policy setting changes this).\n",
-			input, d.Line)
-	case "boundary-clone":
-		fmt.Fprintf(os.Stderr,
-			"grass: %s:%d: boundary-clone — value deep-copied at an ownership boundary so it can be freed safely; writes through the copy do not alias the original.\n",
-			input, d.Line)
-	case "ambiguous-ownership":
-		if recorded != "" && *d.Chosen != recorded {
-			fmt.Fprintf(os.Stderr,
-				"grass: %s:%d: %s — recorded %q, but the type is not proven here, so %q actually ran (safe; may leak).\n",
-				input, d.Line, d.Kind, recorded, *d.Chosen)
-		} else if d.Source == "auto" {
-			fmt.Fprintf(os.Stderr,
-				"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe). Run with --interactive to choose, or set grass.policy.\n",
-				input, d.Line, d.Kind, *d.Chosen)
-		}
-	default:
-		if d.Source == "auto" {
-			fmt.Fprintf(os.Stderr,
-				"grass: %s:%d: %s — auto chose %s (safe; may leak, never unsafe).\n",
-				input, d.Line, d.Kind, *d.Chosen)
-		}
-	}
-}
-
 func compile(input, output, mode string) bool {
 	policyPath := filepath.Join(filepath.Dir(input), "grass.policy")
-	answer := ""
-	for attempt := 0; attempt < 2; attempt++ {
-		diags, decisions := runGrassc(input, output, mode, policyPath)
-		if diags != nil {
-			printDiagnostics(diags)
-			if attempt == 1 {
-				// The recorded answer (e.g. reject) failed the
-				// recompile: do not leave attempt 0's binary,
-				// built with the rejected strategy, at the
-				// output path (audit L-C).
-				os.Remove(output)
-			}
-			return false
-		}
-		// Audit SEC9-6: ask first, report after. Reporting
-		// attempt 0's notes and then recompiling duplicated
-		// them; returning early on EOF suppressed the notes
-		// after the undecided decision. Now: if an answer is
-		// recorded, recompile and report only attempt 1; on
-		// EOF/invalid, report every decided note exactly once.
-		answered := false
-		if mode == "interactive" && attempt == 0 {
-			for _, d := range decisions {
-				if d.Chosen == nil {
-					if ok, strategy := askAmbiguousOwnership(input, d, policyPath); ok {
-						answered = true
-						answer = strategy
-					}
-					break
-				}
-			}
-		}
-		if answered {
-			continue
-		}
-		for _, d := range decisions {
-			if d.Chosen != nil {
-				recorded := answer
-				if recorded == "" {
-					recorded = recordedStrategy(policyPath)
-				}
-				reportDecision(input, d, recorded)
-			}
-		}
-		return true
+	if mode != "auto" {
+		fmt.Fprintf(os.Stderr, "grass: --%s is inert since v2.0.0 (reference counting; no ownership trade-off to decide)\n", mode)
+	}
+	if _, err := os.Lstat(policyPath); err == nil {
+		fmt.Fprintf(os.Stderr, "grass: %s is inert since v2.0.0 (reference counting; validated, then ignored)\n", policyPath)
+	}
+	diags, _ := runGrassc(input, output, mode, policyPath)
+	if diags != nil {
+		printDiagnostics(diags)
+		return false
 	}
 	return true
 }

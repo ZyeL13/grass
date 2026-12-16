@@ -1,0 +1,9 @@
+# corpus r9_sec2_wrap - audit trigger, expected output from harness/oracle.py
+fn wrap(a) => [a]
+fn f(x) { b := [[[0]]]
+ for e in [[x]] { b = wrap(e) }
+ return b }
+fn main() { r := f([7])
+ e := [777]
+ print(r[0][0])
+ print(e) }
