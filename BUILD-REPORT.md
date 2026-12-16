@@ -1414,3 +1414,68 @@ TestFindGrasscEnvDirectoryRejected. Controls passed at base
 (concrete-type clone, direct store-out, direct ambiguous
 return, direct element aliasing, flat push-over-variable).
 194 tests (173 Rust + 21 Go).
+
+## 28. v1.0.6 — Audit round-10 fix (16 Dec 2026)
+
+Round-10 REJECT: four HIGH. SEC10-1 contained borrowed element
+(`wrap(a[0])`, `[a[0]]`, `push([], a[0])`, `push(a, [9])`,
+`c[0] = a[0]`) escaped as Fresh, caller temporary freed, silent
+UAF; SEC10-2 temp-borrowed/exact-alias laundered through
+container/`wrap`/decl/for-store-out/recursive wrappers, declared
+leak not honoured at the real owner; SA10-1 `effective_ty`
+proved a borrowed result's type from an unrelated argument and
+the clone read a length from a non-pointer (segfault); SA10-2
+CloneFree freed a borrowed element returned by a recursive
+AliasAny call (segfault). MEDIUM: SEC10-3 silent
+borrowing-position leaks, SA10-4 mention-only risk markers,
+SA10-5 `id(x)` fresh-vs-local leak. SA10-6 NOT CONFIRMED, not
+chased.
+Fix, general principle: containment mints a borrow marker
+(`\0borrow:<source>`) — a plain borrowed element contained in a
+container element, consumed argument, push value/base, or
+index-assign value can never launder provenance to Fresh;
+boundaries deep-clone it when the type is proven (announced
+`boundary-clone`; direct borrowing `row := m[0]` still aliases
+truthfully) or declared-leak honoured when unproven: temporary
+frees stripped, owner drops suppressed following borrow
+markers through sources, enclosing for-container stripped, and
+borrowed-from parameters marked consumed when the value escapes
+to an unknown owner (index-assign into a borrowed container,
+consumed argument stored outside the result). Index-assign
+risks merge into the target's `risky_from`. A fresh-outer /
+borrowed-inner summary (FreshBorrowed, proven by a containment
+marker) lets the caller CloneFree the outer block after
+cloning instead of leaking the callee container; a temp-borrowed
+element alone stays Borrowed. Recursive AliasAny results widen
+to Borrowed with borrow markers when a fresh argument contains
+variables (`rfirst([[x]], 2)`). SA10-1: borrowed-result type
+proof comes only from the HIR type or assignment target, never
+from an argument (AliasParams proof kept: result type unifies
+the aliased parameters, disagreement proves nothing). SA10-2:
+CloneFree ownerless test is ArrayLit/Push or Fresh/FreshBorrowed
+summary call only. SEC10-3: ownerless fresh-outer temporaries
+in borrowing position are freed at statement end
+(`len(wrap(b))`, `len(push([], b))`, `print([wrap(e)])` shapes
+flat under the cap), push values borrow when the push result is
+only borrowed, and storing an exact/ambiguous alias no longer
+marks the parameter consumed (escape sites record usage), so
+caller temporaries die on schedule. SA10-4: risk markers attach
+to containment, not mention (`wrap(len(e))`, `[e[0]]`,
+`if len(e) > 0` announce nothing and stay flat); boundary-clone
+announcement uses aliasing vars, not mentions. SA10-5:
+conditional MoveNullIf nulls the local only when the holder
+actually holds its array (`b := if c { [4] } else { id(x) }`
+flat both branches, grow variant included).
+Declared leaks that remain, announced and honoured: unproven
+polymorphic containment/container escapes (container really
+leaks), nested-element leak of dropped containers, recursive
+untaken fresh arguments. Phone v1.0.6 NOT VERIFIED.
+Tests first, FAILED at 81fdb91: audit10_sec1_contained_borrowed_element,
+audit10_sec2_laundered_escapes, audit10_sa1_unrelated_arg_proof,
+audit10_sa2_clonefree_aliasany, audit10_sec3_borrowing_leaks_flat,
+audit10_sa4_mention_only_markers, audit10_sa5_id_fresh_local,
+property_ownership_sentinels (expanded to 23 shapes/115 cases).
+Controls passed at base (direct borrowed return, caller-variable
+argument, concrete borrowed clone, recursive growth, direct
+element aliasing, fresh-vs-local headline).
+201 tests (180 Rust + 21 Go).

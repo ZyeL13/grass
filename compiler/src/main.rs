@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.5";
+const VERSION: &str = "1.0.6";
 
 fn usage() -> String {
     format!(
@@ -1908,14 +1908,14 @@ mod tests {
     #[test]
     fn property_ownership_sentinels() {
         let mut rng = FuzzRng(0xA0761D6478BD642F);
-        for case in 0..85 {
+        for case in 0..115 {
             let a = 100 + rng.below(800) as i64;
             let b = 100 + rng.below(800) as i64;
             let c = 100 + rng.below(800) as i64;
             // Rotate through aliasing shapes that historically broke:
             // borrowed element + reassign holder, return aliasing
             // call, push under borrower, if-value owned/borrowed.
-            let (src, expected) = match case % 17 {
+            let (src, expected) = match case % 23 {
                 0 => (
                     format!(
                         "fn main() {{ m := [[{a}], [{b}]]; row := m[0]; h := row; h = [{c}]; print(m[0]); print(h) }}"
@@ -2022,11 +2022,51 @@ mod tests {
                     ),
                     format!("[{a}]\n[{c}]\n"),
                 ),
-                _ => (
+                16 => (
                     format!(
                         "fn id(x) => x\nfn main() {{ r := id([[ [{a}] ]])[0][0]; e := [{c}]; print(r); print(e) }}"
                     ),
                     format!("[{a}]\n[{c}]\n"),
+                ),
+                // Round-10 shapes: contained borrowed element
+                // (SEC10-1), laundered borrowed result (SEC10-2),
+                // unrelated-argument proof (SA10-1), AliasAny
+                // CloneFree (SA10-2), push base, mention-only.
+                17 => (
+                    format!(
+                        "fn wrap(a) => [a]\nfn f(a) {{ b := wrap(a[0]); return b }}\nfn main() {{ r := f([[{a}]]); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                18 => (
+                    format!(
+                        "fn wrap(a) => [a]\nfn first(a) => a[0]\nfn f(x) {{ b := wrap(first([[x]])); return b }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r[0][0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                19 => (
+                    format!(
+                        "fn pick(a, b) => a[0]\nfn f(x) {{ c := pick(x, [[{b}]]); return c }}\nfn main() {{ r := f([{a}]); e := [{c}]; print(r); print(e) }}"
+                    ),
+                    format!("{a}\n[{c}]\n"),
+                ),
+                20 => (
+                    format!(
+                        "fn grow(a, n) => if n == 0 {{ a }} else {{ grow(push(a, [{b}]), n - 1) }}\nfn main() {{ b := [[0]]; for e in [[[{a}]]] {{ b = grow(e, 0); c := [{c}]; print(e[0]); print(b[0]); print(c) }} }}"
+                    ),
+                    format!("[{a}]\n[{a}]\n[{c}]\n"),
+                ),
+                21 => (
+                    format!(
+                        "fn f(a) {{ b := push(a, [{b}]); return b }}\nfn main() {{ r := f([[{a}]]); e := [{c}]; print(r[0]); print(e) }}"
+                    ),
+                    format!("[{a}]\n[{c}]\n"),
+                ),
+                _ => (
+                    format!(
+                        "fn wrap(a) => [a]\nfn main() {{ for e in [[{a}]] {{ c := wrap(len(e)); print(c[0]) }} }}"
+                    ),
+                    "1\n".to_string(),
                 ),
             };
             let (stdout, code) = compile_and_run(&format!("prop-own-{case}"), &src);
@@ -2765,4 +2805,156 @@ mod tests {
         );
         assert_eq!((stdout.as_str(), code), ("[4]\n[3]\n[777]\n", 0));
     }
+    // ---- audit round 10 (v1.0.6): tests written first, proven
+    // failing at 81fdb91 before the fix; fail-at-base list is in
+    // the commit message body ----
+
+    #[test]
+    fn audit10_sec1_contained_borrowed_element() {
+        for (name, src, expected) in [
+            ("a10-1a", "fn wrap(a) => [a]\nfn f(a) { b := wrap(a[0]); return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1b", "fn f(a) { return [a[0]] }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1c", "fn f(a) => [a[0]]\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1d", "fn f(a) { b := [[0]]; b = [a[0]]; return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1e", "fn f(a) { c := [[[0]]]; c[0] = [a[0]]; return c }\nfn main() { r := f([[7]]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1f", "fn id(x) => x\nfn f(a) { b := id([a[0]]); return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1g", "fn f(a) { b := push([], a[0]); return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1h", "fn f(a) { b := a[0]; c := [b]; return c }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1i", "fn f(a) { b := [[0]]; for e in a { b = [e] } return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1j", "fn wrap(a) => [a]\nfn f(a) { b := wrap(a[0]); return b }\nfn main() { r := f([[[7]]]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-1k", "fn f(a) { b := push(a, [9]); return b }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(r[1]); print(e) }", "[7]\n[9]\n[777]\n"),
+            ("a10-1l", "fn f(a) { c := [[0]]; c[0] = a[0]; return c }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+            // Controls: direct borrowed return and caller-variable
+            // argument were already safe.
+            ("a10-1ctl", "fn f(a) { return a[0] }\nfn main() { r := f([[7]]); e := [777]; print(r); print(e) }", "[7]\n[777]\n"),
+            ("a10-1ctl2", "fn wrap(a) => [a]\nfn f(a) { b := wrap(a[0]); return b }\nfn main() { m := [[7]]; r := f(m); e := [777]; print(r[0]); print(m[0]); print(e) }", "[7]\n[7]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        // Contained borrowed element in main clones, announced:
+        // aliasing change is never silent.
+        let dir = test_dir("a10-1dec");
+        let input = write_source(&dir, "c.grass",
+            "fn main() { m := [[1]]; c := [m[0]]; r := c[0]; r[0] = 99; print(m[0]); print(c[0]) }");
+        let decisions = compile_file(&input, &dir.join("c"), false).expect("compile");
+        assert!(
+            decisions.iter().any(|d| d.kind == "boundary-clone" && d.line > 0),
+            "contained clone must be announced: {decisions:?}"
+        );
+        let (stdout, code) = run_binary(&dir.join("c"));
+        assert_eq!((stdout.as_str(), code), ("[1]\n[99]\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit10_sec2_laundered_escapes() {
+        for (name, src, expected) in [
+            ("a10-2a", "fn wrap(a) => [a]\nfn first(a) => a[0]\nfn f(x) { b := wrap(first([[x]])); return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2b", "fn first(a) => a[0]\nfn f(x) { return [first([[x]])] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2c", "fn first(a) => a[0]\nfn f(x) { b := first([[x]]); return [b] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2d", "fn wrap(a) => [a]\nfn first(a) => a[0]\nfn f(x) { b := [[[0]]]; for e in first([[[x]]]) { b = wrap(e) } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2e", "fn first(a) => a[0]\nfn f(x) { b := [[[0]]]; for e in first([[[x]]]) { b = [e] } return b }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2f", "fn first(a) => a[0]\nfn f(x) { c := [[[0]]]; for e in first([[[x]]]) { c[0] = e } return c }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2g", "fn first(a) => a[0]\nfn f(a) { x := [a]; b := first([x]); return [b] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2h", "fn id(x) => x\nfn f(a, c) { x := [3]; b := id(if c { x } else { a[0] }); return [b] }\nfn main() { m := [[1]]; r := f(m, true); e := [777]; print(r[0]); print(e) }", "[3]\n[777]\n"),
+            ("a10-2i", "fn first(a) => a[0]\nfn f(x, y) { return [first([[x]]), first([[y]])] }\nfn main() { r := f([7], [8]); e := [777]; print(r[0][0]); print(r[1][0]); print(e) }", "[7]\n[8]\n[777]\n"),
+            ("a10-2j", "fn first(a) => a[0]\nfn rid(a, n) => if n == 0 { a } else { rid(a, n - 1) }\nfn f(x) { b := rid(first([[x]]), 2); return [b] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2k", "fn rfirst(a, n) => if n == 0 { a[0] } else { rfirst(a, n - 1) }\nfn f(x) { b := rfirst([[x]], 2); return [b] }\nfn main() { r := f([7]); e := [777]; print(r[0][0]); print(e) }", "[7]\n[777]\n"),
+            ("a10-2l", "fn sink(m, v) { m[0] = v; return 0 }\nfn f(a, m) { x := sink(m, a[0]); return x }\nfn main() { c := [[0]]; print(f([[7]], c)); e := [777]; print(c[0]); print(e) }", "0\n[7]\n[777]\n"),
+            ("a10-2m", "fn f(a, m) { m[0] = a[0]; return 0 }\nfn main() { c := [[0]]; print(f([[7]], c)); e := [777]; print(c[0]); print(e) }", "0\n[7]\n[777]\n"),
+            // Control: identity escape was already safe.
+            ("a10-2ctl", "fn id(x) => x\nfn first(a) => a[0]\nfn f(x) { b := id(first([[x]])); return b }\nfn main() { r := f([7]); e := [777]; print(r[0]); print(e) }", "[7]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn audit10_sa1_unrelated_arg_proof() {
+        for (name, src, expected) in [
+            ("a10-sa1a", "fn pick(a, b) => a[0]\nfn f(x) { c := pick(x, [[1]]); return c }\nfn main() { r := f([7]); e := [777]; print(r); print(e) }", "7\n[777]\n"),
+            ("a10-sa1b", "fn second(a, b) => b[0]\nfn f(x) { c := second([[1]], x); return c }\nfn main() { r := f([7]); e := [777]; print(r); print(e) }", "7\n[777]\n"),
+            ("a10-sa1c", "fn pick(a, b) => a[0]\nfn f(x) { c := pick(x, [[1]]); return c }\nfn main() { r := f([[7]]); e := [777]; print(r[0]); print(e) }", "7\n[777]\n"),
+            // Control: concrete borrowed result still clones.
+            ("a10-sa1ctl", "fn pick(a, b) => a[0]\nfn main() { r := pick([[7]], [[1]]); e := [777]; print(r); print(e) }", "[7]\n[777]\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn audit10_sa2_clonefree_aliasany() {
+        let (stdout, code) = compile_and_run(
+            "a10-sa2a",
+            "fn grow(a, n) => if n == 0 { a } else { grow(push(a, [1]), n - 1) }\nfn main() { b := [[0]]; for e in [[[7]]] { b = grow(e, 0); c := [777]; print(e[0]); print(b[0]); print(c) } }",
+        );
+        assert_eq!((stdout.as_str(), code), ("[7]\n[7]\n[777]\n", 0));
+        // Control: recursive growth still moves and works.
+        let (stdout, code) = compile_and_run(
+            "a10-sa2ctl",
+            "fn grow(a, n) => if n == 0 { a } else { grow(push(a, [1]), n - 1) }\nfn main() { b := grow([[7]], 2); print(len(b)); print(b[0]); print(b[2]) }",
+        );
+        assert_eq!((stdout.as_str(), code), ("3\n[7]\n[1]\n", 0));
+    }
+
+    #[test]
+    fn audit10_sec3_borrowing_leaks_flat() {
+        for (name, src, expected) in [
+            ("a10-leak-wrap", "fn wrap(a) => [a]\nfn f(a, c) { x := [3]; b := if c { a } else { x }; return len(wrap(b)) }\nfn main() { i := 0; s := 0; while i < 2000000 { s = s + f([1], true); i = i + 1 } print(s) }", "2000000\n"),
+            ("a10-leak-push", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return len(push([], b)) }\nfn main() { i := 0; s := 0; while i < 2000000 { s = s + f([1], true); i = i + 1 } print(s) }", "2000000\n"),
+            ("a10-leak-idwrap", "fn id(x) => x\nfn wrap(a) => [a]\nfn main() { i := 0; s := 0; while i < 2000000 { for e in [[7]] { s = s + len(id(wrap(e))) } i = i + 1 } print(s) }", "2000000\n"),
+            ("a10-leak-litwrap", "fn wrap(a) => [a]\nfn main() { i := 0; s := 0; while i < 2000000 { for e in [[7]] { s = s + len([wrap(e)]) } i = i + 1 } print(s) }", "2000000\n"),
+            ("a10-leak-pushwrap", "fn wrap(a) => [a]\nfn main() { i := 0; s := 0; while i < 2000000 { for e in [[7]] { s = s + len(push(wrap(e), [1])) } i = i + 1 } print(s) }", "4000000\n"),
+            // Control already flat at base.
+            ("a10-leak-ctl", "fn f(a, c) { x := [3]; b := if c { a } else { x }; return len([b]) }\nfn main() { i := 0; s := 0; while i < 2000000 { s = s + f([1], true); i = i + 1 } print(s) }", "2000000\n"),
+        ] {
+            let (stdout, code) = compile_and_run_capped(name, src, 49152);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn audit10_sa4_mention_only_markers() {
+        let dir = test_dir("a10-sa4");
+        for (name, src, expected) in [
+            ("wrap-len", "fn wrap(a) => [a]\nfn main() { for e in [[7]] { c := wrap(len(e)); print(c[0]) } }", "1\n"),
+            ("int-elem", "fn main() { for e in [[7]] { d := [e[0]]; print(d[0]) } }", "7\n"),
+            ("if-cond", "fn main() { for e in [[7]] { b := if len(e) > 0 { [7] } else { [8] }; print(b[0]) } }", "7\n"),
+        ] {
+            let input = write_source(&dir, &format!("{name}.grass"), src);
+            let decisions = compile_file(&input, &dir.join(name), false).expect("compile");
+            assert!(
+                decisions.is_empty(),
+                "{name}: mention-only shape must not announce: {decisions:?}"
+            );
+            let (stdout, code) = run_binary(&dir.join(name));
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, src, expected) in [
+            ("a10-sa4-loop", "fn wrap(a) => [a]\nfn main() { i := 0; s := 0; while i < 2000000 { for e in [[7]] { c := wrap(len(e)); s = s + c[0] } i = i + 1 } print(s) }", "2000000\n"),
+            ("a10-sa4-if", "fn main() { i := 0; s := 0; while i < 2000000 { for e in [[7]] { b := if len(e) > 0 { [7] } else { [8] }; s = s + b[0] } i = i + 1 } print(s) }", "14000000\n"),
+        ] {
+            let (stdout, code) = compile_and_run_capped(name, src, 49152);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn audit10_sa5_id_fresh_local() {
+        for (name, src, expected) in [
+            ("a10-sa5a", "fn id(x) => x\nfn f(c) { x := [3]; b := if c { [4] } else { id(x) }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(true); s = s + r[0]; i = i + 1 } print(s) }", "8000000\n"),
+            ("a10-sa5b", "fn id(x) => x\nfn f(c) { x := [3]; b := if c { [4] } else { id(x) }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(false); s = s + r[0]; i = i + 1 } print(s) }", "6000000\n"),
+            ("a10-sa5c", "fn grow(a, n) => if n == 0 { a } else { grow(push(a, 1), n - 1) }\nfn f(c) { x := [3]; b := if c { [4] } else { grow(x, 0) }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(true); s = s + r[0]; i = i + 1 } print(s) }", "8000000\n"),
+            // Control: direct fresh-vs-local already flat.
+            ("a10-sa5ctl", "fn f(c) { x := [3]; b := if c { [4] } else { x }; return b }\nfn main() { i := 0; s := 0; while i < 2000000 { r := f(true); s = s + r[0]; i = i + 1 } print(s) }", "8000000\n"),
+        ] {
+            let (stdout, code) = compile_and_run_capped(name, src, 49152);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+    }
+
 }

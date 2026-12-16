@@ -19,7 +19,7 @@ import (
 	"syscall"
 )
 
-const version = "1.0.5"
+const version = "1.0.6"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {

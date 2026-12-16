@@ -711,6 +711,33 @@ impl Emitter {
                         .ins()
                         .stack_store(types::I64, zero, self.slots[*slot], 0);
                 }
+                IrInstr::NullSlotIf { slot, other } => {
+                    let ptr = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*slot],
+                        0,
+                    );
+                    let holder = builder.ins().stack_load(
+                        types::I64,
+                        types::I64,
+                        self.slots[*other],
+                        0,
+                    );
+                    let same = builder.ins().icmp(IntCC::Equal, ptr, holder);
+                    let null_block = builder.create_block();
+                    let ok_block = builder.create_block();
+                    builder.ins().brif(same, null_block, &[], ok_block, &[]);
+                    builder.switch_to_block(null_block);
+                    builder.seal_block(null_block);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder
+                        .ins()
+                        .stack_store(types::I64, zero, self.slots[*slot], 0);
+                    builder.ins().jump(ok_block, &[]);
+                    builder.switch_to_block(ok_block);
+                    builder.seal_block(ok_block);
+                }
                 IrInstr::Store { slot, value } => {
                     let v = self.emit_expr(builder, module, value);
                     let stack_slot = self.slots[*slot];
@@ -927,7 +954,7 @@ fn collect_instrs(
         match instr {
             IrInstr::Decl { .. } => {}
             IrInstr::Drop { .. } | IrInstr::DropOld { .. } => needs.free = true,
-            IrInstr::NullSlot { .. } => {}
+            IrInstr::NullSlot { .. } | IrInstr::NullSlotIf { .. } => {}
             IrInstr::Store { value, .. } => collect_expr(value, strings, needs),
             IrInstr::IndexAssign { index, value, .. } => {
                 needs.bounds = true;
@@ -1047,6 +1074,9 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                 | IrInstr::Drop { slot }
                 | IrInstr::NullSlot { slot } => {
                     *max = (*max).max(slot + 1);
+                }
+                IrInstr::NullSlotIf { slot, other } => {
+                    *max = (*max).max(slot + 1).max(other + 1);
                 }
                 IrInstr::DropOld { slot, new_slot } => {
                     *max = (*max).max(slot + 1).max(new_slot + 1);

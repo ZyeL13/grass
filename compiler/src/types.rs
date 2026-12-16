@@ -310,6 +310,12 @@ pub enum HirStmt {
     /// array and was stored somewhere owning: the ownership moved
     /// through the call, so the variable must not free it later).
     MoveNull { name: String },
+    /// Null a variable's slot only if it holds the same array
+    /// as `holder` (audit SA10-5): `b := if c { [4] } else
+    /// { id(x) }` aliases `x` on one path only — an
+    /// unconditional null leaked `x` on the fresh path, and no
+    /// null would double-free on the alias path.
+    MoveNullIf { name: String, holder: String },
     /// `for x in a { ... }` (v0.8). `elem_ty` is the element type.
     For {
         var: String,

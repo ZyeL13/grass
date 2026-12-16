@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.5), supaya jelas mana yang
+dengan status jujur per versi terakhir (v1.0.6), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,9 +28,9 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 15 Des 2026: v1.0.5 (audit round 9 fix). Jalur
-v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.5 adalah fix audit
-round 5–9 (ownership provenance/join/temp/boundary discipline),
+Status per 16 Des 2026: v1.0.6 (audit round 10 fix). Jalur
+v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.6 adalah fix audit
+round 5–10 (ownership provenance/join/temp/boundary discipline),
 test-first, tanpa fitur baru — fondasi dibuktikan dulu, fitur
 1.x parkir.
 
@@ -220,14 +220,15 @@ itu pekerjaan setelahnya.
   adversarial internal (for+push borrower, block-fn move) lolos.
   Detail: BUILD-REPORT §22. Berikutnya 1.x: RC, maps, package
   manager, LSP, LLVM, arc JSON/HTTP — semua menunggu keputusan zyel.
-- **v1.0.1–v1.0.5 — Audit round 5–9 fix.** ✅ 13–15 Des 2026
-  (194 tes di v1.0.5). Lima audit independen berturut-turut
+- **v1.0.1–v1.0.6 — Audit round 5–10 fix.** ✅ 13–16 Des 2026
+  (201 tes di v1.0.6). Enam audit independen berturut-turut
   REJECT di ownership boundary; setiap fix test-first, prinsip
-  umum di v1.0.5: nilai yang menyeberangi boundary tanpa
-  provenance owned-fresh terbukti di semua jalur di-deep-clone
+  umum: nilai yang menyeberangi boundary tanpa provenance
+  owned-fresh terbukti di semua jalur — termasuk elemen
+  borrowed yang terkandung di container/call/push — di-deep-clone
   (diumumkan) atau declared-leak yang benar-benar dihormati
   (free temp dicabut + drop lokal ditekan). Detail:
-  BUILD-REPORT §23–§27.
+  BUILD-REPORT §23–§28.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

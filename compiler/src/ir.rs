@@ -162,6 +162,9 @@ pub enum IrInstr {
     /// result was stored elsewhere, so this variable must not free
     /// the array at its drop.
     NullSlot { slot: usize },
+    /// Null `slot` only if it holds the same pointer as
+    /// `other` (audit SA10-5 conditional alias transfer).
+    NullSlotIf { slot: usize, other: usize },
     /// `if cond { then } else { else }`. An empty `else_body` means
     /// there was no `else`.
     If {
@@ -653,6 +656,17 @@ impl Lower {
                     .get(name)
                     .expect("borrow analysis only nulls declared variables");
                 out.push(IrInstr::NullSlot { slot });
+            }
+            HirStmt::MoveNullIf { name, holder } => {
+                let slot = *self
+                    .env
+                    .get(name)
+                    .expect("borrow analysis only nulls declared variables");
+                let other = *self
+                    .env
+                    .get(holder)
+                    .expect("borrow analysis only nulls declared variables");
+                out.push(IrInstr::NullSlotIf { slot, other });
             }
         }
         // Owned temporaries created by this statement die with it.

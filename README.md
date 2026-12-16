@@ -1,4 +1,4 @@
-# Grass v1.0.5 — Memory safe. Developer sane. Touch grass.
+# Grass v1.0.6 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -104,7 +104,7 @@ fn main() {
 ```
 
 v1.0.0 is the stability promise: the grammar above is frozen,
-what exists is tested (194 automated tests), and known limits are
+what exists is tested (201 automated tests), and known limits are
 leaks, stated below — never hidden unsoundness. `examples/sieve.grass`
 is a whole program in the language. 1.x candidates: RC fallback,
 maps, package manager, LSP, LLVM backend, JSON/HTTP arc.
@@ -184,21 +184,26 @@ remainder by zero traps at runtime, integer overflow wraps
 silently, nested array elements are not freed yet (only the outer block;
 borrowed-element safety depends on this), and a value whose
 provenance is not proven owned-fresh on all paths — borrowed
-from a fresh temporary, exactly aliasing a dropping local, or
-contained in a container/call/push result — whose type is not
+from a fresh temporary, exactly aliasing a dropping local, a
+borrowed element contained in a container/call/push/index-assign
+result (`[a[0]]`, `wrap(a[0])`, `push(a, v)`), or a recursive
+result that may be an element of a fresh argument — whose type is not
 proven concrete leaks instead of dangling: declared as a
 `declared-leak` decision and honoured (the container really
 leaks, temporary frees are stripped, and local drops that
 would free the leaked value are suppressed; audit
-SEC7-4/SA8-2/SA9-3). Where such a value's type is proven (by
-the value, its elements, or the assignment target), the
+SEC7-4/SA8-2/SA9-3/SEC10-1). Where such a value's type is proven (by
+the value, its elements, or the assignment target — never by an
+unrelated call argument, audit SA10-1), the
 compiler deep-copies it at the ownership boundary instead —
 return, store, call argument, index-assign, push value, and
 container element are all boundaries, with no shape
 exceptions; when that copy changes observable aliasing
 (writes through the copy do not alias the original) it is
 announced as a `boundary-clone` decision, never silent
-(audit SA8-4/SEC9-5, round 9). A recursive function whose result may
+(audit SA8-4/SEC9-5, rounds 9-10; direct borrowing such as
+`row := m[0]` still aliases truthfully, containment clones).
+A recursive function whose result may
 alias several parameters may leak an untaken fresh argument;
 that limit is stated here rather than cloned around, because
 cloning would break move semantics. Type and
@@ -398,7 +403,7 @@ grass/
 ./scripts/test.sh
 ```
 
-194 automated tests (173 Rust + 21 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
+201 automated tests (180 Rust + 21 Go), run by that script (which builds the release `grassc` first, so no Go test silently skips):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -438,12 +443,14 @@ grass/
   maybe-moved in a branch, declared-in-branch used after, moving
   twice into one literal, index-assigning a moved array, numbers
   still copying), audit-round regressions written test-first
-  (rounds 6-9: provenance/join/temp discipline, stored push over
+  (rounds 6-10: provenance/join/temp discipline, stored push over
   fresh bases, declared leaks honoured, silent-leak shapes under
   a memory cap, decision reporting, boundary risk markers
-  propagated through containers/calls/push/index), deterministic
+  propagated through containers/calls/push/index, contained
+  borrowed elements, mention-only markers, borrowing-position
+  temporaries), deterministic
   fuzzing (6,000 cases, compiler must never panic), property
-  ownership sentinels (17 shapes), golden diagnostics, a `while`
+  ownership sentinels (23 shapes), golden diagnostics, a `while`
   condition
   that is itself an
   `if` value
@@ -465,6 +472,6 @@ grass/
 
 The suite exists because the v0.1 audit found real bugs (F1, F2, F3,
 F5, I1) by reading code — each now has regression tests, so they cannot
-come back silently. See `BUILD-REPORT.md` §8–§27 for the audit
-follow-up and the v0.2–v1.0.5 build records, including the
-round 4–9 ownership audits (each REJECT fixed test-first).
+come back silently. See `BUILD-REPORT.md` §8–§28 for the audit
+follow-up and the v0.2–v1.0.6 build records, including the
+round 4–10 ownership audits (each REJECT fixed test-first).

@@ -45,7 +45,7 @@
 //! Human confirmation never replaces the safety proof: every
 //! strategy on offer is memory-safe; they differ only in cost.
 //!
-//! Invariants (audit rounds 7-9): (1) a join never narrows — a
+//! Invariants (audit rounds 7-10): (1) a join never narrows — a
 //! fact proven on one path only (exact parameter alias, ownership)
 //! is widened at the merge, never unioned into a proof; (2) a fresh
 //! temporary is never freed while a holder lives — the holder gets
@@ -57,13 +57,17 @@
 //! ownership boundary that changes observable aliasing is
 //! announced as a `boundary-clone` decision (audit SA8-4/SEC9-5);
 //! (5) any value crossing a boundary (return, store, call
-//! argument, index-assign, push value, container element) whose
-//! provenance is not proven owned-fresh on all paths — tracked
-//! as a risk marker in its provenance, propagated through
-//! containers, calls, push and index — is deep-cloned when its
-//! type is proven (by the value, its elements, or the target),
-//! or declared-leaked and honoured when it is not. No shape
-//! exceptions (audit round 9).
+//! argument, index-assign, push value/base, container element)
+//! whose provenance is not proven owned-fresh on all paths —
+//! tracked as a risk marker in its provenance, propagated
+//! through containers, calls, push and index; a contained
+//! borrowed element mints a borrow marker naming its source, so
+//! containment can never launder provenance to Fresh — is
+//! deep-cloned when its type is proven (by the value, its
+//! elements, or the target, never by an unrelated argument), or
+//! declared-leaked and honoured when it is not. Markers attach
+//! to containment, not mention. No shape exceptions (audit
+//! rounds 9-10).
 //!
 //! Honest limits (leaks, never unsoundness — audit round 4 found a
 //! use-after-free in the first version of this pass, fixed in
@@ -218,6 +222,16 @@ fn set_ty(value: &mut HirExpr, ty: IrType) {
 /// (`\0risk:<name>`). Markers propagate through containers,
 /// calls, push and index so no boundary shape loses them.
 const RISK_PREFIX: &str = "\u{0}risk:";
+
+/// Marker for a borrowed value contained in another value
+/// (audit SEC10-1/2): `a[0]` inside `[a[0]]` / `wrap(a[0])` /
+/// `push([], a[0])` / `c[0] = a[0]`. Direct borrowing aliases
+/// truthfully and is tracked by borrower sources; containment
+/// laundered provenance to Fresh and the owner (a caller
+/// temporary) was freed under the holder. The marker names the
+/// borrowed-from source so boundaries clone or declared-leak
+/// honoured, and the summary stays Borrowed, never Fresh.
+const BORROW_PREFIX: &str = "\u{0}borrow:";
 
 fn risk_marker(name: &str) -> String {
     format!("{RISK_PREFIX}{name}")
@@ -448,6 +462,12 @@ enum RetProv {
     /// Borrowed from inside an argument (an element): the caller
     /// must not free it.
     Borrowed,
+    /// A fresh outer block containing borrowed elements
+    /// (`[a[0]]`, `push(a, v)` returned): the caller clones or
+    /// declared-leaks like Borrowed, but may free the outer
+    /// block after cloning (audit SEC10-1; without this the
+    /// callee's container leaked per call).
+    FreshBorrowed,
     /// May be exactly one of these parameters, returned directly.
     AliasParams(Vec<usize>),
     /// May alias any parameter, or be borrowed: the conservative
@@ -462,6 +482,8 @@ fn join_ret(a: RetProv, b: RetProv) -> RetProv {
         (Fresh, x) | (x, Fresh) => x,
         (AliasAny, _) | (_, AliasAny) => AliasAny,
         (Borrowed, Borrowed) => Borrowed,
+        (FreshBorrowed, FreshBorrowed) => FreshBorrowed,
+        (Borrowed, FreshBorrowed) | (FreshBorrowed, Borrowed) => Borrowed,
         (AliasParams(mut xs), AliasParams(ys)) => {
             for y in ys {
                 if !xs.contains(&y) {
@@ -471,6 +493,7 @@ fn join_ret(a: RetProv, b: RetProv) -> RetProv {
             AliasParams(xs)
         }
         (Borrowed, AliasParams(_)) | (AliasParams(_), Borrowed) => AliasAny,
+        (FreshBorrowed, AliasParams(_)) | (AliasParams(_), FreshBorrowed) => AliasAny,
     }
 }
 
@@ -767,6 +790,91 @@ fn collect_vars_uncloned(expr: &HirExpr, out: &mut Vec<String>) {
     }
 }
 
+/// Variables whose arrays are contained in this value (audit
+/// SA10-4): container elements, push base/value, consumed or
+/// returned call arguments, `if` branches. A variable merely
+/// mentioned — `len(e)`, `e[0]` as an int, an `if` condition —
+/// contributes no risk marker: nothing of it is held.
+fn collect_contained_vars(
+    expr: &HirExpr,
+    summaries: &HashMap<String, Summary>,
+    out: &mut Vec<String>,
+) {
+    match expr {
+        HirExpr::Clone(_) | HirExpr::CloneFree(_) | HirExpr::CloneChain { .. } => {}
+        HirExpr::Var { name, .. } => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        HirExpr::OwnedTemp(inner) => collect_contained_vars(inner, summaries, out),
+        HirExpr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                collect_contained_vars(elem, summaries, out);
+            }
+        }
+        HirExpr::Push { array, value, .. } => {
+            collect_contained_vars(array, summaries, out);
+            collect_contained_vars(value, summaries, out);
+        }
+        HirExpr::Call { name, args, .. } => {
+            let summary = summaries.get(name);
+            for (i, arg) in args.iter().enumerate() {
+                let usage = summary
+                    .and_then(|s| s.usage.get(i).copied())
+                    .unwrap_or(Usage::Borrow);
+                if usage != Usage::Borrow {
+                    collect_contained_vars(arg, summaries, out);
+                }
+            }
+        }
+        HirExpr::If { then_expr, else_expr, .. } => {
+            collect_contained_vars(then_expr, summaries, out);
+            collect_contained_vars(else_expr, summaries, out);
+        }
+        _ => {}
+    }
+}
+
+/// Variables this value may alias, for boundary-clone
+/// announcement (audit SEC9-5/SA10-4): like contained vars,
+/// plus borrowed call arguments and index bases whose element
+/// the result may be (`first(m)`, `[m[0]][0]`). Number/bool
+/// arguments and `len`/condition mentions alias nothing.
+fn collect_aliasing_vars(expr: &HirExpr, out: &mut Vec<String>) {
+    match expr {
+        HirExpr::Clone(_) | HirExpr::CloneFree(_) | HirExpr::CloneChain { .. } => {}
+        HirExpr::Var { name, .. } => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        HirExpr::OwnedTemp(inner) => collect_aliasing_vars(inner, out),
+        HirExpr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                collect_aliasing_vars(elem, out);
+            }
+        }
+        HirExpr::Push { array, value, .. } => {
+            collect_aliasing_vars(array, out);
+            collect_aliasing_vars(value, out);
+        }
+        HirExpr::Call { args, .. } => {
+            for arg in args {
+                if matches!(arg.ty(), IrType::Array(_) | IrType::Unknown) {
+                    collect_aliasing_vars(arg, out);
+                }
+            }
+        }
+        HirExpr::If { then_expr, else_expr, .. } => {
+            collect_aliasing_vars(then_expr, out);
+            collect_aliasing_vars(else_expr, out);
+        }
+        HirExpr::Index { array, .. } => collect_aliasing_vars(array, out),
+        _ => {}
+    }
+}
+
 /// How undecided trade-offs are handled (v0.7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -816,6 +924,34 @@ pub struct Decision {
     pub source: String,
 }
 
+/// A slot to null after the current statement because a
+/// consumed result aliased the variable. `IfAlias` nulls only
+/// when the holder actually holds the variable's array
+/// (audit SA10-5 fresh-vs-`id(x)` branch).
+#[derive(Debug, Clone, PartialEq)]
+enum PendingNull {
+    Always(String),
+    IfAlias { name: String, holder: String },
+}
+
+impl PendingNull {
+    fn name(&self) -> &str {
+        match self {
+            PendingNull::Always(name) => name,
+            PendingNull::IfAlias { name, .. } => name,
+        }
+    }
+    fn stmt(&self) -> HirStmt {
+        match self {
+            PendingNull::Always(name) => HirStmt::MoveNull { name: name.clone() },
+            PendingNull::IfAlias { name, holder } => HirStmt::MoveNullIf {
+                name: name.clone(),
+                holder: holder.clone(),
+            },
+        }
+    }
+}
+
 struct Analyzer<'a> {
     file: &'a str,
     summaries: HashMap<String, Summary>,
@@ -826,7 +962,7 @@ struct Analyzer<'a> {
     collect: bool,
     /// Variables whose slot must be nulled after the current
     /// statement because a call result aliasing them was consumed.
-    pending_nulls: Vec<String>,
+    pending_nulls: Vec<PendingNull>,
     /// Inside a function body: how each parameter has been used so
     /// far. `None` in `main`.
     usage: Option<HashMap<String, Usage>>,
@@ -921,13 +1057,18 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Risk markers crossing with this value: from its
-    /// provenance, from variables it mentions, and from a local
-    /// alias result that was not transferred by a move
-    /// (`[id(x)]` — x's drop would free the element, SA9-3).
+    /// provenance and from variables contained in it (audit
+    /// SA10-4: mere mentions — `len(e)`, an `if` condition, an
+    /// int element — carry no marker), plus a local alias result
+    /// that was not transferred by a move (`[id(x)]` — x's drop
+    /// would free the element, SA9-3).
     fn value_risks(&self, value: &HirExpr, prov: &Prov, state: &State, alias_escape: bool) -> Vec<String> {
+        if matches!(value.ty(), IrType::Int | IrType::Str | IrType::Bool) {
+            return Vec::new();
+        }
         let mut risks = prov_risks(prov);
         let mut vars = Vec::new();
-        collect_vars_uncloned(value, &mut vars);
+        collect_contained_vars(value, &self.summaries, &mut vars);
         for var in &vars {
             if let Some(st) = state.get(var) {
                 merge_risks(&mut risks, st.risky_from.clone());
@@ -939,11 +1080,32 @@ impl<'a> Analyzer<'a> {
         }
         if alias_escape {
             if let Prov::AliasVars(aliased) = prov {
-            for var in aliased {
-                if !self.params.contains(var) && !moved_in(value, var) {
-                    merge_risks(&mut risks, vec![risk_marker(var)]);
+                for var in aliased {
+                    if !self.params.contains(var) && !moved_in(value, var) {
+                        merge_risks(&mut risks, vec![risk_marker(var)]);
+                    }
                 }
             }
+        }
+        risks
+    }
+
+    /// Risks of containing this value inside another (container
+    /// element, consumed argument, push value, index-assign
+    /// value): a plain borrowed element (`a[0]`, `first([[x]])`,
+    /// a for element, an exact-alias local) mints a borrow
+    /// marker naming its source, so containment can never
+    /// launder provenance to Fresh (audit SEC10-1/2). Direct
+    /// borrowing stays unmarked and aliases truthfully.
+    fn containment_risks(&self, value: &HirExpr, prov: &Prov, state: &State) -> Vec<String> {
+        let mut risks = self.value_risks(value, prov, state, true);
+        if !matches!(value.ty(), IrType::Int | IrType::Str | IrType::Bool) {
+            if let Prov::Borrowed(sources) = prov {
+                for source in sources {
+                    if !is_risk(source) {
+                        merge_risks(&mut risks, vec![format!("{BORROW_PREFIX}{source}")]);
+                    }
+                }
             }
         }
         risks
@@ -951,14 +1113,75 @@ impl<'a> Analyzer<'a> {
 
     /// Honour a declared leak: suppress the drop (and pending
     /// null) of every local whose freeing would dangle the
-    /// leaked value (audit SA9-3).
+    /// leaked value (audit SA9-3), following borrow markers
+    /// through the named variable's own sources (SEC10-2 exact
+    /// alias: `b := first([x]); return [b]` must not drop `x`).
     fn suppress_risk_drops(&mut self, risks: &[String], state: &mut State) {
+        let mut names: Vec<String> = Vec::new();
         for risk in risks {
-            if let Some(name) = risk.strip_prefix(RISK_PREFIX) {
-                self.pending_nulls.retain(|n| n != name);
-                if let Some(v) = state.get_mut(name) {
-                    if v.own == Own::Owned {
-                        v.own = Own::Ambiguous;
+            if let Some(name) = risk
+                .strip_prefix(RISK_PREFIX)
+                .or_else(|| risk.strip_prefix(BORROW_PREFIX))
+            {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        let mut i = 0;
+        while i < names.len() {
+            let name = names[i].clone();
+            i += 1;
+            if let Some(v) = state.get(&name) {
+                for source in v.borrowed_from.clone() {
+                    if !is_risk(&source) && !names.contains(&source) {
+                        names.push(source);
+                    }
+                }
+            }
+            self.pending_nulls.retain(|n| n.name() != name);
+            if let Some(v) = state.get_mut(&name) {
+                if v.own == Own::Owned {
+                    v.own = Own::Ambiguous;
+                }
+            }
+        }
+    }
+
+    /// Declare a leak and honour it: strip enclosing for
+    /// containers when a fresh temporary is involved, suppress
+    /// risky local drops, and — when the value escapes to an
+    /// unknown owner (index-assign into a borrowed container, a
+    /// consumed argument the callee stores outside its result)
+    /// — mark borrowed-from parameters consumed so the caller
+    /// moves the argument instead of freeing a temporary under
+    /// the holder (audit SEC10-1/2).
+    fn honour_declared_leak(&mut self, risks: &[String], state: &mut State, escape_unknown: bool) {
+        let temp_involved = risks.iter().any(|r| {
+            r == FRESH_TEMP
+                || r.strip_prefix(BORROW_PREFIX)
+                    .or_else(|| r.strip_prefix(RISK_PREFIX))
+                    .and_then(|name| state.get(name))
+                    .map(|st| {
+                        st.borrowed_from.iter().any(|s| s == FRESH_TEMP)
+                            || st.risky_from.iter().any(|s| s == FRESH_TEMP)
+                    })
+                    .unwrap_or(false)
+        });
+        if temp_involved {
+            self.declared_leak_temp();
+        } else {
+            self.declared_leak();
+        }
+        self.suppress_risk_drops(risks, state);
+        if escape_unknown {
+            for risk in risks {
+                if let Some(name) = risk.strip_prefix(BORROW_PREFIX) {
+                    if self.params.iter().any(|p| p == name) {
+                        if let Some(usage) = &mut self.usage {
+                            let entry = usage.entry(name.to_string()).or_insert(Usage::Borrow);
+                            *entry = join_usage(*entry, Usage::Consumed);
+                        }
                     }
                 }
             }
@@ -1013,16 +1236,15 @@ impl<'a> Analyzer<'a> {
                         }
                         found.unwrap_or(ty)
                     }
-                    Some(RetProv::Borrowed) => {
-                        for arg in args {
-                            if let IrType::Array(elem) = self.effective_ty(arg, state) {
-                                if concrete_array(&elem) {
-                                    return *elem;
-                                }
-                            }
-                        }
-                        ty
-                    }
+                    // Audit SA10-1: a borrowed result's type is
+                    // never proven from an argument — the summary
+                    // does not record which argument (or depth)
+                    // it borrows from, and an unrelated concrete
+                    // argument cloned a non-pointer. Only the
+                    // HIR type or a target proves it. (AliasParams
+                    // above is sound: the result type unifies the
+                    // aliased parameters.)
+                    Some(RetProv::Borrowed | RetProv::FreshBorrowed) => ty,
                     _ => ty,
                 }
             }
@@ -1067,7 +1289,7 @@ impl<'a> Analyzer<'a> {
     /// could observe the difference.
     fn boundary_clone(&mut self, value: &HirExpr) {
         let mut vars = Vec::new();
-        collect_vars_uncloned(value, &mut vars);
+        collect_aliasing_vars(value, &mut vars);
         if !vars.is_empty() {
             self.decision_at("boundary-clone", "clone", value);
         }
@@ -1123,12 +1345,21 @@ impl<'a> Analyzer<'a> {
     /// parameter usage recorded inside a function). A direct `Var`
     /// was already moved by the read itself (`mv` flag); here it
     /// only records parameter usage.
-    fn consume_prov(&mut self, prov: &Prov, state: &mut State, target: &str) {
+    fn consume_prov(
+        &mut self,
+        prov: &Prov,
+        state: &mut State,
+        target: &str,
+        holder: Option<&str>,
+        record_param_usage: bool,
+    ) {
         match prov {
             Prov::Var(name) => {
-                if let Some(usage) = &mut self.usage {
+                if record_param_usage {
+                    if let Some(usage) = &mut self.usage {
                     let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
-                    *entry = join_usage(*entry, Usage::Consumed);
+                        *entry = join_usage(*entry, Usage::Consumed);
+                    }
                 }
             }
             Prov::AliasVars(vars) => {
@@ -1144,12 +1375,29 @@ impl<'a> Analyzer<'a> {
                         v.moved = MoveState::Moved;
                         v.moved_to = Some(target.to_string());
                     }
-                    if let Some(usage) = &mut self.usage {
-                        let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
-                        *entry = join_usage(*entry, Usage::Consumed);
+                    if record_param_usage {
+                        if let Some(usage) = &mut self.usage {
+                            let entry = usage.entry(name.clone()).or_insert(Usage::Borrow);
+                            *entry = join_usage(*entry, Usage::Consumed);
+                        }
                     }
-                    if !self.pending_nulls.contains(name) {
-                        self.pending_nulls.push(name.clone());
+                    let pending = match holder {
+                        Some(holder) if holder != name => PendingNull::IfAlias {
+                            name: name.clone(),
+                            holder: holder.to_string(),
+                        },
+                        _ => PendingNull::Always(name.clone()),
+                    };
+                    if !self.pending_nulls.iter().any(|n| n.name() == name) {
+                        self.pending_nulls.push(pending);
+                    } else if pending == PendingNull::Always(name.clone()) {
+                        // An unconditional consumption inside the
+                        // statement upgrades a conditional one.
+                        for n in &mut self.pending_nulls {
+                            if n.name() == name {
+                                *n = pending.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -1464,31 +1712,34 @@ impl<'a> Analyzer<'a> {
                 // Effective result type through arguments whose
                 // proven type beats the frozen call type
                 // (`first([e])` proves through `e`, SEC9-2).
+                // Audit SA10-1: borrowed-result type proof comes
+                // only from the HIR type, never from an argument
+                // (unrelated-argument proof cloned a non-pointer).
+                // AliasParams proof is sound: the result type
+                // unifies the aliased parameters, and disagreeing
+                // concrete arguments prove nothing.
                 let eff_ty = {
                     let mut found = ty.clone();
-                    match &summary.ret {
-                        RetProv::Borrowed => {
-                            for arg in args {
-                                if let IrType::Array(elem) = self.effective_ty(arg, state) {
-                                    if concrete_array(&elem) {
-                                        found = *elem;
-                                        break;
+                    if let RetProv::AliasParams(idxs) = &summary.ret {
+                        let mut proof: Option<IrType> = None;
+                        let mut disagrees = false;
+                        for i in idxs {
+                            if let Some(arg) = args.get(*i) {
+                                let arg_ty = self.effective_ty(arg, state);
+                                if concrete_array(&arg_ty) {
+                                    match &proof {
+                                        None => proof = Some(arg_ty),
+                                        Some(prev) if *prev != arg_ty => disagrees = true,
+                                        _ => {}
                                     }
                                 }
                             }
                         }
-                        RetProv::AliasParams(idxs) => {
-                            for i in idxs {
-                                if let Some(arg) = args.get(*i) {
-                                    let arg_ty = self.effective_ty(arg, state);
-                                    if concrete_array(&arg_ty) {
-                                        found = arg_ty;
-                                        break;
-                                    }
-                                }
+                        if !disagrees {
+                            if let Some(proof) = proof {
+                                found = proof;
                             }
                         }
-                        _ => {}
                     }
                     found
                 };
@@ -1497,7 +1748,7 @@ impl<'a> Analyzer<'a> {
                 // position too (`first(first(push(...)))` was
                 // silent and dangling).
                 let clone_result = concrete_array(&eff_ty)
-                    && ((matches!(summary.ret, RetProv::Borrowed)
+                    && ((matches!(summary.ret, RetProv::Borrowed | RetProv::FreshBorrowed)
                         && matches!(
                             pos,
                             Pos::Owning
@@ -1524,7 +1775,7 @@ impl<'a> Analyzer<'a> {
                         // container consciously instead.
                         Usage::Borrow
                             if pos != Pos::Borrowing
-                                && matches!(summary.ret, RetProv::Borrowed | RetProv::AliasAny) =>
+                                && matches!(summary.ret, RetProv::Borrowed | RetProv::FreshBorrowed | RetProv::AliasAny) =>
                         {
                             Pos::BorrowedResultArg
                         }
@@ -1561,7 +1812,7 @@ impl<'a> Analyzer<'a> {
                                 | Pos::ForArray
                         )
                     {
-                        let risks = self.value_risks(&arg, &prov, state, true);
+                        let risks = self.containment_risks(&arg, &prov, state);
                         if !risks.is_empty() {
                             let eff_ty = self.effective_ty(&arg, state);
                             if concrete_array(&eff_ty) {
@@ -1574,19 +1825,19 @@ impl<'a> Analyzer<'a> {
                                 };
                                 prov = Prov::Fresh;
                             } else {
-                                if risks.iter().any(|r| r == FRESH_TEMP) {
-                                    self.declared_leak_temp();
-                                } else {
-                                    self.declared_leak();
-                                }
-                                self.suppress_risk_drops(&risks, state);
+                                // A consumed argument stored outside
+                                // the result escapes to an unknown
+                                // owner: borrowed-from parameters
+                                // are consumed too (SEC10-2).
+                                let escape_unknown = summary.ret == RetProv::NonArray;
+                                self.honour_declared_leak(&risks, state, escape_unknown);
                                 arg = strip_owned_temps(arg);
                                 prov = Prov::Borrowed(risks);
                             }
                         }
                     }
                     if arg_pos == Pos::Owning {
-                        self.consume_prov(&prov, state, &format!("function '{}'", name));
+                        self.consume_prov(&prov, state, &format!("function '{}'", name), None, true);
                     }
                     rewritten_args.push(arg);
                     arg_provs.push(prov);
@@ -1627,6 +1878,26 @@ impl<'a> Analyzer<'a> {
                                 collect_vars(arg, &mut sources);
                             }
                             merge_risks(&mut sources, arg_risks.clone());
+                            if sources.is_empty() {
+                                sources.push(FRESH_TEMP.to_string());
+                            }
+                            Prov::Borrowed(sources)
+                        }
+                        RetProv::FreshBorrowed => {
+                            // Fresh outer, borrowed inner: markers
+                            // name the borrowed-from arguments so
+                            // the next boundary clones or declares.
+                            let mut sources = arg_risks.clone();
+                            let mut vars = Vec::new();
+                            for arg in &rewritten_args {
+                                collect_aliasing_vars(arg, &mut vars);
+                            }
+                            for var in vars {
+                                merge_risks(
+                                    &mut sources,
+                                    vec![format!("{BORROW_PREFIX}{var}")],
+                                );
+                            }
                             if sources.is_empty() {
                                 sources.push(FRESH_TEMP.to_string());
                             }
@@ -1681,6 +1952,45 @@ impl<'a> Analyzer<'a> {
                             }
                         }
                     };
+                    // Audit SEC10-2: a recursive (AliasAny) result
+                    // may be an element of a fresh argument
+                    // container (`rfirst([[x]], 2)`): claiming
+                    // Fresh laundered the contained borrowed
+                    // element and the caller temporary died.
+                    // Widen to Borrowed with borrow markers for
+                    // variables contained in fresh/borrowed
+                    // arguments. A plain variable argument keeps
+                    // AliasVars move semantics (`grow(m, 0)`).
+                    let base_prov = if summary.ret == RetProv::AliasAny
+                        && matches!(base_prov, Prov::Fresh | Prov::AliasVars(_))
+                    {
+                        let mut markers: Vec<String> = Vec::new();
+                        for (arg, arg_prov) in rewritten_args.iter().zip(&arg_provs) {
+                            if matches!(arg_prov, Prov::Fresh | Prov::Borrowed(_)) {
+                                let mut vars = Vec::new();
+                                collect_contained_vars(arg, &self.summaries, &mut vars);
+                                for var in vars {
+                                    merge_risks(
+                                        &mut markers,
+                                        vec![format!("{BORROW_PREFIX}{var}")],
+                                    );
+                                }
+                            }
+                        }
+                        if markers.is_empty() {
+                            base_prov
+                        } else {
+                            let mut sources = match base_prov {
+                                Prov::AliasVars(vars) => vars,
+                                _ => Vec::new(),
+                            };
+                            merge_risks(&mut sources, markers);
+                            merge_risks(&mut sources, arg_risks.clone());
+                            Prov::Borrowed(sources)
+                        }
+                    } else {
+                        base_prov
+                    };
                     // Alias results carrying risk markers widen
                     // to Borrowed: the marker must reach the next
                     // boundary (audit SA9-2 `id(b)` in a container).
@@ -1718,14 +2028,18 @@ impl<'a> Analyzer<'a> {
                     self.span = (*line, *column);
                     self.boundary_clone(&call);
                     self.span = saved;
-                    (clone_expr(call), Prov::Fresh)
+                    if summary.ret == RetProv::FreshBorrowed {
+                        (clone_free_expr(call), Prov::Fresh)
+                    } else {
+                        (clone_expr(call), Prov::Fresh)
+                    }
                 } else {
                     // Unproven type where a clone would have run:
                     // the container/untaken argument leaks. Declare
                     // it at the call span; the leak is real because
                     // BorrowedResultArg/ReturnedArg arguments are
                     // not owned temporaries (SA8-2/SEC8-2).
-                    let would_clone = (matches!(summary.ret, RetProv::Borrowed)
+                    let would_clone = (matches!(summary.ret, RetProv::Borrowed | RetProv::FreshBorrowed)
                         && matches!(
                             pos,
                             Pos::Owning
@@ -1783,8 +2097,8 @@ impl<'a> Analyzer<'a> {
                         // risky element is not proven fresh; the
                         // marker propagates to the next boundary
                         // (`[e]`, `[b]`, `[id(x)]`, `[[[x]][0]]`).
-                        merge_risks(&mut risks, self.value_risks(&elem, &prov, state, true));
-                        self.consume_prov(&prov, state, "an array element");
+                        merge_risks(&mut risks, self.containment_risks(&elem, &prov, state));
+                        self.consume_prov(&prov, state, "an array element", None, true);
                     }
                     rewritten.push(elem);
                 }
@@ -1963,27 +2277,73 @@ impl<'a> Analyzer<'a> {
                     Pos::Borrowing
                 };
                 let (array, array_prov) = self.expr(array, array_pos, state, target);
-                let (value, value_prov) = self.expr(value, Pos::Owning, state, target);
-                let mut risks = self.value_risks(&array, &array_prov, state, false);
-                merge_risks(&mut risks, self.value_risks(&value, &value_prov, state, true));
-                self.consume_prov(&value_prov, state, target);
-                let push = HirExpr::Push {
-                    array: Box::new(array),
-                    value: Box::new(value),
-                    ty: ty.clone(),
+                // Audit SEC10-3: a push result that is only
+                // borrowed dies with the statement, so its value
+                // borrows too — a fresh value is an owned
+                // temporary freed with it, not a nested leak
+                // (`len(push(wrap(e), [1]))`), and a variable
+                // value is not moved.
+                let value_pos = if matches!(pos, Pos::Borrowing | Pos::ReturnedBorrowed) {
+                    Pos::Borrowing
+                } else {
+                    Pos::Owning
                 };
-                // Stored push over a fresh/borrowed-temp base: the
-                // shallow copy points into temporaries that die at
-                // statement end; deep clone instead (SEC7-3 family).
-                let temp_involved = array_prov == Prov::Fresh
-                    || matches!(&array_prov, Prov::Borrowed(ss) if ss.iter().any(|s| is_risk(s)))
-                    || matches!(&value_prov, Prov::Borrowed(ss) if ss.iter().any(|s| is_risk(s)));
+                let (value, value_prov) = self.expr(value, value_pos, state, target);
                 // Audit SEC9-4: a flat push (`push([1], 2)`)
                 // contains no pointers into the base, so cloning
                 // it only leaked the source block. Clone only
                 // when elements may be arrays.
                 let flat = matches!(ty, IrType::Array(elem)
                     if !matches!(&**elem, IrType::Array(_) | IrType::Unknown));
+                let mut risks = self.value_risks(&array, &array_prov, state, false);
+                if !flat {
+                    // Audit SEC10-1: the shallow copy contains the
+                    // base's elements. A borrowed/parameter base
+                    // mints borrow markers so the result cannot
+                    // escape as Fresh while the caller's temporary
+                    // dies (`push(a, [9])` returned). A local owned
+                    // base is safe: its drop frees only the outer
+                    // block, elements leak alive (documented).
+                    match &array_prov {
+                        Prov::Borrowed(sources) => {
+                            for source in sources {
+                                if !is_risk(source) {
+                                    merge_risks(
+                                        &mut risks,
+                                        vec![format!("{BORROW_PREFIX}{source}")],
+                                    );
+                                }
+                            }
+                        }
+                        Prov::AliasVars(vars) => {
+                            for var in vars {
+                                if self.params.contains(var) {
+                                    merge_risks(
+                                        &mut risks,
+                                        vec![format!("{BORROW_PREFIX}{var}")],
+                                    );
+                                } else if !moved_in(&array, var) {
+                                    merge_risks(&mut risks, vec![risk_marker(var)]);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                merge_risks(&mut risks, self.containment_risks(&value, &value_prov, state));
+                if value_pos == Pos::Owning {
+                    self.consume_prov(&value_prov, state, target, None, true);
+                }
+                let push = HirExpr::Push {
+                    array: Box::new(array),
+                    value: Box::new(value),
+                    ty: ty.clone(),
+                };
+                // Stored push over a fresh/borrowed base or with a
+                // borrowed value: the shallow copy points into
+                // blocks that may die at statement end; deep clone
+                // instead (SEC7-3/SEC10-1 family).
+                let temp_involved = array_prov == Prov::Fresh || !risks.is_empty();
                 // Audit SA8-1/SEC9-1: every stored position gets
                 // the same gate, including BorrowedResultArg
                 // (`first(push([[x]], [x]))`) and
@@ -2010,8 +2370,7 @@ impl<'a> Analyzer<'a> {
                         // risky local drops (SA8-2/SA9-3). The
                         // marker propagates: the result is not
                         // proven fresh.
-                        self.declared_leak_temp();
-                        self.suppress_risk_drops(&risks, state);
+                        self.honour_declared_leak(&risks, state, false);
                         merge_risks(&mut risks, vec![FRESH_TEMP.to_string()]);
                         (strip_owned_temps(push), Prov::Borrowed(risks))
                     }
@@ -2028,7 +2387,38 @@ impl<'a> Analyzer<'a> {
         // A fresh array in a borrowing position is an owned
         // temporary: nobody else will free it, so lowering frees it
         // at the end of the enclosing statement.
-        if matches!(pos, Pos::Borrowing | Pos::ForArray) && prov == Prov::Fresh {
+        // Audit SEC10-3: an ownerless fresh outer block whose
+        // provenance is Borrowed only because it contains a
+        // borrowed element (`len(wrap(b))`, `len(push([], b))`,
+        // `print([wrap(e)])`) is the same temporary — freeing
+        // the outer block after the statement cannot dangle the
+        // inner element, whose owner outlives the statement.
+        // AliasAny/Borrowed call results are not ownerless:
+        // they may BE the borrowed element (SA10-2).
+        fn ownerless_outer(expr: &HirExpr, summaries: &HashMap<String, Summary>) -> bool {
+            match expr {
+                HirExpr::ArrayLit { .. }
+                | HirExpr::Push { .. }
+                | HirExpr::Clone(_)
+                | HirExpr::CloneFree(_)
+                | HirExpr::CloneChain { .. } => true,
+                HirExpr::Call { name, .. } => summaries
+                    .get(name)
+                    .map(|summary| matches!(summary.ret, RetProv::Fresh | RetProv::FreshBorrowed))
+                    .unwrap_or(false),
+                HirExpr::If { then_expr, else_expr, .. } => {
+                    ownerless_outer(then_expr, summaries)
+                        && ownerless_outer(else_expr, summaries)
+                }
+                HirExpr::OwnedTemp(inner) => ownerless_outer(inner, summaries),
+                _ => false,
+            }
+        }
+        if (matches!(pos, Pos::Borrowing | Pos::ForArray) && prov == Prov::Fresh)
+            || (matches!(pos, Pos::Borrowing | Pos::ReturnedBorrowed | Pos::ForArray)
+                && matches!(prov, Prov::Borrowed(_))
+                && ownerless_outer(&rewritten, &self.summaries))
+        {
             (HirExpr::OwnedTemp(Box::new(rewritten)), prov)
         } else {
             (rewritten, prov)
@@ -2139,7 +2529,7 @@ impl<'a> Analyzer<'a> {
         if let Prov::AliasVars(vars) = prov {
             for name in vars {
                 if !self.params.contains(name) {
-                    self.pending_nulls.retain(|n| n != name);
+                    self.pending_nulls.retain(|n| n.name() != name);
                     if let Some(v) = state.get_mut(name) {
                         if v.own == Own::Owned {
                             v.moved = MoveState::Live;
@@ -2164,14 +2554,19 @@ impl<'a> Analyzer<'a> {
         prov: Prov,
         state: &mut State,
         target_ty: Option<IrType>,
-        alias_escape: bool,
+        containment: bool,
+        escape_unknown: bool,
     ) -> (HirExpr, Prov) {
         // Audit SEC8-2: a NonArray result cannot leak an array
         // container; never declare a leak for it.
         if prov == Prov::NonArray {
             return (value, prov);
         }
-        let risks = self.value_risks(&value, &prov, state, alias_escape);
+        let risks = if containment {
+            self.containment_risks(&value, &prov, state)
+        } else {
+            self.value_risks(&value, &prov, state, false)
+        };
         if risks.is_empty() {
             return (value, prov);
         }
@@ -2193,13 +2588,22 @@ impl<'a> Analyzer<'a> {
             self.boundary_clone(&value);
             let mut value = value;
             set_ty(&mut value, ty);
-            // Free the source outer block when it is ownerless
-            // (container/push result, or a call result carrying
-            // only risk markers); a variable or borrowed element
-            // block is owned elsewhere (SEC9-4).
+            // Free the source outer block only when it is
+            // ownerless fresh: a container/push result, or a
+            // Fresh-summary call result (`wrap(e)`). An
+            // AliasAny/Borrowed call result may BE a borrowed
+            // element — freeing it after cloning segfaulted
+            // (audit SA10-2); all-risk provenance cannot tell
+            // the two apart, the summary can.
             let ownerless = matches!(value, HirExpr::ArrayLit { .. } | HirExpr::Push { .. })
-                || matches!(&prov, Prov::Borrowed(ss) if ss.iter().all(|x| is_risk(x))
-                    && matches!(value, HirExpr::Call { .. }));
+                || match &value {
+                    HirExpr::Call { name, .. } => self
+                        .summaries
+                        .get(name)
+                        .map(|summary| matches!(summary.ret, RetProv::Fresh | RetProv::FreshBorrowed))
+                        .unwrap_or(false),
+                    _ => false,
+                };
             if ownerless {
                 (clone_free_expr(value), Prov::Fresh)
             } else {
@@ -2209,12 +2613,7 @@ impl<'a> Analyzer<'a> {
             // Unproven type: declare the leak and honour it —
             // strip temporaries' frees, suppress risky local
             // drops, strip the enclosing for container's free.
-            if risks.iter().any(|r| r == FRESH_TEMP) {
-                self.declared_leak_temp();
-            } else {
-                self.declared_leak();
-            }
-            self.suppress_risk_drops(&risks, state);
+            self.honour_declared_leak(&risks, state, escape_unknown);
             if let HirExpr::Var { name, .. } = &value {
                 let name = name.clone();
                 if let Some(st) = state.get_mut(&name) {
@@ -2237,7 +2636,7 @@ impl<'a> Analyzer<'a> {
         prov: Prov,
         state: &mut State,
     ) -> (HirExpr, Prov) {
-        let (value, prov) = self.clone_at_boundary(value, prov, state, None, false);
+        let (value, prov) = self.clone_at_boundary(value, prov, state, None, false, false);
         if matches!(value, HirExpr::Clone(_) | HirExpr::CloneFree(_) | HirExpr::CloneChain { .. }) {
             return (value, prov);
         }
@@ -2397,18 +2796,29 @@ impl<'a> Analyzer<'a> {
                     && !Self::has_borrower(state, name);
                 let decisions_before = self.decisions.len();
                 let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
-                let (mut value, prov) = self.clone_at_boundary(value, prov, state, None, false);
+                let (mut value, prov) = self.clone_at_boundary(value, prov, state, None, false, false);
                 // Audit SA9-7: a declared leak inside the value
                 // expression counts for this variable too.
                 let leak_declared = self.decisions[decisions_before..]
                     .iter()
                     .any(|d| d.kind == "declared-leak");
-                self.consume_prov(&prov, state, &format!("'{}'", name));
-                // Self-redeclaration in a loop: a pending null for
-                // this name would null the new value (audit SA-3).
-                self.pending_nulls.retain(|n| n != name);
                 let (own, borrowed_from, exact_alias_of, risky_from) =
                     self.stored_state(&prov, state);
+                // Audit SEC10-3: storing an exact/ambiguous alias
+                // does not consume the parameter — escape sites
+                // (containment, return) record usage when the
+                // alias actually leaves. Marking it consumed here
+                // leaked every caller temporary (`len(wrap(b))`).
+                self.consume_prov(
+                    &prov,
+                    state,
+                    &format!("'{}'", name),
+                    Some(name),
+                    own == Own::Owned,
+                );
+                // Self-redeclaration in a loop: a pending null for
+                // this name would null the new value (audit SA-3).
+                self.pending_nulls.retain(|n| n.name() != name);
                 self.restore_ambiguous_locals(&prov, own, state);
                 if own == Own::Ambiguous {
                     // The branch read's move flag would null the
@@ -2453,7 +2863,7 @@ impl<'a> Analyzer<'a> {
                 let target_ty = state.get(name).map(|st| st.ty.clone());
                 let (value, prov) = self.expr(value, Pos::Owning, state, &format!("'{}'", name));
                 let (mut value, prov) =
-                    self.clone_at_boundary(value, prov, state, target_ty, false);
+                    self.clone_at_boundary(value, prov, state, target_ty, false, false);
                 let leak_declared = self.decisions[decisions_before..]
                     .iter()
                     .any(|d| d.kind == "declared-leak");
@@ -2461,8 +2871,16 @@ impl<'a> Analyzer<'a> {
                 // to the same owner. Anything wider is consumed
                 // conservatively (and may leak, never double-free).
                 let identity = matches!(&prov, Prov::AliasVars(vars) if vars.len() == 1 && vars[0] == *name);
+                let (own, borrowed_from, exact_alias_of, risky_from) =
+                    self.stored_state(&prov, state);
                 if !identity {
-                    self.consume_prov(&prov, state, &format!("'{}'", name));
+                    self.consume_prov(
+                        &prov,
+                        state,
+                        &format!("'{}'", name),
+                        Some(name),
+                        own == Own::Owned,
+                    );
                 }
                 // The old array is dropped unless a borrower may
                 // point into it. When the new value may BE the old
@@ -2482,9 +2900,7 @@ impl<'a> Analyzer<'a> {
                     && !Self::has_borrower(state, name);
                 // Audit SA-3: `row = push([], row)[0]` — consuming
                 // the result must not null the slot just stored.
-                self.pending_nulls.retain(|n| n != name);
-                let (own, borrowed_from, exact_alias_of, risky_from) =
-                    self.stored_state(&prov, state);
+                self.pending_nulls.retain(|n| n.name() != name);
                 self.restore_ambiguous_locals(&prov, own, state);
                 if own == Own::Ambiguous {
                     unmove(&mut value);
@@ -2541,8 +2957,30 @@ impl<'a> Analyzer<'a> {
                     Some(IrType::Array(elem)) => Some((**elem).clone()),
                     _ => None,
                 };
+                // Audit SEC10-1/2: index-assign contains the
+                // value in the target. Containing a borrowed
+                // element clones or declared-leaks; into a
+                // borrowed/parameter container it escapes to an
+                // unknown owner, so borrowed-from parameters are
+                // consumed when the leak is declared.
+                let escape_unknown = state
+                    .get(name)
+                    .map(|st| st.own != Own::Owned)
+                    .unwrap_or(false);
                 let (mut value, prov) =
-                    self.clone_at_boundary(value, prov, state, target_ty, true);
+                    self.clone_at_boundary(value, prov, state, target_ty, true, escape_unknown);
+                // Risks that survive the boundary (declared leak,
+                // uncloned borrowed element) now live inside the
+                // target: escaping the target later must clone or
+                // declared-leak again, never launder to Fresh.
+                if prov != Prov::Fresh && prov != Prov::NonArray {
+                    let risks = self.containment_risks(&value, &prov, state);
+                    if !risks.is_empty() {
+                        if let Some(st) = state.get_mut(name) {
+                            merge_risks(&mut st.risky_from, risks);
+                        }
+                    }
+                }
                 // Audit SA9-2: index-assign of an ambiguous value
                 // restores/unmoves like Decl/Assign — the local
                 // must drop normally under the boundary clone.
@@ -2556,7 +2994,7 @@ impl<'a> Analyzer<'a> {
                 // (`c[0] = c`-shaped). Safe today only because
                 // self-nesting does not typecheck; if recursive
                 // types or `any` ever land, this becomes live.
-                self.consume_prov(&prov, state, &format!("an element of '{}'", name));
+                self.consume_prov(&prov, state, &format!("an element of '{}'", name), None, true);
                 vec![HirStmt::IndexAssign {
                     name: name.clone(),
                     index,
@@ -2576,7 +3014,7 @@ impl<'a> Analyzer<'a> {
                 let cond_nulls: Vec<HirStmt> = self
                     .pending_nulls
                     .drain(pending_before..)
-                    .map(|name| HirStmt::MoveNull { name })
+                    .map(|pending| pending.stmt())
                     .collect();
                 let mut then_state = state.clone();
                 let mut then_out = cond_nulls.clone();
@@ -2607,7 +3045,7 @@ impl<'a> Analyzer<'a> {
                     let cond_nulls: Vec<HirStmt> = self
                         .pending_nulls
                         .drain(pending_before..)
-                        .map(|name| HirStmt::MoveNull { name })
+                        .map(|pending| pending.stmt())
                         .collect();
                     let mut body_state = cond_state.clone();
                     let mut body_out = cond_nulls.clone();
@@ -2627,11 +3065,11 @@ impl<'a> Analyzer<'a> {
                         let mut cond_state = head.clone();
                         let (cond, _) =
                             self.expr(cond, Pos::Borrowing, &mut cond_state, target_unused());
-                        let cond_null_names: Vec<String> =
+                        let cond_null_names: Vec<PendingNull> =
                             self.pending_nulls.drain(pending_before..).collect();
                         let cond_nulls: Vec<HirStmt> = cond_null_names
                             .iter()
-                            .map(|name| HirStmt::MoveNull { name: name.clone() })
+                            .map(|pending| pending.stmt())
                             .collect();
                         let mut body_state = cond_state.clone();
                         let mut body_out = cond_nulls;
@@ -2659,7 +3097,7 @@ impl<'a> Analyzer<'a> {
                 out.extend(
                     cond_null_names
                         .into_iter()
-                        .map(|name| HirStmt::MoveNull { name }),
+                        .map(|pending| pending.stmt()),
                 );
                 out
             }
@@ -2819,7 +3257,7 @@ impl<'a> Analyzer<'a> {
                     ),
                     other => other.clone(),
                 };
-                self.consume_prov(&local_prov, state, "the caller");
+                self.consume_prov(&local_prov, state, "the caller", None, true);
                 self.return_provs.push(prov.clone());
                 // Owned locals drop at the return, AFTER the value
                 // is evaluated and stored (lowering): each drop is
@@ -2846,7 +3284,7 @@ impl<'a> Analyzer<'a> {
                 let (value, _) = self.expr(value, Pos::Borrowing, state, target_unused());
                 vec![HirStmt::Print { value }]
             }
-            HirStmt::Drop { .. } | HirStmt::MoveNull { .. } => {
+            HirStmt::Drop { .. } | HirStmt::MoveNull { .. } | HirStmt::MoveNullIf { .. } => {
                 unreachable!("Drop/MoveNull are inserted by this pass, never present in its input")
             }
         };
@@ -2858,8 +3296,8 @@ impl<'a> Analyzer<'a> {
         let nulls: Vec<HirStmt> = self
             .pending_nulls
             .drain(pending_before..)
-            .filter(|name| !moved.contains(name))
-            .map(|name| HirStmt::MoveNull { name })
+            .filter(|pending| !moved.iter().any(|m| m == pending.name()))
+            .map(|pending| pending.stmt())
             .collect();
         out.extend(nulls);
         out
@@ -2919,6 +3357,16 @@ impl<'a> Analyzer<'a> {
         let ret = match &prov {
             Prov::NonArray => RetProv::NonArray,
             Prov::Fresh => RetProv::Fresh,
+            // Fresh outer only when a containment (borrow:)
+            // marker proves it: a temp-borrowed element alone
+            // (`push([], a)[0]` returned) is Borrowed, and
+            // freeing it as ownerless dangled the owner.
+            Prov::Borrowed(sources)
+                if sources.iter().all(|s| is_risk(s))
+                    && sources.iter().any(|s| s.starts_with(BORROW_PREFIX)) =>
+            {
+                RetProv::FreshBorrowed
+            }
             Prov::Borrowed(_) => RetProv::Borrowed,
             Prov::Var(name) => match func.params.iter().position(|p| p == name) {
                 Some(i) => RetProv::AliasParams(vec![i]),
@@ -2985,7 +3433,7 @@ fn collect_calls_stmts(stmts: &[HirStmt], out: &mut Vec<String>) {
                 collect_calls(array, out);
                 collect_calls_stmts(body, out);
             }
-            HirStmt::Break | HirStmt::Continue | HirStmt::Drop { .. } | HirStmt::MoveNull { .. } => {}
+            HirStmt::Break | HirStmt::Continue | HirStmt::Drop { .. } | HirStmt::MoveNull { .. } | HirStmt::MoveNullIf { .. } => {}
         }
     }
 }
