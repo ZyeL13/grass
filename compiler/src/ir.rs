@@ -14,21 +14,20 @@
 //! The shape word generalises v2.0.0's depth word so one release
 //! helper can walk arrays and maps nested in any order. A value's
 //! shape tag is -1 for a scalar/string (not counted) and >= 0 for
-//! a container, encoded recursively as
-//! `shape = 2 * (child_tag + 1) + kind` with kind 0 = array,
-//! 1 = map: Array(Int) = 0, Map(Int) = 1, Array(Array(Int)) = 2,
-//! Map(Array(Int)) = 3, Array(Map(Int)) = 4, and so on. Decoding:
-//! kind is `shape % 2`; the child tag is `shape / 2 - 1`, and
-//! children are counted references iff `shape >= 2`. A block's
-//! header shape is its own tag. The kind bit and the
-//! child-counted bit of every header are exact; deeper bits can
-//! understate nesting when an element type was unproven at
-//! construction, which is harmless because release recurses
-//! through each child's own header (see OWNERSHIP-FOUNDATION.md
-//! §7). Values whose type is not proven travel with this tag in a
-//! second slot/argument/return word; conditional retain/release
-//! consult it. See OWNERSHIP-FOUNDATION.md §6 for the invariant
-//! and placement table.
+//! a container. A block's header shape is bounded to 0..=3:
+//! `kind` (0 = array, 1 = map) plus 2 when its children are
+//! counted references — Array(Int) = 0, Map(Int) = 1,
+//! Array(Array(Int)) = 2, Map(Array(Int)) = 3, and deeper nesting
+//! keeps the same values, because release only needs this block's
+//! kind and child counted-ness: it recurses through each child's
+//! own header (see OWNERSHIP-FOUNDATION.md §7). The pre-v2.1.2
+//! encoding was exponential in depth and overflowed i64 at ~62
+//! nesting levels, silently leaking inner blocks (audit F2);
+//! the bounded encoding is exact at every depth. Values whose
+//! type is not proven travel with a tag in a second
+//! slot/argument/return word; conditional retain/release consult
+//! only its sign. See OWNERSHIP-FOUNDATION.md §6 for the
+//! invariant and placement table.
 
 pub use crate::types::IrType;
 
@@ -54,9 +53,9 @@ pub enum IrBinOp {
 pub enum ShapeSpec {
     /// Statically known shape (element/value type proven).
     Const(i64),
-    /// From a child value's shape tag: `2 * (tag + 1) + kind`,
-    /// where kind is 0 for an array, 1 for a map. A scalar child
-    /// (tag -1) gives shape 0 (array) or 1 (map).
+    /// From a child value's shape tag: `kind + 2` when the tag
+    /// proves a counted child (tag >= 0), else `kind`, where kind
+    /// is 0 for an array, 1 for a map.
     FromTag { tag: usize, is_map: bool },
 }
 
@@ -108,7 +107,7 @@ pub enum IrExpr {
         value: Box<IrExpr>,
         is_string: bool,
     },
-    /// Shape tag of a container's child: shape >= 2 ? shape/2 - 1
+    /// Shape tag of a container's child: shape >= 2 ? shape - 2
     /// : -1. The slot holds the container block pointer.
     TagFromShape {
         container_slot: usize,

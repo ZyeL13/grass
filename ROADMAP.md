@@ -178,8 +178,17 @@ temporer, alias/update/delete/iterate, korpus map, leak map) =
 500/500, leak-allowed 0. Detail: BUILD-REPORT §32,
 OWNERSHIP-FOUNDATION §7.
 
-**Yang belum:** audit independen atas model RC + maps ini
-(berikutnya, pilihan zyel: maps dulu baru audit); optimasi elisi
+**v2.1.2 — fix audit v2.1:** audit independen pertama atas RC +
+maps REJECT (F1 HIGH kind proof name-global meracuni deklarasi
+setelah `for`, RC-1 HIGH compiler abort di nesting dalam/chain
+panjang, F2 MEDIUM shape word overflow ~62 level, RC-3 MEDIUM
+harness). Fix: proof per-binding, shape bounded dua bit (0..=3,
+eksak di kedalaman berapa pun), limit nesting/chain 256 dengan
+diagnostik bersih + compile di thread stack besar, harness 529
+dengan count assertion/stderr/negatif. Detail: BUILD-REPORT §34.
+Re-audit independen berikutnya.
+
+**Yang belum:** re-audit independen atas v2.1.2; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); nilai map heterogen (keputusan sebelum JSON).
 
@@ -277,9 +286,14 @@ itu pekerjaan setelahnya.
 - **v2.1.0 — Maps.** ✅ 18 Des 2026 (218 tes + harness 500).
   Perubahan grammar pertama sejak freeze v1.0.0, minor bump.
   Kunci string, nilai homogen, has/del, iterasi urutan insertion,
-  RC penuh (shape tag, kunci disalin + di-intern). Phone belum
-  verifikasi. Detail: BUILD-REPORT §32. Berikutnya: audit
-  independen fondasi RC + maps.
+  RC penuh (shape tag, kunci disalin + di-intern).
+  Detail: BUILD-REPORT §32.
+- **v2.1.1 — Quiet test.sh.** ✅ 18 Des 2026. Phone terverifikasi
+  (197 Rust + 21 Go, harness 500/500 RSS). Detail: §33.
+- **v2.1.2 — Fix audit v2.1 (F1/RC-1/F2/RC-3).** 18 Des 2026
+  (222 tes + harness 529). Audit v2.1 REJECT; fix test-first,
+  fail-at-base di commit body. Phone belum verifikasi, re-audit
+  independen berikutnya. Detail: BUILD-REPORT §34.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

@@ -1,4 +1,4 @@
-# Trigger regression corpus (audit rounds 4–11 + maps)
+# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit)
 
 Each `.grass` file is a self-contained trigger program from an audit
 round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**
@@ -19,6 +19,12 @@ Sources:
   and BUILD-REPORT.md §17, §23–§25, reduced to the headline shape per
   finding (the full variant matrices live in the enumeration
   templates in `harness/enumerate.py`).
+
+V2.1 audit shapes (v2.1.2, `r212_f1*.grass`): the F1 headline
+(container `for` variable poisoning a later same-name scalar
+declaration — segfaulted at v2.1.1) and its leak-variant shape
+(scalar loop-key proof, later same-name container declaration;
+loop-amplified as `leak_for_reuse_key_container`).
 
 Map shapes (v2.1.0, `map_*.grass`): alias delete/insert,
 update replacing a counted value (and update with own value),
@@ -47,8 +53,10 @@ they cannot be oracle programs; they belong in compiler unit tests
 - Round-4 H1 polymorphic equality on arrays/strings — must stay a
   compile error; no oracle program.
 - Cycle shapes `a[0] = a`, mutual `a[0] = b; b[0] = a`, `stash(a, a)`
-  — infinite-type errors; load-bearing for RC (no cycles), keep as
-  type-error tests in the compiler suite.
+  — infinite-type errors; load-bearing for RC (no cycles). Since
+  v2.1.2 these are harness negatives (`neg_cycle_*` in
+  `enumerate.py`), not corpus programs: compilation must fail
+  cleanly with the named diagnostic.
 - Leak-only findings (SEC8-1, SEC9-4, SEC10-3, SEC11-2, SA9-4,
   SA10-5, SA11-4/5) have no stdout signature; their shapes are
   represented in leak mode (`--leak`) instead of as corpus programs.

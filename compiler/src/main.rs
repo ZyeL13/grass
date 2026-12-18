@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.1";
+const VERSION: &str = "2.1.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1.2, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -172,6 +172,44 @@ fn parse_policy(path: &Path) -> Result<rc::Policy, Vec<Diagnostic>> {
 }
 
 fn compile_file_with(
+    input: &Path,
+    output: &Path,
+    as_json: bool,
+    mode: rc::Mode,
+    policy: rc::Policy,
+) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
+    // The pipeline recurses over the AST/HIR/IR tree. The parser
+    // caps nesting at 256 (audit RC-1), but debug-build frames at
+    // that depth overflow a default 2-8 MB stack, so compile on a
+    // thread with a large stack; the cap, not the stack, is the
+    // limit that produces the diagnostic.
+    let input = input.to_path_buf();
+    let output = output.to_path_buf();
+    let work = move || compile_file_inner(&input, &output, as_json, mode, policy);
+    match std::thread::Builder::new()
+        .name("grassc-compile".to_string())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(work)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(vec![Diagnostic::new(
+                "",
+                0,
+                0,
+                "internal error: compiler thread panicked",
+            )]),
+        },
+        Err(_) => Err(vec![Diagnostic::new(
+            "",
+            0,
+            0,
+            "internal error: could not start compiler thread",
+        )]),
+    }
+}
+
+fn compile_file_inner(
     input: &Path,
     output: &Path,
     as_json: bool,
@@ -2291,9 +2329,7 @@ mod tests {
             return match forced.as_str() {
                 "va" => CapMode::Va,
                 "rss" => CapMode::Rss,
-                other => panic!(
-                    "GRASS_LEAK_CAP_MODE={other:?}: expected \"va\" or \"rss\""
-                ),
+                other => panic!("GRASS_LEAK_CAP_MODE={other:?}: expected \"va\" or \"rss\""),
             };
         }
         static CACHE: OnceLock<Mutex<HashMap<u64, CapMode>>> = OnceLock::new();
@@ -2415,7 +2451,10 @@ mod tests {
     #[test]
     fn rss_growth_uses_minimum_as_baseline() {
         // Pre-exec fork image (large), post-exec baseline, leak.
-        assert_eq!(rss_growth_kb(&[200_000, 3_000, 4_000, 60_000]), Some(57_000));
+        assert_eq!(
+            rss_growth_kb(&[200_000, 3_000, 4_000, 60_000]),
+            Some(57_000)
+        );
         assert_eq!(rss_growth_kb(&[3_000, 3_500]), Some(500));
         assert_eq!(rss_growth_kb(&[]), None);
         assert_eq!(
@@ -3372,7 +3411,10 @@ mod tests {
             "maps-missing-key",
             "fn main() { m := {\"a\": 1}\n print(m[\"zzz\"]) }\n",
         );
-        assert_eq!((stdout.as_str(), code), ("grass: key not found: \"zzz\"\n", 1));
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("grass: key not found: \"zzz\"\n", 1)
+        );
     }
 
     #[test]
@@ -3433,5 +3475,204 @@ mod tests {
             49152,
         );
         assert_eq!((stdout.as_str(), code), ("3500000\n", 0));
+    }
+
+    // ---- audit v2.1 (v2.1.2): tests written first, proven
+    // failing at b911098 before the fix ----
+
+    #[test]
+    fn audit212_f1_for_name_reuse() {
+        // F1: kind proofs were keyed by variable name, so a proof
+        // from a for-loop variable poisoned a later same-name
+        // declaration whose producer type is unknown (map get on a
+        // parameter). Container proof + scalar value released the
+        // scalar as a container (segfault); scalar proof +
+        // container value leaked it. Proofs must be per-binding.
+        for (name, src, expected) in [
+            // Headline: loop var is a map (container proof), later
+            // k is a scalar from an unknown-typed map get.
+            (
+                "f1-headline",
+                "fn f(m) { for k in [{\"a\": 1}] { print(has(k, \"a\")) }\n k := m[\"v\"]\n return 0 }\nfn main() { print(f({\"v\": 5}))\n print(777) }\n",
+                "true\n0\n777\n",
+            ),
+            // Array-for sibling: loop var is an array element
+            // container, later k is a scalar.
+            (
+                "f1-array-for",
+                "fn f(m) { for k in [[1]] { print(k) }\n k := m[\"v\"]\n return k }\nfn main() { print(f({\"v\": 5}))\n print(777) }\n",
+                "[1]\n5\n777\n",
+            ),
+            // Scalar loop var (map key), later k is a container:
+            // must be released, and usable before that.
+            (
+                "f1-scalar-then-container",
+                "fn f(m) { for k in {\"a\": 1} { print(k) }\n k := m[\"v\"]\n return k }\nfn main() { print(f({\"v\": [7]}))\n print(777) }\n",
+                "a\n[7]\n777\n",
+            ),
+            // Nested same-name for, then a declaration.
+            (
+                "f1-nested-for",
+                "fn f(m) { for k in [[1]] { for k in [\"a\"] { print(k) }\n print(k) }\n k := m[\"v\"]\n return k }\nfn main() { print(f({\"v\": 5}))\n print(777) }\n",
+                "a\n[1]\n5\n777\n",
+            ),
+            // Sequential same-name fors with different element kinds.
+            (
+                "f1-sequential-for",
+                "fn f(m) { for k in [[1]] { print(k) }\n for k in [\"a\"] { print(k) }\n k := m[\"v\"]\n return k }\nfn main() { print(f({\"v\": [7]}))\n print(777) }\n",
+                "[1]\na\n[7]\n777\n",
+            ),
+            // Control: no loop, same declaration.
+            (
+                "f1-control",
+                "fn f(m) { k := m[\"v\"]\n return k }\nfn main() { print(f({\"v\": 5}))\n print(777) }\n",
+                "5\n777\n",
+            ),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (expected, 0), "{name}");
+        }
+        // Leak variant, capped: scalar proof from map keys must not
+        // make the later container declaration leak per call.
+        let (stdout, code) = compile_and_run_capped(
+            "f1-leak-loop",
+            "fn f(m) { for k in {\"a\": 1} { print(k) }\n k := m[\"v\"]\n return 0 }\nfn main() { i := 0; s := 0; while i < 200000 { s = s + f({\"v\": [7, 8]}) + 1; i = i + 1 } print(s) }\n",
+            49152,
+        );
+        assert_eq!(
+            code,
+            0,
+            "stdout tail: {}",
+            &stdout[stdout.len().saturating_sub(50)..]
+        );
+        assert!(stdout.ends_with("200000\n"), "stdout tail");
+    }
+
+    #[test]
+    fn audit212_f2_deep_nesting_no_leak() {
+        // F2: the shape word encoded nesting exponentially
+        // (2*(child+1)+kind) and overflowed i64 at ~62 levels,
+        // silently leaking inner blocks. Depth 70/100 array and
+        // map nesting, created and dropped in a loop, must stay
+        // flat under the leak cap.
+        for (name, open, close, show) in [
+            ("f2-array70", "[", "]", "len(a)"),
+            ("f2-array100", "[", "]", "len(a)"),
+            ("f2-map70", "{\"v\": ", "}", "len(a)"),
+            ("f2-mixed70", "[{\"v\": ", "}]", "len(a)"),
+        ] {
+            let depth = if name.contains("100") { 100 } else { 70 };
+            let lit = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+            let src = format!(
+                "fn main() {{ i := 0; s := 0; while i < 20000 {{ a := {lit}; s = s + {show}; i = i + 1 }} print(s) }}\n"
+            );
+            let (stdout, code) = compile_and_run_capped(name, &src, 49152);
+            assert_eq!((stdout.as_str(), code), ("20000\n", 0), "{name}");
+        }
+        // Deep value through an unproven (polymorphic) path: the
+        // runtime tag must stay exact at depth.
+        let lit = format!("{}7{}", "[".repeat(70), "]".repeat(70));
+        let src = format!(
+            "fn id(x) => x\nfn main() {{ i := 0; s := 0; while i < 20000 {{ a := id({lit}); s = s + len(a); i = i + 1 }} print(s) }}\n"
+        );
+        let (stdout, code) = compile_and_run_capped("f2-poly70", &src, 49152);
+        assert_eq!((stdout.as_str(), code), ("20000\n", 0));
+    }
+
+    #[test]
+    fn audit212_f5_nul_in_string_rejected() {
+        // Audit F5: a raw NUL byte in a map key silently collided
+        // with the truncated key (strcmp). Now a clean diagnostic.
+        let dir = test_dir("audit212-f5");
+        let src = "fn main() { m := {\"a\u{0}b\": 1, \"a\": 2}; print(len(m)) }\n";
+        let input = write_source(&dir, "nul.grass", src);
+        let output = dir.join("nul");
+        let err = compile_file(&input, &output, false)
+            .expect_err("NUL in string must be a compile error");
+        assert!(
+            err.iter().any(|d| d.message.contains("NUL")),
+            "diagnostic must name the NUL byte: {err:?}"
+        );
+    }
+
+    #[test]
+    fn audit212_rc1_deep_shapes_diagnostic() {
+        // RC-1: deep nesting and flat operator chains aborted the
+        // compiler with stack overflow (SIGABRT, no diagnostic).
+        // Beyond the stated nesting limit every deep shape must be
+        // a clean diagnostic naming the limit.
+        let deep_array = format!(
+            "fn main() {{ print(len({}1{})) }}\n",
+            "[".repeat(2000),
+            "]".repeat(2000)
+        );
+        let deep_map = format!(
+            "fn main() {{ print(len({}1{})) }}\n",
+            "{\"v\": ".repeat(2000),
+            "}".repeat(2000)
+        );
+        let deep_paren = format!(
+            "fn main() {{ print({}1{}) }}\n",
+            "(".repeat(2000),
+            ")".repeat(2000)
+        );
+        let deep_call = format!(
+            "fn id(x) => x\nfn main() {{ print({}1{})) }}\n",
+            "id(".repeat(2000),
+            ")".repeat(2000)
+        );
+        let deep_unary = format!("fn main() {{ print({}1) }}\n", "-".repeat(2000));
+        let deep_index = format!("fn main() {{ a := [1]; print(a{}) }}\n", "[0]".repeat(2000));
+        let flat_chain = format!("fn main() {{ print({}) }}\n", vec!["1"; 10000].join(" + "));
+        let flat_and = format!(
+            "fn main() {{ print({}) }}\n",
+            vec!["true"; 10000].join(" && ")
+        );
+        let deep_block = format!(
+            "fn main() {{ {}print(1){} }}\n",
+            "if true { ".repeat(2000),
+            " }".repeat(2000)
+        );
+        let deep_else_if = format!(
+            "fn main() {{ {}print(1) }} }}\n",
+            "if false { print(0) } else ".repeat(2000)
+        );
+        let deep_if_expr = format!(
+            "fn main() {{ print({}1{})) }}\n",
+            "if true { ".repeat(2000),
+            " } else { 0 }".repeat(2000)
+        );
+        for (name, src) in [
+            ("rc1-array", deep_array),
+            ("rc1-map", deep_map),
+            ("rc1-paren", deep_paren),
+            ("rc1-call", deep_call),
+            ("rc1-unary", deep_unary),
+            ("rc1-index", deep_index),
+            ("rc1-chain", flat_chain),
+            ("rc1-and", flat_and),
+            ("rc1-block", deep_block),
+            ("rc1-else-if", deep_else_if),
+            ("rc1-if-expr", deep_if_expr),
+        ] {
+            let diags = compile_error(name, &src);
+            assert!(
+                diags[0].message.contains("too deep"),
+                "{name}: {:?}",
+                diags[0].message
+            );
+        }
+        // Within the limit, deep-but-legal shapes still compile
+        // and run exactly.
+        let lit = format!("{}7{}", "[".repeat(100), "]".repeat(100));
+        let (stdout, code) = compile_and_run(
+            "rc1-within-limit",
+            &format!("fn main() {{ a := {lit}; print(len(a)) }}\n"),
+        );
+        assert_eq!((stdout.as_str(), code), ("1\n", 0));
+        let chain = vec!["1"; 200].join(" + ");
+        let (stdout, code) =
+            compile_and_run("rc1-chain-ok", &format!("fn main() {{ print({chain}) }}\n"));
+        assert_eq!((stdout.as_str(), code), ("200\n", 0));
     }
 }

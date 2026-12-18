@@ -103,19 +103,22 @@ impl Emitter {
     }
 
     /// Header shape value for a container being built or updated:
-    /// `2 * (child_tag + 1) + kind` (see ir.rs).
+    /// `kind + 2` when the child tag proves counted children,
+    /// `kind` for scalar children (see ir.rs). Bounded 0..=3 at
+    /// any depth — the pre-v2.1.2 exponential encoding overflowed
+    /// at ~62 nesting levels and leaked inner blocks (audit F2).
     fn emit_shape(&mut self, builder: &mut FunctionBuilder, spec: &ShapeSpec) -> Value {
         match spec {
             ShapeSpec::Const(s) => builder.ins().iconst(types::I64, *s),
             ShapeSpec::FromTag { tag, is_map } => {
                 let tag_v = self.load_slot(builder, *tag);
-                let plus = builder.ins().iadd_imm_s(tag_v, 1);
-                let doubled = builder.ins().imul_imm_s(plus, 2);
-                if *is_map {
-                    builder.ins().iadd_imm_s(doubled, 1)
-                } else {
-                    doubled
-                }
+                let counted = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, tag_v, 0);
+                let kind = if *is_map { 1 } else { 0 };
+                let with_counted = builder.ins().iconst(types::I64, kind + 2);
+                let scalar = builder.ins().iconst(types::I64, kind);
+                builder.ins().select(counted, with_counted, scalar)
             }
         }
     }
@@ -244,17 +247,17 @@ impl Emitter {
                 }
             }
             IrExpr::TagFromShape { container_slot } => {
-                // Child tag: shape >= 2 ? shape / 2 - 1 : -1.
+                // Child tag: counted children (shape >= 2) give a
+                // container tag (shape - 2, i.e. 0 or 1), scalar
+                // children give -1. Only counted-ness travels in
+                // the tag; the child's own header carries its kind.
                 let ptr = self.load_slot(builder, *container_slot);
                 let shape = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 16);
-                let two = builder.ins().iconst(types::I64, 2);
-                let half = builder.ins().sdiv(shape, two);
-                let child = builder.ins().iadd_imm_s(half, -1);
+                let child = builder.ins().iadd_imm_s(shape, -2);
                 let neg = builder.ins().iconst(types::I64, -1);
-                let cond =
-                    builder
-                        .ins()
-                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
+                let cond = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
                 builder.ins().select(cond, child, neg)
             }
             IrExpr::ShapeOf { slot } => {
@@ -424,18 +427,14 @@ impl Emitter {
                 builder.seal_block(elem_block);
                 let offset = builder.ins().imul_imm_s(i, 16);
                 let addr = builder.ins().iadd(entries, offset);
-                let key_val = builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::new(), addr, 0);
+                let key_val = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                 builder.ins().call(
                     self.print_key_ref.expect("print-key helper declared"),
                     &[key_val],
                 );
                 self.emit_putchar(builder, ':' as i64);
                 self.emit_putchar(builder, ' ' as i64);
-                let elem_val = builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::new(), addr, 8);
+                let elem_val = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
                 self.emit_print_elem(builder, module, elem_val, &elem);
                 let next = builder.ins().iadd_imm_s(i, 1);
                 builder.ins().jump(header, &[BlockArg::Value(next)]);
@@ -476,9 +475,7 @@ impl Emitter {
                 builder.ins().call(self.printf_ref, &[fmt_ptr, ptr]);
             }
             IrType::Array(_) | IrType::Map(_) | IrType::Unknown => {
-                unreachable!(
-                    "typechecker must reject printing nested or unknown-typed containers"
-                )
+                unreachable!("typechecker must reject printing nested or unknown-typed containers")
             }
         }
     }
@@ -673,9 +670,10 @@ impl Emitter {
                     let old = builder
                         .ins()
                         .load(types::I64, MemFlagsData::new(), addr, 24);
-                    let counted = builder
-                        .ins()
-                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, old_shape, 2);
+                    let counted =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, old_shape, 2);
                     let rel_block = builder.create_block();
                     let ok_block = builder.create_block();
                     builder.ins().brif(counted, rel_block, &[], ok_block, &[]);
@@ -758,14 +756,10 @@ impl Emitter {
                 } => {
                     let map = self.load_slot(builder, *map_slot);
                     let idx = self.load_slot(builder, *index_slot);
-                    let entries = builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::new(), map, 32);
+                    let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
                     let offset = builder.ins().imul_imm_s(idx, 16);
                     let addr = builder.ins().iadd(entries, offset);
-                    let key = builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::new(), addr, 0);
+                    let key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                     let call = builder
                         .ins()
                         .call(self.intern_ref.expect("intern helper declared"), &[key]);
@@ -1053,9 +1047,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
             | IrExpr::MapDel { map_slot, key_slot } => {
                 *max = (*max).max(map_slot + 1).max(key_slot + 1);
             }
-            IrExpr::TagFromShape { container_slot } => {
-                *max = (*max).max(container_slot + 1)
-            }
+            IrExpr::TagFromShape { container_slot } => *max = (*max).max(container_slot + 1),
             IrExpr::ShapeOf { slot } => *max = (*max).max(slot + 1),
             _ => {}
         }
@@ -1151,10 +1143,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                     map_slot,
                     index_slot,
                 } => {
-                    *max = (*max)
-                        .max(slot + 1)
-                        .max(map_slot + 1)
-                        .max(index_slot + 1);
+                    *max = (*max).max(slot + 1).max(map_slot + 1).max(index_slot + 1);
                 }
                 IrInstr::Print { value } => expr_max(value, max),
                 IrInstr::If {
@@ -1605,10 +1594,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(free_block);
             let shape = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 16);
             let len = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 8);
-            let counted =
-                builder
-                    .ins()
-                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
+            let counted = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
             let one = builder.ins().iconst(types::I64, 1);
             let kind = builder.ins().band(shape, one);
             let is_map = builder.ins().icmp_imm_s(IntCC::Equal, kind, 1);
@@ -1652,9 +1640,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             // free the entries buffer, then the header block.
             builder.switch_to_block(map_block);
             builder.seal_block(map_block);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), ptr, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 32);
             let m_header = builder.create_block();
             builder.append_block_param(m_header, types::I64);
             let m_body = builder.create_block();
@@ -1672,18 +1658,14 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let i = builder.block_params(m_body)[0];
             let offset = builder.ins().imul_imm_s(i, 16);
             let addr = builder.ins().iadd(entries, offset);
-            let key = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 0);
+            let key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
             builder.ins().call(free_ref, &[key]);
             let rel_block = builder.create_block();
             let skip_block = builder.create_block();
             builder.ins().brif(counted, rel_block, &[], skip_block, &[]);
             builder.switch_to_block(rel_block);
             builder.seal_block(rel_block);
-            let value = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 8);
+            let value = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
             builder.ins().call(self_ref, &[value]);
             builder.ins().jump(skip_block, &[]);
             builder.switch_to_block(skip_block);
@@ -1728,9 +1710,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let args = builder.block_params(entry).to_vec();
             let (map, key) = (args[0], args[1]);
             let len = builder.ins().load(types::I64, MemFlagsData::new(), map, 8);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
             let header = builder.create_block();
             builder.append_block_param(header, types::I64);
             let body = builder.create_block();
@@ -1751,9 +1731,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let i = builder.block_params(body)[0];
             let offset = builder.ins().imul_imm_s(i, 16);
             let addr = builder.ins().iadd(entries, offset);
-            let entry_key = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 0);
+            let entry_key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
             let call = builder.ins().call(strcmp_ref, &[entry_key, key]);
             let cmp = builder.inst_results(call)[0];
             let eq = builder.ins().icmp_imm_s(IntCC::Equal, cmp, 0);
@@ -1784,8 +1762,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
 
     // Define grass.map_get(map, key) -> value; missing key prints
     // the key-not-found message and exits 1, like array OOB.
-    if let (Some(map_get_id), Some(map_find_id), Some(exit_id)) =
-        (map_get_id, map_find_id, exit_id)
+    if let (Some(map_get_id), Some(map_find_id), Some(exit_id)) = (map_get_id, map_find_id, exit_id)
     {
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(pointer_ty));
@@ -1806,9 +1783,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let (map, key) = (args[0], args[1]);
             let call = builder.ins().call(find_ref, &[map, key]);
             let idx = builder.inst_results(call)[0];
-            let missing = builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThan, idx, 0);
+            let missing = builder.ins().icmp_imm_s(IntCC::SignedLessThan, idx, 0);
             let err_block = builder.create_block();
             let ok_block = builder.create_block();
             builder.ins().brif(missing, err_block, &[], ok_block, &[]);
@@ -1824,14 +1799,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().return_(&[zero]);
             builder.switch_to_block(ok_block);
             builder.seal_block(ok_block);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
             let offset = builder.ins().imul_imm_s(idx, 16);
             let addr = builder.ins().iadd(entries, offset);
-            let value = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 8);
+            let value = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
             builder.ins().return_(&[value]);
             builder.finalize(frontend_config);
         }
@@ -1876,13 +1847,14 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // else 0. Removing frees the key copy, releases a counted
     // value, and shifts later entries left (insertion order of
     // the rest is preserved).
-    if let (Some(map_del_id), Some(map_find_id), Some(free_id), Some(release_id), Some(memmove_id)) = (
-        map_del_id,
-        map_find_id,
-        free_id,
-        release_id,
-        memmove_id,
-    ) {
+    if let (
+        Some(map_del_id),
+        Some(map_find_id),
+        Some(free_id),
+        Some(release_id),
+        Some(memmove_id),
+    ) = (map_del_id, map_find_id, free_id, release_id, memmove_id)
+    {
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(pointer_ty));
         sig.params.push(AbiParam::new(pointer_ty));
@@ -1903,9 +1875,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let (map, key) = (args[0], args[1]);
             let call = builder.ins().call(find_ref, &[map, key]);
             let idx = builder.inst_results(call)[0];
-            let missing = builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThan, idx, 0);
+            let missing = builder.ins().icmp_imm_s(IntCC::SignedLessThan, idx, 0);
             let miss_block = builder.create_block();
             let hit_block = builder.create_block();
             builder.ins().brif(missing, miss_block, &[], hit_block, &[]);
@@ -1915,28 +1885,23 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().return_(&[zero]);
             builder.switch_to_block(hit_block);
             builder.seal_block(hit_block);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
             let offset = builder.ins().imul_imm_s(idx, 16);
             let addr = builder.ins().iadd(entries, offset);
-            let entry_key = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 0);
+            let entry_key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
             builder.ins().call(free_ref, &[entry_key]);
             let shape = builder.ins().load(types::I64, MemFlagsData::new(), map, 16);
-            let counted =
-                builder
-                    .ins()
-                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
+            let counted = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
             let rel_block = builder.create_block();
             let shift_block = builder.create_block();
-            builder.ins().brif(counted, rel_block, &[], shift_block, &[]);
+            builder
+                .ins()
+                .brif(counted, rel_block, &[], shift_block, &[]);
             builder.switch_to_block(rel_block);
             builder.seal_block(rel_block);
-            let value = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 8);
+            let value = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
             builder.ins().call(release_ref, &[value]);
             builder.ins().jump(shift_block, &[]);
             builder.switch_to_block(shift_block);
@@ -2019,24 +1984,21 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             // Update in place.
             builder.switch_to_block(upd_block);
             builder.seal_block(upd_block);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
             let offset = builder.ins().imul_imm_s(idx, 16);
             let addr = builder.ins().iadd(entries, offset);
             let old_shape = builder.ins().load(types::I64, MemFlagsData::new(), map, 16);
-            let counted =
-                builder
-                    .ins()
-                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, old_shape, 2);
+            let counted = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, old_shape, 2);
             let rel_block = builder.create_block();
             let store_block = builder.create_block();
-            builder.ins().brif(counted, rel_block, &[], store_block, &[]);
+            builder
+                .ins()
+                .brif(counted, rel_block, &[], store_block, &[]);
             builder.switch_to_block(rel_block);
             builder.seal_block(rel_block);
-            let old = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 8);
+            let old = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
             builder.ins().call(release_ref, &[old]);
             builder.ins().jump(store_block, &[]);
             builder.switch_to_block(store_block);
@@ -2072,12 +2034,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().jump(copy_block, &[]);
             builder.switch_to_block(copy_block);
             builder.seal_block(copy_block);
-            let old_entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
-            let has_entries = builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
+            let old_entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
+            let has_entries = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
             let memcpy_block = builder.create_block();
             let grown_block = builder.create_block();
             builder
@@ -2093,9 +2051,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.switch_to_block(grown_block);
             builder.seal_block(grown_block);
             builder.ins().call(free_ref, &[old_entries]);
-            builder
-                .ins()
-                .store(MemFlagsData::new(), new_cap, map, 24);
+            builder.ins().store(MemFlagsData::new(), new_cap, map, 24);
             builder
                 .ins()
                 .store(MemFlagsData::new(), new_entries, map, 32);
@@ -2103,9 +2059,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             // Room guaranteed: copy the key, append the entry.
             builder.switch_to_block(room_block);
             builder.seal_block(room_block);
-            let entries = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), map, 32);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
             let call = builder.ins().call(strlen_ref, &[key]);
             let key_len = builder.inst_results(call)[0];
             let key_size = builder.ins().iadd_imm_s(key_len, 1);
@@ -2121,9 +2075,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().jump(append_block, &[]);
             builder.switch_to_block(append_block);
             builder.seal_block(append_block);
-            builder
-                .ins()
-                .call(memcpy_ref, &[key_copy, key, key_size]);
+            builder.ins().call(memcpy_ref, &[key_copy, key, key_size]);
             let offset = builder.ins().imul_imm_s(len, 16);
             let addr = builder.ins().iadd(entries, offset);
             builder.ins().store(MemFlagsData::new(), key_copy, addr, 0);
@@ -2213,18 +2165,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let cmp = builder.inst_results(call)[0];
             let eq = builder.ins().icmp_imm_s(IntCC::Equal, cmp, 0);
             let next_block = builder.create_block();
-            builder.ins().brif(
-                eq,
-                hit_block,
-                &[BlockArg::Value(node)],
-                next_block,
-                &[],
-            );
+            builder
+                .ins()
+                .brif(eq, hit_block, &[BlockArg::Value(node)], next_block, &[]);
             builder.switch_to_block(next_block);
             builder.seal_block(next_block);
-            let next_node = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), node, 0);
+            let next_node = builder.ins().load(types::I64, MemFlagsData::new(), node, 0);
             builder.ins().jump(header, &[BlockArg::Value(next_node)]);
             builder.seal_block(header);
             builder.switch_to_block(hit_block);
@@ -2309,14 +2255,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let next_block = builder.create_block();
             let esc_block = builder.create_block();
             let check_nl = builder.create_block();
-            let is_quote = builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, byte32, '"' as i64);
-            let is_backslash = builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, byte32, '\\' as i64);
+            let is_quote = builder.ins().icmp_imm_s(IntCC::Equal, byte32, '"' as i64);
+            let is_backslash = builder.ins().icmp_imm_s(IntCC::Equal, byte32, '\\' as i64);
             let needs_escape = builder.ins().bor(is_quote, is_backslash);
-            builder.ins().brif(needs_escape, esc_block, &[], check_nl, &[]);
+            builder
+                .ins()
+                .brif(needs_escape, esc_block, &[], check_nl, &[]);
             builder.switch_to_block(esc_block);
             builder.seal_block(esc_block);
             let backslash = builder.ins().iconst(types::I32, '\\' as i64);
@@ -2399,8 +2343,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 map_del_ref: map_del_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 map_put_ref: map_put_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 intern_ref: intern_id.map(|id| module.declare_func_in_func(id, builder.func)),
-                print_key_ref: print_key_id
-                    .map(|id| module.declare_func_in_func(id, builder.func)),
+                print_key_ref: print_key_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strings: defined.clone(),
                 pointer_ty,
                 loops: Vec::new(),

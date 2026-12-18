@@ -3,8 +3,14 @@
 Status: design record; IMPLEMENTED as v2.0.0 on 2026-12-16
 (harness-first: `harness/V106-RESULTS.md` proves the gate against
 v1.0.6, `harness/V200-RESULTS.md` records 334/334 under RC; §6
-records the tagging deviation from stage (b)(1)). Phone NOT
-VERIFIED. Written 2026-12-16 after
+records the tagging deviation from stage (b)(1)). Maps added
+v2.1.0 (§7); the first independent audit of RC+maps (v2.1 audit,
+target v2.1.1) REJECTED on F1/RC-1/F2/RC-3, fixed in v2.1.2
+(§8) — re-audit pending, phone v2.1.2 NOT VERIFIED (phone
+v2.1.1 verified 2026-12-18, harness 500/500 RSS). Sections 1–5
+are the historical v1.0.6 audit verbatim: their semantics
+(provenance, clones, declared leaks, dialog) were replaced, not
+preserved, by §6. Written 2026-12-16 after
 audit round 11 (REJECT, 3 execution-confirmed HIGHs), the seventh
 consecutive REJECT (rounds 4–11; round 4 was v0.6.0). Directive:
 stop patching triggers one by one; re-audit the model from the
@@ -606,5 +612,59 @@ Evidence: the §4 harness extended with map producers × placements,
 return escapes from temporary maps, alias/update/delete/iterate
 shapes, a map corpus, and map leak shapes — 500/500, leak-allowed
 0, on top of the 334-program array gate. Exhaustive-to-the-bound,
-not formal proof, same as §6. Phone verification pending; the
-independent audit is next.
+not formal proof, same as §6. (Superseded by §8: the independent
+audit ran and rejected v2.1.1; v2.1.2 is the fix round.)
+
+## 8. v2.1 audit fix round (v2.1.2, 2026-12-18)
+
+The v2.1 audit (target v2.1.1 `b911098`) verified the harness and
+maps sound at probed shapes but REJECTED on a finite list. The
+invariant itself survived; three mechanisms under it did not:
+
+- **F1 HIGH — kind proofs were name-global.** Proof accumulation
+  keyed by variable name per function, so a `for` variable's
+  container proof poisoned a later same-name scalar declaration
+  (released as a container: segfault) and a scalar loop-key proof
+  leaked a later same-name container. Fix: proofs and declared
+  types are **per-binding** — binding ids allocated in scan order
+  (params, then each Decl/For), scope mirroring the typechecker
+  (decls persist, `for` shadows/restores), lowering allocating ids
+  in the same order. Rule going forward: kind/shape proofs are
+  per-binding/per-value, never name-global across redeclaration.
+- **F2 MEDIUM — shape word overflow.** The §7 encoding
+  `2 * (child_tag + 1) + kind` is exponential in depth and wrapped
+  i64 at ~62 levels; the signed counted-children gate then leaked
+  inner blocks silently. Fix: **bounded shape** 0..=3 (kind bit +
+  counted-children bit). Release only needs those two facts per
+  block because it recurses through child headers — the deeper
+  bits were never load-bearing. Exact at every depth; no depth
+  ceiling on values.
+- **RC-1 HIGH — compiler totality.** Deep literals were
+  superlinear and depth-10000 shapes / 10000-term flat chains
+  aborted the compiler with no diagnostic. Fix: parser nesting
+  limit **256** (expressions, blocks, else-if chains, and flat
+  operator/index chains counted together) with a clean
+  `nested too deep` diagnostic naming the limit; compilation runs
+  on a large-stack thread so the limit, not the stack, decides.
+  Runtime-built containers deeper than any literal (loop-built)
+  still release recursively — depth there is bounded by the
+  program's own construction, stated as a limitation.
+- **RC-3 MEDIUM — harness evidence.** Gate now asserts exact
+  counts per kind (438 enum + 8 negative + 52 corpus + 31 leak =
+  529), refuses duplicate names, asserts stderr, includes
+  compile-error negatives (cycles, deep nesting), F1
+  for-name-reuse templates, depth-70 leak shapes, early-return /
+  break / continue heap and depth-4 shapes. Remaining gaps named,
+  not closed: no instrumented-allocator/poison oracle, thin
+  string-lifetime coverage, bound is a fraction of §4.5's cells.
+- **LOWs:** silent-default arms in shape/release placement now
+  fail loudly on invariant break (empty-literal shape stays exact
+  scalar-children, rewritten on first store); raw NUL bytes in
+  string literals are a diagnostic (keys compare via strcmp);
+  `cargo fmt` clean; docs scoped to evidence (nesting limit, trap
+  contract, binding-level immutability, empty-map print).
+
+Evidence: tests-first, every new test/shape proven failing at
+`b911098` (list in the v2.1.2 commit body); harness 529/529,
+leak-allowed 0. Exhaustive-to-the-bound, not formal proof.
+Re-audit and phone verification pending.

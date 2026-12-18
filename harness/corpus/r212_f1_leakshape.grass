@@ -1,0 +1,9 @@
+# Audit v2.1 F1 leak variant shape: scalar proof from iterating
+# map keys, then a same-name container declaration (must be
+# released; the loop-amplified form is leak_for_reuse_key_container).
+fn f(m) { for k in {"a": 1} { print(k) }
+ k := m["v"]
+ return k }
+fn main() { print(f({"v": [7, 8]}))
+ e := [777]
+ print(e) }

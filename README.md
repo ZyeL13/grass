@@ -1,4 +1,4 @@
-# Grass v2.1.1 — Memory safe. Developer sane. Touch grass.
+# Grass v2.1.2 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -19,11 +19,14 @@ Interactive Compiler dialog). Seven consecutive independent audits
 shapes and a HIGH remained one boundary deeper. The foundation audit
 (`OWNERSHIP-FOUNDATION.md`) concluded the invariant could not be
 maintained through local annotations, so v2.0.0 counts references
-instead: every array block is `[refcount][length][depth][elems...]`,
-retain/release are inserted at syntactic sites, and values whose
-type is not proven (polymorphic parameters/locals/returns) travel
-with a runtime depth tag so their counting is exact too — no
-declared-leak corner. The dialog retired with the ambiguity it
+instead: every array block is `[refcount][length][shape][elems...]`
+(shape is a bounded two-bit word: array/map kind + whether the
+children are counted references — exact at any nesting depth),
+retain/release are inserted at syntactic sites, kind proofs are
+per-binding (a `for` variable never poisons a later same-name
+declaration), and values whose type is not proven (polymorphic
+parameters/locals/returns) travel with a runtime tag so their
+counting is exact too — no declared-leak corner. The dialog retired with the ambiguity it
 asked about: `--interactive`, `--strict` and `grass.policy` are
 accepted and validated but inert. That is a real loss of a signature
 feature, stated plainly; what it bought is an invariant that can be
@@ -64,8 +67,12 @@ Arrays (v0.5) are homogeneous and heap-allocated. `len` is a builtin
 keyword (it also measures strings). Indexing is bounds-checked: an
 out-of-range index prints `grass: index 5 out of bounds (array length
 3)` and exits with code 1 — it never reads arbitrary memory. An
-immutable array's elements cannot change either; `:=` / `let mut`
-arrays can be index-assigned.
+immutable array's elements cannot change through that binding
+either; `:=` / `let mut` arrays can be index-assigned.
+Immutability is binding-level, not value-level: an alias
+(`b := a`) can still mutate the shared array or map, and the
+write is visible through the immutable name — sharing is the
+semantics, stated plainly.
 
 Maps (v2.1.0) have string keys and one homogeneous value type per
 map, inferred like arrays: `{"ana": 10, "budi": 7}` is a map of
@@ -85,7 +92,9 @@ order**: updating keeps position, delete-then-reinsert appends, a
 duplicate literal key updates in place, and `for k in m` walks
 keys in insertion order. Printing is one level, like arrays:
 `{"ana": 10, "budi": 7}` with keys quoted and escaped
-(`\"`, `\\`, `\n`, `\t`), string values raw, `{}` when empty;
+(`\"`, `\\`, `\n`, `\t`), string values raw; a map whose
+value type is pinned prints `{}` when empty (a wholly unpinned
+`{}` is a compile error to print, like an unpinned `[]`);
 nested maps/arrays are a compile error to print (print the values),
 and map equality is a compile error like array equality. Lookup,
 insert, and delete are a **linear scan** over the entries — O(n),
@@ -125,15 +134,22 @@ word in flight for polymorphic values only. See
 The invariant: **refcount equals live references** (slots +
 elements/values + temporaries + in-flight arguments/returns), freed
 exactly at zero. Evidence, honestly bounded: a proof harness
-(`harness/`) with an independent oracle interpreter checks 500
-programs — exhaustive enumeration to a stated bound (424 generated:
+(`harness/`) with an independent oracle interpreter checks 529
+programs — exhaustive enumeration to a stated bound (438 generated:
 array and map producers × placements + return-escape bodies ×
-caller forms, depth ≤3, sentinel-observed), the trigger corpus
-(50: round 4–11 shapes plus map shapes), and 26 leak shapes flat
-under a memory cap. The harness was built first and proven against
+caller forms, depth ≤3, sentinel-observed, plus for-name-reuse,
+early-return/break/continue heap, and depth-4 shapes), 8
+compile-error-expected negatives (cycle rejection, deep-nesting
+diagnostic), the trigger corpus (52: round 4–11 shapes, map
+shapes, and the v2.1 audit F1 shapes), and 31 leak shapes flat
+under a memory cap (including nesting past depth 62). The full
+gate asserts its exact program counts and every program's stderr,
+so it cannot shrink silently; a `--limit` run is a dev loop, not
+the gate. The harness was built first and proven against
 v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-then-334 programs); under RC, extended with map shapes in v2.1.0,
-it passes 500/500 with no leak allowances. That is exhaustive-to-the-bound evidence, not a formal
+then-334 programs); under RC, extended with map shapes in v2.1.0
+and the v2.1 audit shapes in v2.1.2, it passes 529/529 with no
+leak allowances. That is exhaustive-to-the-bound evidence, not a formal
 proof — ASan/Valgrind/enumeration are dynamic detection, and the
 claim is exactly as strong as the bound in `harness/README.md`.
 
@@ -153,11 +169,12 @@ v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
 only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump. What
-exists is tested (218 automated tests + the 500-program proof
+exists is tested (222 automated tests + the 529-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
-JSON/HTTP arc — parked behind the independent audit of the RC
-foundation (maps included), which is next.
+JSON/HTTP arc — parked behind the independent re-audit of
+v2.1.2 (the v2.1 audit rejected RC as shipped in v2.1.1 on
+F1/RC-1/F2/RC-3; v2.1.2 is the fix round, not yet re-audited).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -230,8 +247,18 @@ work; printing them does not — print the elements/values).
 Anything else is a clean diagnostic, not a crash. Deliberate limits
 (each with a diagnostic, never a silent miscompile): no string,
 array, or map comparison, no string indexing, no chained comparisons
-(`a < b < c`), no type annotations, division or remainder by zero
-traps at runtime, integer overflow wraps silently. A variable
+(`a < b < c`), no type annotations, no NUL bytes in string literals
+(strings and map keys are NUL-terminated), and a nesting limit of
+256 levels — expressions, blocks, `else if` chains, and flat
+operator/index chains (`1 + 1 + ...`, `a[0][0]...`) counted
+together; past it the compiler reports `nested too deep` with the
+limit instead of recursing until it aborts, and container literals
+within the limit compile in non-exponential time. Division or
+remainder by zero traps at runtime: the process dies by signal
+(SIGILL, exit 132, on ARM64 for both `/` and `%`; on x86_64 `/`
+is SIGILL/132 and `%` is SIGFPE/136), with no Grass-level message
+— check the divisor if that matters. Integer overflow wraps
+silently (two's-complement i64). A variable
 declared inside a branch or loop and used after it is a compile
 error (`may not be initialized here`) — definite assignment is
 checked, because reading it could load an empty slot. Memory:
@@ -430,8 +457,8 @@ grass/
 │       └── diag.rs      diagnostics (human + JSON)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 │   ├── oracle.py        independent interpreter (shared-reference semantics)
-│   ├── enumerate.py     500-program gate vs a given grassc
-│   ├── corpus/          trigger programs (50: rounds 4–11 + maps)
+│   ├── enumerate.py     529-program gate vs a given grassc
+│   ├── corpus/          trigger programs (52: rounds 4–11 + maps + F1)
 │   └── V106-RESULTS.md  harness vs v1.0.6 (catches round-11 HIGHs)
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
 └── scripts/
@@ -446,7 +473,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-218 automated tests (197 Rust + 21 Go) plus the 500-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+222 automated tests (201 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -510,7 +537,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.1.1; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.1.2; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

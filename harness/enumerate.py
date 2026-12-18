@@ -69,6 +69,10 @@ import oracle  # noqa: E402
 LEAK_ITERS = 200_000
 LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
+# Full-gate (--corpus --leak, no --limit) program counts by kind.
+# Asserted exactly in main(): the gate cannot shrink silently.
+EXPECTED_COUNTS = {"enum": 438, "negative": 8, "corpus": 52,
+                   "leak": 31}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -92,13 +96,18 @@ HELPERS = {
 
 class Program:
     def __init__(self, name, source, kind="enum", oracle_source=None,
-                 oracle_scale=1):
+                 oracle_scale=1, expect_error=None):
         self.name, self.source, self.kind = name, source, kind
         # Leak programs: oracle runs a short version and the single
         # integer it prints is scaled (linearity is verified in
         # check_program); the compiled program runs the full loop.
         self.oracle_source = oracle_source
         self.oracle_scale = oracle_scale
+        # Negative programs (kind="negative"): compilation must
+        # fail with this substring in the diagnostic (stderr),
+        # empty stdout, nonzero exit. No oracle run: these shapes
+        # are compile errors by design (cycles, deep nesting).
+        self.expect_error = expect_error
 
     def __repr__(self):
         return f"Program({self.name})"
@@ -116,7 +125,7 @@ PRODUCERS = [
     ("first", "first(m)", 1, ("first",)),
     ("id_elem", "id(m[0])", 1, ("id",)),
     ("contain_index", "[m[0]][0]", 1, ()),
-    ("wrap_index", "wrap(m[0])[0]", 1, ("wrap",)),
+    ("wrap_then_index", "wrap(m[0])[0]", 1, ("wrap",)),
     ("push_index", "push([], m[0])[0]", 1, ()),
     ("if_elem", "if true { m[0] } else { [9] }", 1, ()),
     ("if_elem_else", "if false { [9] } else { m[0] }", 1, ()),
@@ -329,7 +338,7 @@ def map_shape_programs():
          'm := {"row": [7]}\n saved := "none"\n for k in m { saved = k }\n m = {"new": [9]}\n e := [777]\n print(saved)\n print(m["new"])\n print(e)\n'),
         ("map_alias_insert", "",
          'm := {"row": [7]}\n n := m\n n["new"] = [9]\n e := [777]\n print(len(m))\n print(m["new"])\n print(e)\n'),
-        ("map_alias_delete", "",
+        ("map_alias_delete_shape", "",
          'm := {"row": [7], "other": [8]}\n n := m\n gone := del(n, "row")\n e := [777]\n print(has(m, "row"))\n print(m["other"])\n print(e)\n'),
         ("map_update_same_value", "",
          'm := {"row": [7]}\n m["row"] = m["row"]\n e := [777]\n print(m["row"])\n print(e)\n'),
@@ -476,11 +485,117 @@ def stash_and_control_programs():
     return progs
 
 
+def for_name_reuse_programs():
+    """Audit v2.1 F1: a for-loop variable's kind proof must not
+    poison a later same-name declaration (proofs are per-binding,
+    never name-global). Each shape pairs a loop variable of one
+    kind with a later declaration of the other kind produced by an
+    unknown-typed map get on a parameter."""
+    shapes = [
+        ("for_reuse_map_elem_scalar",
+         'fn f(m) { for k in [{"a": 1}] { print(has(k, "a")) }\n'
+         ' k := m["v"]\n return 0 }\n'
+         'fn main() { print(f({"v": 5}))\n print(777) }\n'),
+        ("for_reuse_array_elem_scalar",
+         'fn f(m) { for k in [[1]] { print(k) }\n'
+         ' k := m["v"]\n return k }\n'
+         'fn main() { print(f({"v": 5}))\n print(777) }\n'),
+        ("for_reuse_key_container",
+         'fn f(m) { for k in {"a": 1} { print(k) }\n'
+         ' k := m["v"]\n return k }\n'
+         'fn main() { print(f({"v": [7]}))\n print(777) }\n'),
+        ("for_reuse_nested",
+         'fn f(m) { for k in [[1]] { for k in ["a"] { print(k) }\n'
+         ' print(k) }\n k := m["v"]\n return k }\n'
+         'fn main() { print(f({"v": 5}))\n print(777) }\n'),
+        ("for_reuse_sequential",
+         'fn f(m) { for k in [[1]] { print(k) }\n'
+         ' for k in ["a"] { print(k) }\n'
+         ' k := m["v"]\n return k }\n'
+         'fn main() { print(f({"v": [7]}))\n print(777) }\n'),
+        ("for_reuse_in_loop_body",
+         'fn main() { i := 0\n while i < 3 { for k in [[i]] { print(k) }\n'
+         ' k := i + 100\n print(k)\n i = i + 1 } }\n'),
+    ]
+    return [Program(name, src) for name, src in shapes]
+
+
+def foundation_shape_programs():
+    """Dimension gaps named by audit RC-3: early return with heap
+    locals live, break/continue with heap values, depth-4 nesting,
+    and the exact foundation shapes (alias write-through, stash
+    into a live container, returned element of a temporary)."""
+    shapes = [
+        ("found_early_return_heap",
+         'fn f(c) { a := [[7]]\n b := [8]\n if c { return a[0] }\n'
+         ' return b }\n'
+         'fn main() { r := f(true)\n e := [777]\n print(r)\n print(e)\n'
+         ' r2 := f(false)\n print(r2) }\n'),
+        ("found_break_heap",
+         'fn main() { b := [0]\n for e in [[7], [8], [9]] { b = e\n'
+         ' if e[0] == 8 { break } }\n e2 := [777]\n print(b)\n print(e2) }\n'),
+        ("found_continue_heap",
+         'fn main() { s := 0\n for e in [[1], [2], [3]] {'
+         ' if e[0] == 2 { continue }\n s = s + e[0] }\n print(s) }\n'),
+        ("found_depth4_escape",
+         'fn f(a) => a[0]\nfn main() { r := f([[[[7]]]])\n e := [777]\n'
+         ' print(r[0][0])\n print(e) }\n'),
+        ("found_depth4_write",
+         'fn main() { m := [[[[7]]]]\n row := m[0][0][0]\n row[0] = 99\n'
+         ' print(m[0][0][0]) }\n'),
+        ("found_alias_write_through",
+         'fn main() { a := [1]\n b := a\n b[0] = 99\n print(a)\n print(b) }\n'),
+        ("found_stash_live_container",
+         'fn stash(c, v) { c[0] = v\n return 0 }\n'
+         'fn main() { c := [[0]]\n x := [7]\n r := stash(c, x)\n'
+         ' x[0] = 99\n e := [777]\n print(c[0])\n print(e) }\n'),
+        ("found_return_temp_elem",
+         'fn first(a) => a[0]\nfn main() { r := first([[7]])\n'
+         ' e := [777]\n print(r)\n print(e) }\n'),
+    ]
+    return [Program(name, src) for name, src in shapes]
+
+
+def negative_programs():
+    """Compile-error-expected shapes (audit RC-3): cycle rejection
+    is load-bearing for RC and had no harness coverage; deep
+    nesting must be a clean diagnostic (RC-1), never an abort."""
+    deep = "[" * 2000 + "1" + "]" * 2000
+    chain = " + ".join(["1"] * 10000)
+    shapes = [
+        ("neg_cycle_array_self",
+         "fn main() { a := [[1]]; a[0] = a }\n", "elements of 'a'"),
+        ("neg_cycle_mutual",
+         "fn main() { a := [[1]]; b := [a]; a[0] = b }\n",
+         "elements of 'a'"),
+        ("neg_cycle_stash",
+         "fn stash(m, v) { m[0] = v; return 0 }\n"
+         "fn main() { a := [[1]]; print(stash(a, a)) }\n",
+         "argument to 'stash'"),
+        ("neg_cycle_map_self",
+         'fn main() { m := {}; m["self"] = m }\n', "infinite type"),
+        ("neg_cycle_map_stash",
+         'fn stash_map(c, v) { c["v"] = v; return 0 }\n'
+         'fn main() { a := {}; print(stash_map(a, a)) }\n',
+         "infinite type"),
+        ("neg_poly_equality_container",
+         "fn eq(a, b) => a == b\n"
+         "fn main() { print(eq([1], [1])) }\n", "=="),
+        ("neg_deep_literal",
+         f"fn main() {{ print(len({deep})) }}\n", "too deep"),
+        ("neg_flat_chain",
+         f"fn main() {{ print({chain}) }}\n", "too deep"),
+    ]
+    return [Program(name, src, kind="negative", expect_error=err)
+            for name, src, err in shapes]
+
+
 def enumeration_programs():
     return (main_placement_programs() + return_escape_programs()
             + map_main_placement_programs() + map_shape_programs()
             + map_return_escape_programs() + map_control_programs()
-            + stash_and_control_programs())
+            + stash_and_control_programs() + for_name_reuse_programs()
+            + foundation_shape_programs())
 
 
 # ---------------------------------------------------------- leak variants
@@ -519,6 +634,22 @@ LEAK_BODIES = [
      'm := {"v": [7]}\n if has(m, "v") { s = s + 7 }\n d := del(m, "v")\n'),
     ("leak_map_nested", "", 'r := {"inner": {"v": [7]}}\n s = s + r["inner"]["v"][0]\n'),
     ("leak_map_in_array", "", 'r := [{"v": [7]}]\n s = s + r[0]["v"][0]\n'),
+    # Audit v2.1 F2: nesting past the old shape word's ~62-level
+    # overflow ceiling must not leak inner blocks.
+    ("leak_deep_array70", "",
+     "r := " + "[" * 70 + "1" + "]" * 70 + "\n s = s + len(r)\n"),
+    ("leak_deep_map70", "",
+     'r := ' + '{"v": ' * 70 + "1" + "}" * 70 + "\n s = s + len(r)\n"),
+    ("leak_deep_mixed70", "",
+     'r := ' + '[{"v": ' * 35 + "1" + "}]" * 35 + "\n s = s + len(r)\n"),
+    ("leak_deep_poly70", helpers("id"),
+     "r := id(" + "[" * 70 + "1" + "]" * 70 + ")\n s = s + len(r)\n"),
+    # Audit v2.1 F1 leak variant: scalar loop-key proof must not
+    # make the later same-name container declaration leak.
+    ("leak_for_reuse_key_container",
+     'fn f(m) { for k in {"a": 1} { q := k }\n k := m["v"]\n'
+     ' return 0 }\n',
+     's = s + f({"v": [7, 8]}) + 1\n'),
 ]
 
 
@@ -685,6 +816,24 @@ def exit_matches(expected, actual):
 
 def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
     result = {"name": prog.name, "kind": prog.kind, "source": prog.source}
+    if prog.expect_error is not None:
+        # Negative: compilation must fail cleanly — nonzero exit,
+        # empty stdout, diagnostic substring on stderr. A compiler
+        # abort (signal exit) or a successful compile both fail.
+        result["expected"] = {"compile_error_contains": prog.expect_error}
+        with tempfile.TemporaryDirectory(prefix="grass-harness-") as td:
+            src = Path(td) / "prog.grass"
+            exe = Path(td) / "prog"
+            src.write_text(prog.source)
+            c_out, c_code, c_err = run_capped(
+                [str(grassc), "compile", str(src), "-o", str(exe)],
+                COMPILE_TIMEOUT)
+        result["actual"] = {"stdout": c_out, "exit": c_code,
+                            "stderr": c_err}
+        ok = (0 < c_code < 128 and c_out == ""
+              and prog.expect_error in c_err)
+        result["status"] = "pass" if ok else "fail"
+        return result
     try:
         if prog.oracle_source is not None:
             small, exp_code = oracle.run_source(prog.oracle_source)
@@ -708,7 +857,9 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
         c_out, c_code, c_err = run_capped(
             [str(grassc), "compile", str(src), "-o", str(exe)],
             COMPILE_TIMEOUT)
-        if c_code != 0:
+        if c_code != 0 or c_out != "" or c_err != "":
+            # Compile must succeed silently: stderr is asserted,
+            # not just recorded (audit RC-3).
             result.update(status="compile-error",
                           actual={"stdout": c_out, "exit": c_code,
                                   "stderr": c_err})
@@ -721,7 +872,7 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
             cap = leak_cap_kb if prog.kind == "leak" else None
             out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
     result["actual"] = {"stdout": out, "exit": code, "stderr": err}
-    if out == exp_out and exit_matches(exp_code, code):
+    if out == exp_out and exit_matches(exp_code, code) and err == "":
         result["status"] = "pass"
     elif prog.kind == "leak":
         result["status"] = "leak-fail"
@@ -759,13 +910,41 @@ def main(argv=None):
                     help="list generated programs and exit")
     args = ap.parse_args(argv)
 
-    progs = enumeration_programs()
+    progs = enumeration_programs() + negative_programs()
     if args.corpus:
         progs += corpus_programs()
     if args.leak:
         progs += leak_programs()
+    # Duplicate names silently merge results in reports keyed by
+    # name (audit RC-3): refuse to run at all.
+    seen = {}
+    for p in progs:
+        if p.name in seen:
+            print(f"duplicate harness program name: {p.name} "
+                  f"({seen[p.name]} and {p.kind})", file=sys.stderr)
+            return 2
+        seen[p.name] = p.kind
     if args.limit:
+        # A partial run is a dev loop, never the acceptance gate:
+        # say so, and skip the count assertion below.
+        print(f"PARTIAL RUN (--limit {args.limit}): count assertion "
+              "skipped; this is not the acceptance gate")
         progs = progs[:args.limit]
+    elif args.corpus and args.leak:
+        # Full gate: exact program counts per kind, so deleting a
+        # corpus file or a template row shrinks nothing silently
+        # (audit RC-3). Update EXPECTED_COUNTS in the same change
+        # that adds/removes programs, and the bound statement in
+        # harness/README.md.
+        counts = {}
+        for p in progs:
+            counts[p.kind] = counts.get(p.kind, 0) + 1
+        if counts != EXPECTED_COUNTS:
+            print(f"harness count assertion failed: got {counts}, "
+                  f"expected {EXPECTED_COUNTS}; a program was added "
+                  "or deleted without updating EXPECTED_COUNTS and "
+                  "the bound statement", file=sys.stderr)
+            return 2
 
     if args.list:
         for p in progs:
@@ -830,9 +1009,12 @@ def main(argv=None):
     def show(r):
         print(f"\n--- {r['status'].upper()} {r['name']} ({r['kind']})")
         print(r["source"].rstrip())
-        if "expected" in r:
+        if "expected" in r and "exit" in r["expected"]:
             print(f"expected: exit={r['expected']['exit']} "
                   f"stdout={r['expected']['stdout']!r}")
+        elif "expected" in r:
+            print(f"expected: compile error containing "
+                  f"{r['expected']['compile_error_contains']!r}")
         if "actual" in r:
             print(f"actual:   exit={r['actual']['exit']} "
                   f"stdout={r['actual']['stdout']!r}")

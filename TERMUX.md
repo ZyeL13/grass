@@ -123,9 +123,10 @@ mode. If neither mechanism can run, the test fails loudly — it
 never passes silently.
 
 Maps (v2.1.0): `grass run examples/maps.grass` after rebuilding.
-Phone v2.1.0 is NOT VERIFIED until `test.sh` runs green on the
-phone (218 tests + 500-program harness; leak enforcement should
-print `rss`).
+Phone v2.1.1 was verified 18 Dec 2026 (197 Rust + 21 Go, harness
+500/500, leak enforcement `rss`). Phone v2.1.2 is NOT VERIFIED
+until `test.sh` runs green on the phone (222 tests + 529-program
+harness; leak enforcement should print `rss`).
 
 ## What Grass does NOT need on the phone
 

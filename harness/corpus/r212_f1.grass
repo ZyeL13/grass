@@ -1,0 +1,7 @@
+# Audit v2.1 F1 headline: container kind proof from the for
+# variable poisoned the later same-name scalar declaration.
+fn f(m) { for k in [{"a": 1}] { print(has(k, "a")) }
+ k := m["v"]
+ return 0 }
+fn main() { print(f({"v": 5}))
+ print(777) }

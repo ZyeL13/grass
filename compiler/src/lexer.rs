@@ -322,6 +322,19 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     if ch == '\n' {
                         break; // unterminated: do not swallow the next lines
                     }
+                    if ch == '\0' {
+                        // Strings are NUL-terminated at runtime and
+                        // map keys compare with strcmp: an embedded
+                        // NUL would silently truncate the value and
+                        // collide distinct keys (audit F5). Reject
+                        // it instead of guessing.
+                        return Err(Diagnostic::new(
+                            file,
+                            line,
+                            col,
+                            "NUL byte in string literal is not supported (strings and map keys are NUL-terminated; remove the NUL byte)",
+                        ));
+                    }
                     if ch == '\\' {
                         // Escape sequences. Only four are supported in
                         // v0; anything else is an error, not a guess.

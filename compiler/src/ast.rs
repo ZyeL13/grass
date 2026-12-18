@@ -384,10 +384,23 @@ fn describe_token(t: &Token) -> String {
 }
 
 /// A tiny recursive-descent parser over a token slice.
+/// Maximum nesting depth (expressions, blocks, else-if chains)
+/// and maximum length of a flat operator/index chain, counted
+/// together. Past this the parser reports a clean diagnostic
+/// instead of recursing until the compiler stack overflows or
+/// building a tree deep enough to abort later stages (audit
+/// RC-1: depth-10000 literals and 10000-term flat chains used to
+/// SIGABRT with no diagnostic; container literals were also
+/// superlinear in depth). 256 is far past hand-written code and
+/// keeps every later recursive stage (types, rc, codegen, drop)
+/// bounded by the same number.
+pub const MAX_NESTING: usize = 256;
+
 pub struct Parser<'a> {
     file: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -396,6 +409,7 @@ impl<'a> Parser<'a> {
             file,
             tokens,
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -432,6 +446,36 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    fn too_deep(&self) -> Diagnostic {
+        self.err_here(format!(
+            "this is nested too deep (limit {} levels of nesting or chained operators) — split it into smaller expressions or statements with intermediate variables",
+            MAX_NESTING
+        ))
+    }
+
+    fn enter(&mut self) -> Result<(), Diagnostic> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            self.depth -= 1;
+            return Err(self.too_deep());
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// A flat chain (`1 + 1 + ...`, `a[0][0]...`) builds a tree as
+    /// deep as the chain is long without parser recursion, so
+    /// chain length counts against the same limit.
+    fn check_chain(&self, links: usize) -> Result<(), Diagnostic> {
+        if links + self.depth > MAX_NESTING {
+            return Err(self.too_deep());
+        }
+        Ok(())
     }
 
     /// Consume a token of exactly this kind, or report what was expected.
@@ -649,6 +693,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_statement_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         match self.peek().map(|t| &t.kind) {
             Some(TokenKind::Print) => self.parse_print(),
             Some(TokenKind::If) => self.parse_if_stmt(),
@@ -786,7 +837,9 @@ impl<'a> Parser<'a> {
             self.next(); // 'else'
             if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
                 // `else if ...`: the nested if is the else body.
-                vec![self.parse_if_stmt()?]
+                // Via parse_statement so the chain counts against
+                // the nesting limit.
+                vec![self.parse_statement()?]
             } else {
                 self.expect(&TokenKind::LBrace, "'{' after 'else'")?;
                 let (body, _) = self.parse_block()?;
@@ -869,16 +922,23 @@ impl<'a> Parser<'a> {
     /// An expression. `if` starts an if-expression; anything else is
     /// a comparison.
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
-            return self.parse_if_expr();
-        }
-        self.parse_or()
+        self.enter()?;
+        let result = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
+            self.parse_if_expr()
+        } else {
+            self.parse_or()
+        };
+        self.leave();
+        result
     }
 
     /// `a || b` — lowest precedence, left-associative (v0.8).
     fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_and()?;
+        let mut links = 0;
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::OrOr)) {
+            links += 1;
+            self.check_chain(links)?;
             let tok = self.next().unwrap().clone();
             let right = self.parse_and()?;
             left = Expr::Binary {
@@ -895,7 +955,10 @@ impl<'a> Parser<'a> {
     /// `a && b` — binds tighter than `||`, looser than comparison.
     fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_comparison()?;
+        let mut links = 0;
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::AndAnd)) {
+            links += 1;
+            self.check_chain(links)?;
             let tok = self.next().unwrap().clone();
             let right = self.parse_comparison()?;
             left = Expr::Binary {
@@ -923,7 +986,9 @@ impl<'a> Parser<'a> {
             "'else' after the 'then' value of an 'if' expression",
         )?;
         let else_expr = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::If)) {
-            self.parse_if_expr()?
+            // Via parse_expr so the chain counts against the
+            // nesting limit.
+            self.parse_expr()?
         } else {
             self.expect(&TokenKind::LBrace, "'{' after 'else'")?;
             let e = self.parse_expr()?;
@@ -977,12 +1042,15 @@ impl<'a> Parser<'a> {
 
     fn parse_additive(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_multiplicative()?;
+        let mut links = 0;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokenKind::Plus) => BinOp::Add,
                 Some(TokenKind::Minus) => BinOp::Sub,
                 _ => break,
             };
+            links += 1;
+            self.check_chain(links)?;
             let op_tok = self.next().unwrap().clone();
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
@@ -998,6 +1066,7 @@ impl<'a> Parser<'a> {
 
     fn parse_multiplicative(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_unary()?;
+        let mut links = 0;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokenKind::Star) => BinOp::Mul,
@@ -1005,6 +1074,8 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Percent) => BinOp::Mod,
                 _ => break,
             };
+            links += 1;
+            self.check_chain(links)?;
             let op_tok = self.next().unwrap().clone();
             let right = self.parse_unary()?;
             left = Expr::Binary {
@@ -1056,7 +1127,12 @@ impl<'a> Parser<'a> {
                     column: tok.column,
                 });
             }
-            let expr = self.parse_unary()?;
+            // Count each '-' against the nesting limit: a long
+            // minus chain recurses here.
+            self.enter()?;
+            let expr = self.parse_unary();
+            self.leave();
+            let expr = expr?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
@@ -1071,7 +1147,10 @@ impl<'a> Parser<'a> {
     /// `-a[0]` is `-(a[0])`, and `a[0][1]` indexes a nested array.
     fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_primary()?;
+        let mut links = 0;
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+            links += 1;
+            self.check_chain(links)?;
             let bracket_tok = self.next().unwrap().clone(); // '['
             let index = self.parse_expr()?;
             self.expect(&TokenKind::RBracket, "']' after the index")?;

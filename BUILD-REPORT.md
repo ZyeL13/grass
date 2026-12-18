@@ -1731,3 +1731,58 @@ visible with nonzero exit (reverted, not committed); verbose
 mode shows per-test lines. Counts unchanged: 218 tests
 (197 Rust + 21 Go) + harness 500. Version 2.1.1 everywhere.
 Phone v2.1.1 NOT VERIFIED.
+
+## 34. v2.1.2 — Fix audit v2.1: F1 + RC-1 + F2 + RC-3 (18 Dec 2026)
+
+The first independent audit of RC+maps (target v2.1.1 `b911098`,
+base v2.0.1) verified the harness/maps/quiet test.sh and REJECTED
+on a finite blocking list. Zyel chose fix-all. Tests first, every
+new test/shape proven failing at `b911098` (fail-at-base list in
+the commit body):
+
+- **F1 HIGH** — kind proofs keyed by variable name per function:
+  a `for` variable's proof poisoned a later same-name declaration
+  (scalar released as container, segfault exit 139; container
+  leaked as scalar). Fix: proofs + declared types per-binding
+  (binding ids in scan order, scope mirrors the typechecker,
+  lowering allocates in the same order). Rule: kind/shape proofs
+  per-binding/per-value, never name-global across redeclaration.
+- **RC-1 HIGH** — compiler totality: container literals
+  superlinear in depth, depth-10000 shapes and 10000-term flat
+  chains SIGABRT with no diagnostic. Fix: parser nesting limit
+  256 (expressions/blocks/else-if/flat operator+index chains
+  counted together) with a clean `nested too deep` diagnostic;
+  compile pipeline on a 256 MB-stack thread so the limit decides,
+  not the stack. Depth-250 literal compiles in ~0.24 s release.
+- **F2 MEDIUM** — shape word `2*(child_tag+1)+kind` overflowed
+  i64 at ~62 nesting levels, silently leaking inner blocks. Fix:
+  bounded shape 0..=3 (kind + counted-children bits); release
+  recurses through child headers, deeper bits were never
+  load-bearing. Exact at every depth.
+- **RC-3 MEDIUM** — harness: exact count assertion per kind,
+  duplicate names refused (two existed: `main_wrap_index_assign`,
+  `map_alias_delete`), stderr asserted, 8 compile-error negatives
+  (cycles + deep nesting), F1 for-name-reuse templates, depth-70
+  leak shapes, early-return/break/continue heap + depth-4 shapes,
+  `--limit` labelled partial. Remaining gaps named in
+  harness/README (no allocator/poison oracle, thin string
+  lifetime, bound fraction).
+- **LOWs** — silent-default shape/release arms fail loudly on
+  invariant break; raw NUL in string literals is a diagnostic
+  (F5); `cargo fmt` clean (32 hunks); docs scoped (nesting limit,
+  trap contract per arch, binding-level immutability, empty-map
+  print, OWNERSHIP-FOUNDATION §8 + status).
+
+Verification (VM, 18 Dec 2026): `scripts/test.sh` green quiet,
+0 skips — 222 tests (201 Rust + 21 Go) and harness 529/529
+(438 enum + 8 negative + 52 corpus + 31 leak), leak-allowed 0,
+VA cap; forced RSS rerun 529/529 (one earlier RSS run 528/529
+leak-fail under parallel load, not reproduced). Clippy
+`--all-targets` clean; `go vet`/`gofmt` clean; `cargo fmt
+--check` clean; 13 examples exit 0, sieve exact. Version 2.1.2
+everywhere.
+
+Not done: independent re-audit (next), phone v2.1.2 NOT VERIFIED,
+runtime-built extreme-depth release recursion (loop-built
+containers release recursively; depth bounded by construction),
+heterogeneous values, hash table, JSON/HTTP.

@@ -121,15 +121,34 @@ fn ty_proof(ty: &IrType) -> Proof {
     }
 }
 
-/// Shape tag of a proven type (see ir.rs): scalar/string -1,
-/// container `2 * (child_tag + 1) + kind`. An `Unknown` child
-/// contributes -1 (scalar) here; callers that must be exact about
+/// Shape tag of a proven type (see ir.rs): scalar/string -1;
+/// container `kind + 2` when its children are counted references,
+/// `kind` when they are scalars (kind 0 = array, 1 = map). The
+/// encoding is bounded (0..=3) at any nesting depth: release only
+/// needs this block's kind and whether its children are counted,
+/// because it recurses through each child's own header. The
+/// pre-v2.1.2 encoding `2 * (child_tag + 1) + kind` was
+/// exponential in depth and overflowed i64 at ~62 levels,
+/// silently leaking inner blocks (audit F2). An `Unknown` child
+/// contributes scalar here; callers that must be exact about
 /// child counted-ness use the child's runtime tag instead
 /// (`ShapeSpec::FromTag`) whenever the child type is unproven.
 fn shape_of_ty(ty: &IrType) -> i64 {
     match ty {
-        IrType::Array(elem) => 2 * (shape_of_ty(elem) + 1),
-        IrType::Map(elem) => 2 * (shape_of_ty(elem) + 1) + 1,
+        IrType::Array(elem) => {
+            if matches!(**elem, IrType::Array(_) | IrType::Map(_)) {
+                2
+            } else {
+                0
+            }
+        }
+        IrType::Map(elem) => {
+            if matches!(**elem, IrType::Array(_) | IrType::Map(_)) {
+                3
+            } else {
+                1
+            }
+        }
         _ => -1,
     }
 }
@@ -139,12 +158,25 @@ fn shape_of_ty(ty: &IrType) -> i64 {
 /// value's runtime tag slot. `child_ty` is the element/value type
 /// as far as it is known; `tag_slot` is the materialised child's
 /// tag slot, present whenever the child may be unproven.
-fn shape_spec(container_ty: &IrType, child_ty: &IrType, tag_slot: Option<usize>) -> ShapeSpec {
+fn shape_spec(
+    container_ty: &IrType,
+    child_ty: &IrType,
+    tag_slot: Option<usize>,
+    has_children: bool,
+) -> ShapeSpec {
     let is_map = matches!(container_ty, IrType::Map(_));
     match child_ty {
         IrType::Unknown => match tag_slot {
             Some(ts) => ShapeSpec::FromTag { tag: ts, is_map },
-            None => ShapeSpec::Const(if is_map { 1 } else { 0 }),
+            // No children yet (empty literal): scalar-children is
+            // exact, and the first push/index-assign rewrites the
+            // header shape from the stored value. With children,
+            // an unproven child is always materialised with a tag
+            // slot; defaulting to scalar-children would silently
+            // leak counted children if that invariant ever broke
+            // (audit F3), so fail loudly.
+            None if !has_children => ShapeSpec::Const(if is_map { 1 } else { 0 }),
+            None => panic!("unproven child without a tag slot"),
         },
         _ => ShapeSpec::Const(shape_of_ty(container_ty)),
     }
@@ -177,17 +209,28 @@ struct FnKinds {
 struct Infer<'a> {
     module: &'a HirModule,
     fns: HashMap<String, FnKinds>,
-    /// Per function: variable name -> proof (params included).
-    vars: HashMap<String, HashMap<String, Proof>>,
-    /// Per function: variable name -> declared HIR type.
-    var_tys: HashMap<String, HashMap<String, IrType>>,
+    /// Per function: binding id -> (proof, declared HIR type).
+    /// Proofs are per-binding, never name-global: a for-loop
+    /// variable and a later same-name declaration are different
+    /// bindings, and the loop variable's proof must not poison
+    /// the declaration (audit v2.1 F1 — the name-global version
+    /// released a scalar as a container and leaked a container
+    /// as a scalar). Binding ids are allocated in scan order:
+    /// params first, then each Decl and For in traversal order.
+    /// Lowering allocates ids in the same order.
+    vars: HashMap<String, Vec<(Proof, IrType)>>,
+    /// Scan state for the function being scanned: name -> binding
+    /// id currently in scope (mirrors the typechecker's env: decls
+    /// persist after their block, a for variable shadows and is
+    /// restored/removed after its loop).
+    env: HashMap<String, usize>,
+    next_binding: usize,
 }
 
 impl<'a> Infer<'a> {
     fn new(module: &'a HirModule) -> Self {
         let mut fns = HashMap::new();
         let mut vars = HashMap::new();
-        let mut var_tys = HashMap::new();
         for f in &module.functions {
             fns.insert(
                 f.name.clone(),
@@ -196,39 +239,60 @@ impl<'a> Infer<'a> {
                     ret: Proof::default(),
                 },
             );
-            let mut v = HashMap::new();
-            let mut t = HashMap::new();
-            for p in &f.params {
-                v.insert(p.clone(), Proof::default());
-                t.insert(p.clone(), IrType::Unknown);
-            }
-            vars.insert(f.name.clone(), v);
-            var_tys.insert(f.name.clone(), t);
+            vars.insert(
+                f.name.clone(),
+                vec![(Proof::default(), IrType::Unknown); f.params.len()],
+            );
         }
         Infer {
             module,
             fns,
             vars,
-            var_tys,
+            env: HashMap::new(),
+            next_binding: 0,
         }
     }
 
-    fn var_proof(&self, func: &str, name: &str) -> Proof {
+    fn binding_proof(&self, func: &str, id: usize) -> Proof {
         self.vars
             .get(func)
-            .and_then(|v| v.get(name))
-            .copied()
+            .and_then(|v| v.get(id))
+            .map(|(p, _)| *p)
             .unwrap_or_default()
     }
 
+    fn var_proof(&self, func: &str, name: &str) -> Proof {
+        match self.env.get(name) {
+            Some(&id) => self.binding_proof(func, id),
+            None => Proof::default(),
+        }
+    }
+
+    fn prove_binding(&mut self, func: &str, id: usize, proof: Proof) -> bool {
+        let bindings = self.vars.entry(func.to_string()).or_default();
+        if bindings.len() <= id {
+            bindings.resize(id + 1, (Proof::default(), IrType::Unknown));
+        }
+        bindings[id].0.join(proof)
+    }
+
     fn prove_var(&mut self, func: &str, name: &str, proof: Proof) -> bool {
-        let entry = self
-            .vars
-            .entry(func.to_string())
-            .or_default()
-            .entry(name.to_string())
-            .or_default();
-        entry.join(proof)
+        match self.env.get(name).copied() {
+            Some(id) => self.prove_binding(func, id, proof),
+            None => false,
+        }
+    }
+
+    /// Allocate the next binding id in scan order (see `vars`).
+    fn alloc_binding(&mut self, func: &str, ty: IrType) -> usize {
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let bindings = self.vars.entry(func.to_string()).or_default();
+        if bindings.len() <= id {
+            bindings.resize(id + 1, (Proof::default(), IrType::Unknown));
+        }
+        bindings[id].1 = ty;
+        id
     }
 
     fn expr_proof(&self, func: &str, expr: &HirExpr) -> Proof {
@@ -348,13 +412,14 @@ impl<'a> Infer<'a> {
         let mut changed = false;
         match stmt {
             HirStmt::Decl { name, value, .. } => {
+                // A fresh binding: proofs from any earlier
+                // same-name binding (a for variable) do not carry
+                // over (audit F1).
                 let p = self.expr_proof(func, value);
-                changed |= self.prove_var(func, name, p);
-                self.var_tys
-                    .entry(func.to_string())
-                    .or_default()
-                    .insert(name.clone(), value.ty());
-                let ctx = self.var_proof(func, name);
+                let id = self.alloc_binding(func, value.ty());
+                changed |= self.prove_binding(func, id, p);
+                self.env.insert(name.clone(), id);
+                let ctx = self.binding_proof(func, id);
                 let ctx = match ctx.kind() {
                     Kind::Container => Proof::container(),
                     Kind::Scalar => Proof::scalar(),
@@ -378,7 +443,12 @@ impl<'a> Infer<'a> {
             } => {
                 changed |= self.prove_var(func, name, Proof::container());
                 changed |= self.scan_expr(func, index, Proof::scalar());
-                let elem_ctx = match self.var_tys.get(func).and_then(|t| t.get(name)) {
+                let elem_ctx = match self
+                    .env
+                    .get(name)
+                    .copied()
+                    .and_then(|id| self.vars.get(func).and_then(|v| v.get(id)).map(|(_, t)| t))
+                {
                     Some(IrType::Array(elem)) => ty_proof(elem),
                     Some(IrType::Map(elem)) => ty_proof(elem),
                     _ => Proof::default(),
@@ -408,15 +478,23 @@ impl<'a> Infer<'a> {
                 body,
                 ..
             } => {
+                // The container expression still sees any outer
+                // same-name binding; the loop variable is a fresh
+                // binding that shadows it for the body only.
                 changed |= self.scan_expr(func, array, Proof::container());
-                changed |= self.prove_var(func, var, ty_proof(elem_ty));
-                self.var_tys
-                    .entry(func.to_string())
-                    .or_default()
-                    .entry(var.clone())
-                    .or_insert_with(|| elem_ty.clone());
+                let id = self.alloc_binding(func, elem_ty.clone());
+                changed |= self.prove_binding(func, id, ty_proof(elem_ty));
+                let shadowed = self.env.insert(var.clone(), id);
                 for s in body {
                     changed |= self.scan_stmt(func, s);
+                }
+                match shadowed {
+                    Some(outer) => {
+                        self.env.insert(var.clone(), outer);
+                    }
+                    None => {
+                        self.env.remove(var);
+                    }
                 }
             }
             HirStmt::Print { value } => {
@@ -447,9 +525,19 @@ impl<'a> Infer<'a> {
             let mut changed = false;
             let funcs: Vec<HirFunction> = self.module.functions.clone();
             for f in &funcs {
-                // Parameter proofs mirror variable proofs.
-                for (i, p) in f.params.iter().enumerate() {
-                    let vp = self.var_proof(&f.name, p);
+                // Fresh scan state: params are bindings
+                // 0..params.len(), Decl/For allocate after them in
+                // traversal order (deterministic per iteration).
+                self.env = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.clone(), i))
+                    .collect();
+                self.next_binding = f.params.len();
+                // Parameter proofs mirror binding proofs.
+                for i in 0..f.params.len() {
+                    let vp = self.binding_proof(&f.name, i);
                     if let Some(fk) = self.fns.get_mut(&f.name) {
                         if let Some(pp) = fk.params.get_mut(i) {
                             changed |= pp.join(vp);
@@ -517,6 +605,10 @@ struct Lower<'a> {
     func: String,
     env: HashMap<String, VarSlot>,
     next_slot: usize,
+    /// Next binding id, allocated in the same order as Infer's
+    /// scan (params, then Decl/For in traversal order) so Decl/For
+    /// kinds come from their own binding's proof (audit F1).
+    next_binding: usize,
     /// Owned temporaries to release at flush: (slot, tag slot).
     pending: Vec<(usize, Option<usize>)>,
     /// All param/decl slots to release at return/main exit.
@@ -533,8 +625,10 @@ impl<'a> Lower<'a> {
         s
     }
 
-    fn var_kind(&self, name: &str) -> Kind {
-        self.infer.var_proof(&self.func, name).kind()
+    fn alloc_binding_kind(&mut self) -> Kind {
+        let id = self.next_binding;
+        self.next_binding += 1;
+        self.infer.binding_proof(&self.func, id).kind()
     }
 
     fn fn_kinds(&self, name: &str) -> (Vec<Kind>, Kind) {
@@ -941,7 +1035,7 @@ impl<'a> Lower<'a> {
                     IrType::Array(elem) => (**elem).clone(),
                     _ => IrType::Unknown,
                 };
-                let shape = shape_spec(ty, &elem_ty, first_tag);
+                let shape = shape_spec(ty, &elem_ty, first_tag, !elems.is_empty());
                 let slot = self.alloc();
                 out.push(IrInstr::ArrayLit {
                     slot,
@@ -1089,7 +1183,7 @@ impl<'a> Lower<'a> {
                     IrType::Array(elem) => (**elem).clone(),
                     _ => IrType::Unknown,
                 };
-                let shape = shape_spec(ty, &elem_ty, tag_slot_of(&v_m));
+                let shape = shape_spec(ty, &elem_ty, tag_slot_of(&v_m), true);
                 let slot = self.alloc();
                 out.push(IrInstr::Push {
                     slot,
@@ -1147,7 +1241,7 @@ impl<'a> Lower<'a> {
                     IrType::Map(elem) => (**elem).clone(),
                     _ => IrType::Unknown,
                 };
-                let shape = shape_spec(ty, &elem_ty, first_tag);
+                let shape = shape_spec(ty, &elem_ty, first_tag, !entries.is_empty());
                 let slot = self.alloc();
                 out.push(IrInstr::MapLit {
                     slot,
@@ -1207,9 +1301,11 @@ impl<'a> Lower<'a> {
         match kind {
             Kind::Container => out.push(IrInstr::Release { slot }),
             Kind::Unknown => {
-                if let Some(ts) = tag {
-                    out.push(IrInstr::ReleaseCond { slot, tag: ts });
-                }
+                // An unproven slot always carries a tag slot;
+                // silently skipping the release would leak if that
+                // invariant ever broke (audit F3).
+                let ts = tag.expect("unproven slot without a tag slot");
+                out.push(IrInstr::ReleaseCond { slot, tag: ts });
             }
             Kind::Scalar => {}
         }
@@ -1226,7 +1322,7 @@ impl<'a> Lower<'a> {
         let mark = self.pending.len();
         match stmt {
             HirStmt::Decl { name, value, .. } => {
-                let kind = self.var_kind(name);
+                let kind = self.alloc_binding_kind();
                 let e = self.eval(value, out);
                 let m = self.materialise(e, kind, out);
                 let slot = self.alloc();
@@ -1309,7 +1405,7 @@ impl<'a> Lower<'a> {
                 } else {
                     IrType::Array(Box::new(elem_ty.clone()))
                 };
-                let shape = shape_spec(&container_ty, &elem_ty, tag_slot_of(&m));
+                let shape = shape_spec(&container_ty, &elem_ty, tag_slot_of(&m), true);
                 if *is_map {
                     out.push(IrInstr::MapPut {
                         map_slot: vs.slot,
@@ -1387,14 +1483,11 @@ impl<'a> Lower<'a> {
                     slot: first_slot,
                     value: IrExpr::Int(1),
                 });
-                // A map loop variable holds an interned key string:
-                // always scalar, whatever the name-global kind
-                // inference concluded from other uses of the name.
-                let var_kind = if *is_map {
-                    Kind::Scalar
-                } else {
-                    self.var_kind(var)
-                };
+                // The loop variable is its own binding; a map
+                // loop variable holds an interned key string and
+                // is always scalar.
+                let binding_kind = self.alloc_binding_kind();
+                let var_kind = if *is_map { Kind::Scalar } else { binding_kind };
                 let var_slot = self.alloc();
                 let var_tag = if var_kind == Kind::Unknown {
                     Some(self.alloc())
@@ -1580,6 +1673,7 @@ impl<'a> Lower<'a> {
         self.func = func.name.clone();
         self.env.clear();
         self.next_slot = 0;
+        self.next_binding = func.params.len();
         self.pending.clear();
         self.releasable.clear();
         self.for_stack.clear();
@@ -1673,6 +1767,7 @@ pub fn lower(module: &HirModule) -> IrModule {
         func: String::new(),
         env: HashMap::new(),
         next_slot: 0,
+        next_binding: 0,
         pending: Vec::new(),
         releasable: Vec::new(),
         for_stack: Vec::new(),

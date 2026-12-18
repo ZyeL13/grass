@@ -5,8 +5,10 @@ interpreter, an exhaustive-to-a-bound small-program enumeration, a
 leak mode, and the audit-round regression corpus. Built and proven
 against v1.0.6 **before** any RC implementation exists — see
 `V106-RESULTS.md` (it catches all round-11 HIGHs). Extended with
-map shapes in v2.1.0 (500 programs). No compiler code is touched
-by this directory.
+map shapes in v2.1.0 (500 programs) and with the v2.1 audit
+shapes in v2.1.2 (529 programs: F1 for-name-reuse, F2 deep-nesting
+leak, RC-1 deep-nesting negatives, RC-3 gate integrity). No
+compiler code is touched by this directory.
 
 ## Files
 
@@ -42,8 +44,10 @@ by this directory.
 - `enumerate.py` — generates the program list deterministically,
   computes expected stdout/exit with the oracle, compiles each
   program with a given `grassc` in a temp dir outside the repo,
-  runs it (timeout, capped output), compares stdout + exit code.
-  Python stdlib only.
+  runs it (timeout, capped output), compares stdout + exit code
+  and asserts stderr (empty on success; compile-error-expected
+  negatives assert a diagnostic substring, empty stdout, and a
+  clean nonzero exit — a compiler abort fails). Python stdlib only.
 
   ```bash
   python3 harness/enumerate.py --grassc compiler/target/debug/grassc
@@ -55,10 +59,17 @@ by this directory.
   Exit code is nonzero iff there are failures (allowed leaks
   excluded). Summary prints total/pass/fail and leak failures
   separately; each failure shows source, expected vs actual.
+  Gate integrity (v2.1.2, audit RC-3): duplicate program names
+  refuse the run; the full gate (`--corpus --leak`, no `--limit`)
+  asserts exact counts per kind (438 enum + 8 negative + 52 corpus
+  + 31 leak = 529), so deleting a corpus file or template row
+  fails loudly instead of shrinking the gate; `--limit` prints a
+  PARTIAL RUN warning and skips the count assertion — it is a dev
+  loop, never the acceptance gate.
 
-- `corpus/` — 50 trigger programs: 44 audit shapes, rounds 4–11
-  (`r<round>_<id>.grass`), plus 6 map shapes (`map_*.grass`,
-  v2.1.0); expected output from the oracle, never hand-written.
+- `corpus/` — 52 trigger programs: 44 audit shapes, rounds 4–11
+  (`r<round>_<id>.grass`), 6 map shapes (`map_*.grass`, v2.1.0),
+  plus 2 v2.1-audit F1 shapes (`r212_f1*.grass`, v2.1.2); expected output from the oracle, never hand-written.
   See `corpus/README.md` for sources and the
   compile-error-by-design shapes deliberately skipped.
 
@@ -67,8 +78,8 @@ by this directory.
 
 ## Enumeration bound (what "exhaustive" means here)
 
-424 generated programs, from a template grammar covering every
-reference-placement row:
+438 generated programs, from a template grammar covering every
+reference-placement row, plus 8 compile-error-expected negatives:
 
 - **Producers** (15): element read, `first`, `id(elem)`,
   `[m[0]][0]`, `wrap(m[0])[0]`, `push([], m[0])[0]`, if-value
@@ -116,6 +127,19 @@ reference-placement row:
   dynamic key, alias write, mutate-during-iteration
   (insert visited, delete-current skips next), nested via index,
   growth sum, duplicate-key order.
+- **For-name-reuse** (6, v2.1.2): a `for` variable of one kind
+  followed by a same-name declaration of the other kind from an
+  unknown-typed map get (map-element/array-element/key loops,
+  nested shadowing, sequential loops, reuse inside a loop body) —
+  audit F1, kind proofs are per-binding.
+- **Foundation shapes** (8, v2.1.2): early return with heap locals
+  live, break/continue with heap values, depth-4 escape and
+  write-through, alias write-through, stash into a live container,
+  returned element of a temporary.
+- **Negatives** (8, v2.1.2): cycle rejection (`a[0] = a`, mutual,
+  stash, map self/stash — load-bearing for RC), polymorphic
+  container equality, and deep-nesting/flat-chain diagnostics
+  (audit RC-1). Compile must fail cleanly with the named substring.
 
 Bound statement: ≤2 helper functions + `main`, ≤~10 statements in
 main, container depth ≤3, exactly one suspect value placed in exactly
@@ -130,9 +154,20 @@ property tests (random programs from the same grammar, §4 item 5)
 cover part of that space, and the placement-table audit (§4
 item 1) is what covers the rest on paper.
 
+Known evidence gaps, re-scoped explicitly (audit RC-3): there is
+no instrumented-allocator/poison oracle (leak evidence is the
+memory cap + sentinel stdout), string lifetime coverage is thin
+(strings are literals/interned keys today), and the bound above
+covers a fraction of the foundation §4.5 cell estimate — the
+claim stays "exhaustive to this bound", with these gaps named,
+not closed by assertion.
+
 ## Leak mode
 
-`--leak` adds 26 loop-amplified variants (18 array + 8 map): the suspect shape
+`--leak` adds 31 loop-amplified variants (18 array + 8 map + 4
+deep-nesting past the old shape word's ~62-level overflow ceiling
+(array/map/mixed/polymorphic depth 70, audit F2) + 1 F1
+for-name-reuse leak shape): the suspect shape
 repeated 4× per iteration (locals renamed per repeat — Grass
 rejects redeclaration) for 200,000 iterations, run under
 leak enforcement (default cap 16384 KB): `ulimit -v` (RLIMIT_AS)
@@ -164,7 +199,7 @@ comments) marks named leak failures as allowed — that is where
 the announced (b)(1) unproven-type-element corner goes if RC
 retains it, so the allowance is explicit and reviewable, never a
 silent skip. (RC as shipped needs no allowance: shape tagging is
-exact, so the gate is 500/500 with zero allow-leak entries.)
+exact, so the gate is 529/529 with zero allow-leak entries.)
 
 ## Integrating into the test suite
 
@@ -177,9 +212,10 @@ python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
 
 A missing `python3` fails the suite loudly (Termux:
 `pkg install python`), same rule as a skipped Go test. Full run is
-~20–50 s on this VM (500 programs; compiles dominate). For a fast
-inner loop use `--limit 60` (~5 s) or drop `--leak`. The harness
-exit code is the gate: acceptance is 500/500 with no
+~20–50 s on this VM (529 programs; compiles dominate). For a fast
+inner loop use `--limit 60` (~5 s) or drop `--leak` (partial runs
+say so and are not the gate). The harness
+exit code is the gate: acceptance is 529/529 with no
 `--allow-leak` entries. When a new audit round lands, add its
 triggers to `corpus/` and, if it found a new placement composition,
 a producer/placement row to `enumerate.py` — the bound statement
