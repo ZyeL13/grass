@@ -128,8 +128,13 @@ Phone v2.1.1 was verified 18 Dec 2026 (197 Rust + 21 Go, harness
 verified (build + Hello World); its suite was not run. Phone
 v2.1.3 test.sh hung/sat 23+ minutes with no output on
 2026-12-18 (two concurrent runs, debug suite, quiet capture);
-v2.1.4 is NOT VERIFIED until `test.sh` runs green on the phone
-(225 tests + 529-program harness; leak enforcement should print
+v2.1.4's phone run timed out at the 1200s stage bound with
+174/204 Rust tests done and `audit212_f1_for_name_reuse`
+pinpointed: the RSS leak runner deadlocked on that test's
+200k-line stdout (pipe read only after exit). v2.1.5 fixes
+that (file capture + bounded waits everywhere) and is NOT
+VERIFIED until `test.sh` runs green on the phone
+(226 tests + 529-program harness; leak enforcement should print
 `rss`; expect a heartbeat line every 30s per stage and a total
 under ~10 minutes). Note programs with user functions run `main` on
 a 64 MiB-stack pthread — if that misbehaves on bionic, recursion

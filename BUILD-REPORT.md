@@ -1919,3 +1919,44 @@ expect banner v2.1.4, heartbeat lines during long stages,
 Rust 204 passed, Go 21 passed, harness 529/529 `rss`, total
 under ~10 minutes. Bionic pthread behavior still only
 confirmable on the phone.
+
+## 37. RSS pipe deadlock fix (v2.1.5, 2026-12-18)
+
+Phone evidence (v2.1.4, Termux ARM64): build PASS, then the
+Rust stage hit the 1200s stage timeout with partial output
+`174/204` and `test tests::audit212_f1_for_name_reuse has been
+running for over 60 seconds`. One test, not the suite.
+
+Mechanism: that test's leak variant runs under
+`compile_and_run_capped` and prints `a` 200,000 times
+(~400 KB stdout). On Termux the VA cap probe fails (bionic VA
+reservations), so enforcement is RSS mode: `run_rss_capped`
+piped stdout and read the pipe only after the child exited.
+Past the ~64 KB pipe buffer the child blocks on write and the
+parent polls `try_wait` forever — a textbook pipe deadlock,
+with no deadline on that wait. VM runs VA mode, where
+`Command::output()` drains concurrently, so it never showed.
+Not ARM64 codegen, not the recursion guard, not RC: reproduced
+on x86 by forcing `GRASS_LEAK_CAP_MODE=rss` (hangs >60s at
+v2.1.4; both that test and the new regression test pass in
+0.47s at v2.1.5).
+
+Fix: every subprocess wait is now file-captured and bounded.
+`run_rss_capped` stdout to file + 120s deadline kill/panic
+naming the program; VA-capped runs and the cap probe go
+through `run_bounded_capture` (file + deadline); the harness
+Python RSS branch redirects to temp files (same latent
+deadlock); the production linker `cc` invocation in
+`codegen::link` captures to a log file with a 120s deadline —
+the last unbounded wait in the compiler. New regression test
+`rss_capped_large_stdout_no_deadlock` forces the RSS runner
+directly with 200k lines of stdout, so it bites on any
+platform. Counts: 226 tests (205 Rust + 21 Go), harness
+529/529 unchanged.
+
+Verification (VM): see commit body. Phone v2.1.5 NOT VERIFIED:
+expect banner v2.1.5, heartbeat lines during long stages,
+Rust 205 passed, Go 21 passed, harness 529/529 `rss`, total
+under ~10 minutes; `audit212_f1_for_name_reuse` should pass
+in seconds. Bionic pthread behavior still only confirmable
+on the phone.

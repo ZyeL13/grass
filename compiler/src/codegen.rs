@@ -2735,23 +2735,46 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
 }
 
 /// Link an object file into an executable with the system C compiler.
+/// Bounded (v2.1.5): output goes to a temp file (no pipe to
+/// deadlock on) and the wait has a 120s deadline, so a hung
+/// linker is a named error instead of a silent infinite wait —
+/// the last unbounded subprocess wait in the compiler.
 pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let out = Command::new(&cc)
+    let log_path = obj_path.with_extension("link.log");
+    let log = std::fs::File::create(&log_path)
+        .map_err(|e| format!("could not create linker log {}: {}", log_path.display(), e))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("could not clone linker log handle: {}", e))?;
+    let mut child = Command::new(&cc)
         .arg(obj_path)
         .arg("-o")
         .arg(output)
-        .output()
+        .stdout(log)
+        .stderr(log_err)
+        .spawn()
         .map_err(|e| format!("could not run linker '{}': {} (is a C compiler installed? on Termux: pkg install clang)", cc, e))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(format!(
-            "linker '{}' failed:\n{}{}",
-            cc,
-            stdout.trim(),
-            stderr.trim()
-        ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&log_path);
+                    return Err(format!("linker '{}' timed out after 120s (killed)", cc));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("could not wait for linker '{}': {}", cc, e)),
+        }
+    };
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    if !status.success() {
+        return Err(format!("linker '{}' failed:\n{}", cc, log_text.trim()));
     }
     Ok(())
 }

@@ -732,9 +732,22 @@ def run_capped(argv, timeout, cap_kb=None, rss_allowance_kb=None,
         if cap_kb:
             resource.setrlimit(resource.RLIMIT_AS,
                                (cap_kb * 1024, cap_kb * 1024))
+    # RSS branch: stdout/stderr go to temp files, never pipes
+    # read after exit — a program printing more than the pipe
+    # buffer would block on write while we poll (the v2.1.5
+    # phone deadlock in the Rust suite's twin of this code).
+    out_file = err_file = None
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, preexec_fn=preexec)
+        if rss_allowance_kb is None:
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    preexec_fn=preexec)
+        else:
+            out_file = tempfile.TemporaryFile()
+            err_file = tempfile.TemporaryFile()
+            proc = subprocess.Popen(argv, stdout=out_file,
+                                    stderr=err_file,
+                                    preexec_fn=preexec)
     except OSError as e:
         return "", -2, str(e)
     if rss_allowance_kb is None:
@@ -753,16 +766,21 @@ def run_capped(argv, timeout, cap_kb=None, rss_allowance_kb=None,
                 samples.append(kb)
             if time.time() > deadline:
                 proc.kill()
-                out, err = proc.communicate()
-                return (out[:OUTPUT_CAP].decode(errors="replace"), -1,
-                        "timeout")
+                proc.wait()
+                out_file.seek(0)
+                return (out_file.read()[:OUTPUT_CAP]
+                        .decode(errors="replace"), -1, "timeout")
             # Spin until the first sample lands: under thread
             # contention a fast child can exit before a sleeping
             # poller ever samples it, which must not read as
             # "unenforceable" (or worse, pass).
             if samples:
                 time.sleep(0.001)
-        out, err = proc.communicate()
+        out_file.seek(0)
+        err_file.seek(0)
+        out, err = out_file.read(), err_file.read()
+        out_file.close()
+        err_file.close()
         if not samples:
             return ("", 2, "leak test cannot enforce on this platform: "
                     "VA cap probe failed and no VmRSS samples could "

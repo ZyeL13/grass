@@ -1,4 +1,4 @@
-# Grass v2.1.4 — Memory safe. Developer sane. Touch grass.
+# Grass v2.1.5 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -169,10 +169,10 @@ v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
 only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump. What
-exists is tested (225 automated tests + the 529-program proof
+exists is tested (226 automated tests + the 529-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
-JSON/HTTP arc — parked behind the independent audit of v2.1.4
+JSON/HTTP arc — parked behind the independent audit of v2.1.5
 (the v2.1 audit rejected RC as shipped in v2.1.1 on
 F1/RC-1/F2/RC-3; v2.1.2 fixed those and its re-audit passed
 with warnings — compile-time polynomial on statement-chained
@@ -183,7 +183,12 @@ debug test binary, 8 test threads, two concurrent runs, and
 quiet capture hiding all progress; v2.1.4 makes test.sh
 release-mode, 2-thread, heartbeat + stage-timeout, single-run
 locked, and bounds every compiled-program run in the suite.
-Not yet re-audited; phone v2.1.4 NOT VERIFIED).
+Its phone run then pinpointed the real hang: the RSS leak
+runner piped stdout and read it after exit, deadlocking on
+any program printing more than the pipe buffer — v2.1.5
+captures to files and bounds every subprocess wait in the
+suite, harness, and linker. Not yet re-audited; phone
+v2.1.5 NOT VERIFIED).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -497,7 +502,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-225 automated tests (204 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+226 automated tests (205 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -561,7 +566,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.1.4; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.1.5; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

@@ -208,8 +208,19 @@ stage timeout 1200 dtk dengan partial dump, lock anti
 double-run, timeout 120 dtk per program hasil compile di
 suite, alignment slot pthread. Detail: BUILD-REPORT §36.
 
-**Yang belum:** re-audit independen atas v2.1.4; verifikasi HP
-v2.1.4; optimasi elisi
+**v2.1.5 — RSS pipe deadlock fix:** run HP v2.1.4 timeout
+1200 dtk di 174/204 tes, `audit212_f1_for_name_reuse`
+terpinpoint. Mekanisme: `run_rss_capped` pipe stdout dibaca
+setelah exit; program print 200k baris > pipe buffer → child
+block di write, parent polling selamanya. VM mode VA
+menyembunyikannya; reproduksi x86 pakai
+`GRASS_LEAK_CAP_MODE=rss`. Fix: capture ke file + deadline
+120 dtk di semua subprocess wait (suite RSS/VA/probe, harness
+Python, linker `cc`), regression test
+`rss_capped_large_stdout_no_deadlock`. Detail: BUILD-REPORT §37.
+
+**Yang belum:** re-audit independen atas v2.1.5; verifikasi HP
+v2.1.5; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); nilai map heterogen (keputusan sebelum JSON).
 

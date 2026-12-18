@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.4";
+const VERSION: &str = "2.1.5";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1.4, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1.5, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -584,6 +584,42 @@ mod tests {
         };
         let stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
         let _ = std::fs::remove_file(&out_file);
+        (stdout, status.code().unwrap_or(-1))
+    }
+
+    /// Run a test-helper subprocess (VA-capped program, cap
+    /// probe) with stdout to a file and a hard deadline
+    /// (v2.1.5). `Command::output()` drains pipes but waits
+    /// forever; every subprocess wait in the suite is bounded
+    /// so a hang is a named failure, not a stage timeout.
+    fn run_bounded_capture(
+        mut cmd: Command,
+        capture: &Path,
+        what: &str,
+        timeout_secs: u64,
+    ) -> (String, i32) {
+        let stdout_file = std::fs::File::create(capture).expect("create capture file");
+        let mut child = cmd
+            .stdout(stdout_file)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {what}: {e}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait().expect("wait bounded subprocess") {
+                Some(status) => break status,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{what} timed out after {timeout_secs}s (killed)");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        };
+        let stdout = std::fs::read_to_string(capture).unwrap_or_default();
+        let _ = std::fs::remove_file(capture);
         (stdout, status.code().unwrap_or(-1))
     }
 
@@ -2381,10 +2417,13 @@ mod tests {
         let out = dir.join("probe");
         compile_file(&input, &out, false).expect("cap probe must compile");
         let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
-        let probe = Command::new("sh").arg("-c").arg(script).output();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let (probe_stdout, probe_code) =
+            run_bounded_capture(cmd, &dir.join("probe.stdout"), "cap probe", 30);
         let _ = std::fs::remove_dir_all(&dir);
-        let mode = match probe {
-            Ok(o) if o.status.code() == Some(0) && o.stdout == b"7\n" => CapMode::Va,
+        let mode = match (probe_code, probe_stdout.as_str()) {
+            (0, "7\n") => CapMode::Va,
             // Cannot start under the cap on this platform (Termux/
             // bionic VA reservations): fall back to RSS growth.
             _ => CapMode::Rss,
@@ -2419,13 +2458,26 @@ mod tests {
     }
 
     fn run_rss_capped(out: &Path, cap_kb: u64) -> (String, i32) {
-        use std::io::Read;
+        // Stdout goes to a file, never a pipe read after exit
+        // (v2.1.5): the pipe version deadlocked on any program
+        // printing more than the pipe buffer (~64 KB) — child
+        // blocks on write, parent polls try_wait forever. That
+        // is exactly the 2026-12-18 phone hang: Termux forces
+        // RSS mode, and audit212_f1_for_name_reuse's leak loop
+        // prints 200k lines. VM runs VA mode (`.output()` drains
+        // concurrently), so it never showed there. Reproduced on
+        // x86 with GRASS_LEAK_CAP_MODE=rss. A 120s deadline also
+        // bounds the wait itself, like run_binary_timeout.
         let allowance_kb = cap_kb / 2;
+        let out_file = out.with_extension("rss-stdout");
+        let stdout_file = std::fs::File::create(&out_file).expect("create RSS stdout capture");
         let mut child = Command::new(out)
-            .stdout(std::process::Stdio::piped())
+            .stdout(stdout_file)
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("run RSS-capped program");
         let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut samples: Vec<u64> = Vec::new();
         let status = loop {
             if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -2435,13 +2487,24 @@ mod tests {
             }
             match child.try_wait().expect("wait RSS-capped program") {
                 Some(status) => break status,
-                None => std::thread::sleep(std::time::Duration::from_millis(1)),
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let partial = std::fs::read_to_string(&out_file).unwrap_or_default();
+                        panic!(
+                            "RSS-capped program {} timed out after 120s \
+                             (killed); partial stdout tail: {:?}",
+                            out.display(),
+                            &partial[partial.len().saturating_sub(200)..]
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
         };
-        let mut stdout = String::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_string(&mut stdout);
-        }
+        let stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_file);
         let growth = rss_growth_kb(&samples).unwrap_or_else(|| {
             panic!(
                 "leak test cannot enforce on this platform: VA cap \
@@ -2468,14 +2531,13 @@ mod tests {
         let result = match cap_mode(cap_kb) {
             CapMode::Va => {
                 let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
-                let output = Command::new("sh")
-                    .arg("-c")
-                    .arg(script)
-                    .output()
-                    .expect("run capped program");
-                (
-                    String::from_utf8_lossy(&output.stdout).into_owned(),
-                    output.status.code().unwrap_or(-1),
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(script);
+                run_bounded_capture(
+                    cmd,
+                    &dir.join("prog.stdout"),
+                    &format!("VA-capped program {name}"),
+                    120,
                 )
             }
             CapMode::Rss => run_rss_capped(&out, cap_kb),
@@ -3781,5 +3843,29 @@ mod tests {
         let out = dir.join("prog");
         compile_file(&input, &out, false).expect("program must compile");
         let _ = run_binary_timeout(&out, 2);
+    }
+
+    #[test]
+    fn rss_capped_large_stdout_no_deadlock() {
+        // v2.1.5 regression: run_rss_capped piped stdout and
+        // read it only after exit, so a program printing more
+        // than the pipe buffer deadlocked (child blocked on
+        // write, parent polling). On the phone (RSS mode) that
+        // hung audit212_f1_for_name_reuse for the full 1200s
+        // stage timeout; VM VA mode masked it. Forcing the RSS
+        // runner directly here catches it on any platform.
+        let dir = test_dir("rss-large-stdout");
+        let input = write_source(
+            &dir,
+            "prog.grass",
+            "fn main() { i := 0; while i < 200000 { print(\"a\"); i = i + 1 } print(i) }\n",
+        );
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let (stdout, code) = run_rss_capped(&out, 49152);
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), 200_000 * 2 + 7);
+        assert!(stdout.ends_with("200000\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
