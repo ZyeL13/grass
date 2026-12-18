@@ -124,9 +124,15 @@ never passes silently.
 
 Maps (v2.1.0): `grass run examples/maps.grass` after rebuilding.
 Phone v2.1.1 was verified 18 Dec 2026 (197 Rust + 21 Go, harness
-500/500, leak enforcement `rss`). Phone v2.1.2 is NOT VERIFIED
-until `test.sh` runs green on the phone (222 tests + 529-program
-harness; leak enforcement should print `rss`).
+500/500, leak enforcement `rss`). Phone v2.1.2 toolchain was
+verified (build + Hello World); its suite was not run. Phone
+v2.1.3 is NOT VERIFIED until `test.sh` runs green on the phone
+(224 tests + 529-program harness; leak enforcement should print
+`rss`). Note v2.1.3 programs with user functions run `main` on
+a 64 MiB-stack pthread — if that misbehaves on bionic, recursion
+past the inline budget stops with `grass: recursion too deep`
+instead of crashing, and the phone run is where that gets
+confirmed.
 
 ## What Grass does NOT need on the phone
 

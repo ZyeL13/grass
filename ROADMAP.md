@@ -186,9 +186,20 @@ harness). Fix: proof per-binding, shape bounded dua bit (0..=3,
 eksak di kedalaman berapa pun), limit nesting/chain 256 dengan
 diagnostik bersih + compile di thread stack besar, harness 529
 dengan count assertion/stderr/negatif. Detail: BUILD-REPORT §34.
-Re-audit independen berikutnya.
+Re-audit: PASS WITH WARNINGS.
 
-**Yang belum:** re-audit independen atas v2.1.2; optimasi elisi
+**v2.1.3 — fix warnings re-audit v2.1.2:** compile-time
+polynomial via statement-chained type depth (fix algoritmik:
+tipe berbagi `Rc`, unify by-reference, tipe HIR per node dicap
+3 level — 800-chain 18 dtk → ~0,26 dtk), rekursi tanpa guard
+(main di thread stack 64 MiB + budget 56 MiB, error bersih
+exit 1; `f(500000)` jalan, `f(1000000)` berhenti bersih),
+harness gate load-flaky (deep-70 iterasi dipotong, timeout leak
+60 dtk, jobs 4 → 2), pointer bukti docs D1 (snapshot-push
+GitHub title-only; bukti di BUILD-REPORT + commit lokal).
+Detail: BUILD-REPORT §35, OWNERSHIP-FOUNDATION §9.
+
+**Yang belum:** re-audit independen atas v2.1.3; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); nilai map heterogen (keputusan sebelum JSON).
 
@@ -292,8 +303,13 @@ itu pekerjaan setelahnya.
   (197 Rust + 21 Go, harness 500/500 RSS). Detail: §33.
 - **v2.1.2 — Fix audit v2.1 (F1/RC-1/F2/RC-3).** 18 Des 2026
   (222 tes + harness 529). Audit v2.1 REJECT; fix test-first,
-  fail-at-base di commit body. Phone belum verifikasi, re-audit
-  independen berikutnya. Detail: BUILD-REPORT §34.
+  fail-at-base di BUILD-REPORT §34 + commit lokal `841f492`
+  (snapshot-push GitHub title-only, body tidak ikut). Re-audit
+  PASS WITH WARNINGS.
+- **v2.1.3 — Fix warnings re-audit v2.1.2.** 18 Des 2026
+  (224 tes + harness 529). Compile-time polynomial, guard
+  rekursi, harness flake, pointer docs D1. Phone belum
+  verifikasi, re-audit berikutnya. Detail: BUILD-REPORT §35.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).

@@ -76,6 +76,15 @@ EXPECTED_COUNTS = {"enum": 438, "negative": 8, "corpus": 52,
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
+# Leak programs run long loops by design; on a Termux-class CPU
+# under contention the 10s wall timeout made the gate load-flaky
+# (audit v2.1.2: deep-70 timed out 3/3 contended runs). Leak
+# runs get a scaled timeout, and the deep shapes below run far
+# fewer iterations (their per-iteration leak is ~70 blocks, so
+# 20k iterations still overshoots the cap by an order of
+# magnitude if inner blocks leak).
+RUN_TIMEOUT_LEAK = 60
+LEAK_DEEP_ITERS = 20_000
 
 HELPERS = {
     "id": "fn id(x) => x\n",
@@ -637,13 +646,17 @@ LEAK_BODIES = [
     # Audit v2.1 F2: nesting past the old shape word's ~62-level
     # overflow ceiling must not leak inner blocks.
     ("leak_deep_array70", "",
-     "r := " + "[" * 70 + "1" + "]" * 70 + "\n s = s + len(r)\n"),
+     "r := " + "[" * 70 + "1" + "]" * 70 + "\n s = s + len(r)\n",
+     LEAK_DEEP_ITERS),
     ("leak_deep_map70", "",
-     'r := ' + '{"v": ' * 70 + "1" + "}" * 70 + "\n s = s + len(r)\n"),
+     'r := ' + '{"v": ' * 70 + "1" + "}" * 70 + "\n s = s + len(r)\n",
+     LEAK_DEEP_ITERS),
     ("leak_deep_mixed70", "",
-     'r := ' + '[{"v": ' * 35 + "1" + "}]" * 35 + "\n s = s + len(r)\n"),
+     'r := ' + '[{"v": ' * 35 + "1" + "}]" * 35 + "\n s = s + len(r)\n",
+     LEAK_DEEP_ITERS),
     ("leak_deep_poly70", helpers("id"),
-     "r := id(" + "[" * 70 + "1" + "]" * 70 + ")\n s = s + len(r)\n"),
+     "r := id(" + "[" * 70 + "1" + "]" * 70 + ")\n s = s + len(r)\n",
+     LEAK_DEEP_ITERS),
     # Audit v2.1 F1 leak variant: scalar loop-key proof must not
     # make the later same-name container declaration leak.
     ("leak_for_reuse_key_container",
@@ -655,7 +668,9 @@ LEAK_BODIES = [
 
 def leak_programs(iters=LEAK_ITERS):
     progs = []
-    for name, head, body in LEAK_BODIES:
+    for entry in LEAK_BODIES:
+        name, head, body = entry[:3]
+        body_iters = entry[3] if len(entry) > 3 else iters
         # rename locals per repeat: Grass rejects redeclaration
         repeated = "".join(
             re.sub(r"\b(r|m|b|c|x|q|e|k|d)\b", rf"\g<1>{k}", body)
@@ -664,9 +679,9 @@ def leak_programs(iters=LEAK_ITERS):
             return (f"{head}fn main() {{\n i := 0\n s := 0\n"
                     f" while i < {n} {{\n {repeated} i = i + 1\n }}\n"
                     f" print(s)\n}}\n")
-        progs.append(Program(name, make(iters), kind="leak",
+        progs.append(Program(name, make(body_iters), kind="leak",
                              oracle_source=make(1000),
-                             oracle_scale=iters // 1000))
+                             oracle_scale=body_iters // 1000))
     return progs
 
 
@@ -864,13 +879,14 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
                           actual={"stdout": c_out, "exit": c_code,
                                   "stderr": c_err})
             return result
+        run_timeout = RUN_TIMEOUT_LEAK if prog.kind == "leak" else RUN_TIMEOUT
         if prog.kind == "leak" and leak_mode == "rss":
             out, code, err = run_capped(
-                [str(exe)], RUN_TIMEOUT,
+                [str(exe)], run_timeout,
                 rss_allowance_kb=leak_cap_kb // 2)
         else:
             cap = leak_cap_kb if prog.kind == "leak" else None
-            out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
+            out, code, err = run_capped([str(exe)], run_timeout, cap_kb=cap)
     result["actual"] = {"stdout": out, "exit": code, "stderr": err}
     if out == exp_out and exit_matches(exp_code, code) and err == "":
         result["status"] = "pass"
@@ -887,7 +903,7 @@ def main(argv=None):
         # Sampler subprocess: --rss-run ALLOWANCE_KB -- CMD...
         allowance = int(argv[1])
         assert argv[2] == "--"
-        out, code, err = run_capped(argv[3:], RUN_TIMEOUT,
+        out, code, err = run_capped(argv[3:], RUN_TIMEOUT_LEAK,
                                     rss_allowance_kb=allowance,
                                     _direct=True)
         sys.stdout.write(out)
@@ -905,7 +921,11 @@ def main(argv=None):
     ap.add_argument("--allow-leak", default=None,
                     help="file listing leak program names allowed to fail")
     ap.add_argument("--leak-cap-kb", type=int, default=DEFAULT_LEAK_CAP_KB)
-    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--jobs", type=int, default=2,
+                    help="parallel workers (default 2: the gate must "
+                         "be reliable on a 1.5-CPU VM and Termux-class "
+                         "phones; jobs=4 made deep leak shapes "
+                         "timeout-flaky under contention)")
     ap.add_argument("--list", action="store_true",
                     help="list generated programs and exit")
     args = ap.parse_args(argv)
@@ -924,6 +944,12 @@ def main(argv=None):
                   f"({seen[p.name]} and {p.kind})", file=sys.stderr)
             return 2
         seen[p.name] = p.kind
+    if not args.limit and not (args.corpus and args.leak) and not args.list:
+        # Flag-drop partial run (audit v2.1.2 LOW): say so, like
+        # --limit does; exit code unchanged, but nobody should
+        # mistake this for the acceptance gate.
+        print("PARTIAL RUN (full gate is --corpus --leak): "
+              "count assertion skipped; this is not the acceptance gate")
     if args.limit:
         # A partial run is a dev loop, never the acceptance gate:
         # say so, and skip the count assertion below.

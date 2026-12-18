@@ -296,7 +296,10 @@ impl<'a> Infer<'a> {
     }
 
     fn expr_proof(&self, func: &str, expr: &HirExpr) -> Proof {
-        let mut p = ty_proof(&expr.ty());
+        let mut p = match expr.ty_ref() {
+            Some(t) => ty_proof(t),
+            None => Proof::scalar(),
+        };
         match expr {
             HirExpr::Var { name, .. } => {
                 p.join(self.var_proof(func, name));
@@ -498,7 +501,11 @@ impl<'a> Infer<'a> {
                 }
             }
             HirStmt::Print { value } => {
-                changed |= self.scan_expr(func, value, ty_proof(&value.ty()));
+                let p = match value.ty_ref() {
+                    Some(t) => ty_proof(t),
+                    None => Proof::scalar(),
+                };
+                changed |= self.scan_expr(func, value, p);
             }
             HirStmt::Return { value, .. } => {
                 let p = self.expr_proof(func, value);
@@ -523,8 +530,10 @@ impl<'a> Infer<'a> {
         // parameter and return. Iterate to fixpoint.
         loop {
             let mut changed = false;
-            let funcs: Vec<HirFunction> = self.module.functions.clone();
-            for f in &funcs {
+            // References, not clones: cloning the HIR every
+            // fixpoint iteration copies every stored type.
+            let funcs: Vec<&HirFunction> = self.module.functions.iter().collect();
+            for f in funcs {
                 // Fresh scan state: params are bindings
                 // 0..params.len(), Decl/For allocate after them in
                 // traversal order (deterministic per iteration).
@@ -625,9 +634,27 @@ impl<'a> Lower<'a> {
         s
     }
 
-    fn alloc_binding_kind(&mut self) -> Kind {
+    fn alloc_binding_kind(&mut self, expected_ty: &IrType) -> Kind {
         let id = self.next_binding;
         self.next_binding += 1;
+        // Binding-id agreement assertion (audit v2.1.2 warning):
+        // Infer and Lower allocate ids by duplicated scan-order
+        // counters; if the traversals ever diverge, the declared
+        // type Infer recorded for this id will not match the
+        // binding Lower is allocating, and proofs would silently
+        // misbind. Fail loudly instead.
+        let recorded = self
+            .infer
+            .vars
+            .get(&self.func)
+            .and_then(|v| v.get(id))
+            .map(|(_, t)| t);
+        assert_eq!(
+            recorded,
+            Some(expected_ty),
+            "binding id {id} in {}: Infer/Lower scan order diverged",
+            self.func
+        );
         self.infer.binding_proof(&self.func, id).kind()
     }
 
@@ -1322,7 +1349,7 @@ impl<'a> Lower<'a> {
         let mark = self.pending.len();
         match stmt {
             HirStmt::Decl { name, value, .. } => {
-                let kind = self.alloc_binding_kind();
+                let kind = self.alloc_binding_kind(&value.ty());
                 let e = self.eval(value, out);
                 let m = self.materialise(e, kind, out);
                 let slot = self.alloc();
@@ -1486,7 +1513,7 @@ impl<'a> Lower<'a> {
                 // The loop variable is its own binding; a map
                 // loop variable holds an interned key string and
                 // is always scalar.
-                let binding_kind = self.alloc_binding_kind();
+                let binding_kind = self.alloc_binding_kind(elem_ty);
                 let var_kind = if *is_map { Kind::Scalar } else { binding_kind };
                 let var_slot = self.alloc();
                 let var_tag = if var_kind == Kind::Unknown {

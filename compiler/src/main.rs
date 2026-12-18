@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.2";
+const VERSION: &str = "2.1.3";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1.2, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1.3, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -3674,5 +3674,61 @@ mod tests {
         let (stdout, code) =
             compile_and_run("rc1-chain-ok", &format!("fn main() {{ print({chain}) }}\n"));
         assert_eq!((stdout.as_str(), code), ("200\n", 0));
+    }
+
+    // ---- audit v2.1.2 PASS-WITH-WARNINGS residuals (v2.1.3):
+    // tests written first, proven failing at 1accd7f ----
+
+    #[test]
+    fn audit213_chained_type_depth_compiles_fast() {
+        // Statement-chained type depth (`x0 := [x]`, `x1 := [x0]`,
+        // ...) bypassed the parser nesting limit and compile time
+        // grew polynomially (800 decls ~18s release at 1accd7f):
+        // `ir_ty` re-resolved (full clone) at every nesting level.
+        // 800 chained decls must compile and run quickly and
+        // exactly; the elapsed bound is generous for slow CI but
+        // far below the old polynomial curve in a debug build.
+        let mut src = String::from("fn main() {\n x := [1]\n x0 := [x]\n");
+        for i in 1..800 {
+            src.push_str(&format!(" x{i} := [x{}]\n", i - 1));
+        }
+        src.push_str(" print(len(x799))\n}\n");
+        let start = std::time::Instant::now();
+        let (stdout, code) = compile_and_run("audit213-chain800", &src);
+        let elapsed = start.elapsed();
+        assert_eq!((stdout.as_str(), code), ("1\n", 0));
+        assert!(
+            elapsed.as_secs() < 10,
+            "chained type depth compile+run took {elapsed:?} (polynomial regression?)"
+        );
+    }
+
+    #[test]
+    fn audit213_recursion_depth_guarded() {
+        // Unbounded recursion segfaulted (exit 139, no diagnostic)
+        // at f(1000000) on 1accd7f. Deep-but-legal recursion keeps
+        // working; past the stack budget the program must stop
+        // with a clean message and exit 1, never a signal.
+        let (stdout, code) = compile_and_run(
+            "audit213-rec-ok",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(100000)) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("100000\n", 0));
+        let (stdout, code) = compile_and_run(
+            "audit213-rec-overflow",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(1000000)) }\n",
+        );
+        assert_eq!(code, 1, "stdout: {stdout:?}");
+        assert!(
+            stdout.contains("recursion too deep"),
+            "clean recursion diagnostic expected, got {stdout:?}"
+        );
+        // Mutual recursion is guarded by the same budget.
+        let (stdout, code) = compile_and_run(
+            "audit213-rec-mutual",
+            "fn even(n) { if n == 0 { return true } return odd(n - 1) }\nfn odd(n) { if n == 0 { return false } return even(n - 1) }\nfn main() { print(even(1000000)) }\n",
+        );
+        assert_eq!(code, 1, "stdout: {stdout:?}");
+        assert!(stdout.contains("recursion too deep"), "got {stdout:?}");
     }
 }

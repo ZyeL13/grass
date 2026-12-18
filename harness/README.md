@@ -207,14 +207,20 @@ Integrated since v2.0.0: `scripts/test.sh` runs the harness after
 the Go tests, against the release `grassc` it just built:
 
 ```bash
-python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
+python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
 ```
 
 A missing `python3` fails the suite loudly (Termux:
 `pkg install python`), same rule as a skipped Go test. Full run is
 ~20–50 s on this VM (529 programs; compiles dominate). For a fast
-inner loop use `--limit 60` (~5 s) or drop `--leak` (partial runs
-say so and are not the gate). The harness
+inner loop use `--limit 60` (~5 s) or drop `--leak`/`--corpus`
+(partial runs print a PARTIAL RUN banner and are not the gate).
+Default `--jobs 2` (v2.1.3): at `--jobs 4` the deep-70 leak
+shapes timed out under CPU contention (526–528/529 on a
+1.5-CPU VM; the phone is slower), so the deep shapes also run
+20k iterations instead of 200k — their per-iteration leak is
+~70 blocks, still an order of magnitude past the cap if inner
+blocks leak — and leak runs get a 60 s timeout. The harness
 exit code is the gate: acceptance is 529/529 with no
 `--allow-leak` entries. When a new audit round lands, add its
 triggers to `corpus/` and, if it found a new placement composition,

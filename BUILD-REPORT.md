@@ -1738,7 +1738,10 @@ The first independent audit of RC+maps (target v2.1.1 `b911098`,
 base v2.0.1) verified the harness/maps/quiet test.sh and REJECTED
 on a finite blocking list. Zyel chose fix-all. Tests first, every
 new test/shape proven failing at `b911098` (fail-at-base list in
-the commit body):
+the local commit body, `841f492`; note the GitHub snapshot-push
+commits are title-only — the push tooling does not transfer
+commit bodies — so the list is not visible on GitHub; this
+section is the in-repo record):
 
 - **F1 HIGH** — kind proofs keyed by variable name per function:
   a `for` variable's proof poisoned a later same-name declaration
@@ -1786,3 +1789,66 @@ Not done: independent re-audit (next), phone v2.1.2 NOT VERIFIED,
 runtime-built extreme-depth release recursion (loop-built
 containers release recursively; depth bounded by construction),
 heterogeneous values, hash table, JSON/HTTP.
+
+## 35. v2.1.3 — Fix v2.1.2 re-audit warnings (18 Dec 2026)
+
+The re-audit of v2.1.2 (`1accd7f`) closed F1/RC-1/F2 by
+execution and PASSED WITH WARNINGS. Zyel chose fix-warnings
+before JSON. Tests first where applicable, proven failing at
+`1accd7f` (list in the local commit body; GitHub snapshot-push
+commits are title-only, so this section is the in-repo record —
+that gap was itself warning D1, now fixed in the docs):
+
+- **Compile-time polynomial (statement-chained type depth).**
+  `x1 := [x0]`, `x2 := [x1]`, ... bypasses the 256 literal
+  limit; 800 decls took ~18 s release, 2,000 timed out.
+  Algorithmic fix, no new cap: container types share by `Rc`,
+  unify/occurs/substitute walk by reference (head bindings
+  only), `describe` caps depth, HIR node types cap at three
+  container levels (consumers read at most two; full type
+  stays in the checker), RC kind inference reads types by
+  reference. Measured release: 800-chain 0.26 s, 2,000-chain
+  0.40 s, 5,000-chain 1.2 s, all run correctly. One regression
+  caught by the suite during the fix: same-variable unify
+  through a var-to-var binding tripped occurs (8 tests);
+  equality arm restored, suite green.
+- **Recursion guard.** `f(1000000)` segfaulted 139, no
+  diagnostic. Now `main` runs on a dedicated 64 MiB-stack
+  pthread when user functions exist; every function entry
+  compares its frame address to a 56 MiB budget below main's
+  frame and stops with `grass: recursion too deep (stack
+  budget exceeded; split the recursion or use a loop)` +
+  exit 1. Byte budget, not call count: large frames trip
+  sooner. Inline fallback (pthread failure) keeps a
+  conservative 7.5 MiB budget. Verified: `f(100000)` and
+  `f(500000)` print; `f(1000000)`, mutual even/odd 1,000,000,
+  and a 50-local frame at depth 100,000 stop cleanly exit 1.
+- **Harness gate load-flaky.** Deep-70 leak shapes timed out
+  at `--jobs 4` under contention (526–528/529). Deep shapes
+  now run 20k iterations (was 200k; per-iteration leak ~70
+  blocks still overshoots the cap by an order of magnitude),
+  leak runs get a 60 s timeout, default jobs 4 → 2 (harness
+  and `scripts/test.sh`). Proof: full gate under 4 busy-loop
+  CPU hogs on this 1.5-CPU VM — VA 529/529 (114.5 s), forced
+  RSS 529/529 (85.5 s), leak-allowed 0 both.
+- **D1 docs false pointer.** BUILD-REPORT §34,
+  OWNERSHIP-FOUNDATION §8, ROADMAP cited the fail-at-base
+  list "in the commit body"; GitHub snapshot commits are
+  title-only. Docs now point at BUILD-REPORT sections + local
+  commit hashes and state the limitation.
+- **Cheap LOWs:** binding-id agreement assertion between the
+  kind-proof scan and lowering (audit warning #5); PARTIAL
+  RUN banner when `--corpus`/`--leak` are dropped, not just
+  `--limit` (verified: `--leak` alone banners, exit 0).
+
+Verification (VM, 18 Dec 2026): `scripts/test.sh` green quiet,
+0 skips — 224 tests (203 Rust + 21 Go) and harness 529/529
+(438 enum + 8 negative + 52 corpus + 31 leak), leak-allowed 0;
+contended VA+RSS gate runs above. Clippy `--all-targets`
+clean; `go vet`/`gofmt` clean; `cargo fmt --check` clean; 13
+examples exit 0, sieve exact. Version 2.1.3 everywhere.
+
+Not done: independent re-audit (next), phone v2.1.3 NOT
+VERIFIED (pthread stack + guard on bionic unconfirmed),
+runtime-built extreme-depth release recursion, heterogeneous
+values, hash table, JSON/HTTP.

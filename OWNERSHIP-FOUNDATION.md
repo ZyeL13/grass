@@ -6,8 +6,10 @@ v1.0.6, `harness/V200-RESULTS.md` records 334/334 under RC; §6
 records the tagging deviation from stage (b)(1)). Maps added
 v2.1.0 (§7); the first independent audit of RC+maps (v2.1 audit,
 target v2.1.1) REJECTED on F1/RC-1/F2/RC-3, fixed in v2.1.2
-(§8) — re-audit pending, phone v2.1.2 NOT VERIFIED (phone
-v2.1.1 verified 2026-12-18, harness 500/500 RSS). Sections 1–5
+(§8); its re-audit PASSED WITH WARNINGS and v2.1.3 (§9) is the
+warnings fix round — re-audit pending, phone v2.1.3 NOT VERIFIED
+(phone v2.1.1 verified 2026-12-18, harness 500/500 RSS; phone
+v2.1.2 toolchain verified, suite not run). Sections 1–5
 are the historical v1.0.6 audit verbatim: their semantics
 (provenance, clones, declared leaks, dialog) were replaced, not
 preserved, by §6. Written 2026-12-16 after
@@ -665,6 +667,54 @@ invariant itself survived; three mechanisms under it did not:
   contract, binding-level immutability, empty-map print).
 
 Evidence: tests-first, every new test/shape proven failing at
-`b911098` (list in the v2.1.2 commit body); harness 529/529,
-leak-allowed 0. Exhaustive-to-the-bound, not formal proof.
-Re-audit and phone verification pending.
+`b911098` (list in BUILD-REPORT §34 and the local v2.1.2 commit
+body `841f492`; GitHub snapshot-push commits are title-only, so
+the body is not on GitHub — BUILD-REPORT is the in-repo record);
+harness 529/529, leak-allowed 0. Exhaustive-to-the-bound, not
+formal proof. Re-audit passed with warnings; see §9.
+
+## 9. v2.1.2 re-audit warnings fix round (v2.1.3, 2026-12-18)
+
+The re-audit of v2.1.2 (`1accd7f`) closed both HIGHs and F2 by
+execution and PASSED WITH WARNINGS. The invariant was not in
+question; the residuals were totality/evidence around it:
+
+- **Compile-time polynomial via statement-chained type depth.**
+  `x1 := [x0]`, `x2 := [x1]`, ... bypasses the 256 literal limit
+  (each statement is shallow) and compiled in cubic time (800
+  decls ~18 s release, 2,000 timeout): types were deep-cloned
+  per node and per unify step. Fix is algorithmic, no new cap:
+  container types share by `Rc`, unify/occurs/substitute walk by
+  reference, diagnostics cap described depth, and the type
+  stored per HIR node is capped at three container levels
+  (every consumer — kind proof, shape, one-level print, index
+  element kind — reads at most two; the full type stays in the
+  checker). 800-chain ~0.26 s, 5,000-chain ~1.2 s release.
+- **Unguarded recursion.** `f(1000000)` segfaulted (139) with no
+  diagnostic. Fix: `main` runs on a dedicated 64 MiB-stack
+  thread when user functions exist, and every function entry
+  checks its frame address against a 56 MiB budget below
+  main's frame, stopping with `grass: recursion too deep ...`
+  + exit 1. A byte budget, not a call count, so large frames
+  trip sooner. Inline fallback (thread creation failure) uses
+  a conservative 7.5 MiB budget. `f(100000)` and `f(500000)`
+  run; `f(1000000)` and mutual recursion stop cleanly.
+- **Load-flaky harness gate.** Deep-70 leak shapes timed out
+  under `--jobs 4` contention (526–528/529). Fix: deep shapes
+  run 20k iterations instead of 200k (per-iteration leak is
+  ~70 blocks, so a leak still overshoots the cap by an order
+  of magnitude), leak runs get a 60 s timeout, default jobs
+  4 → 2 in the harness and `scripts/test.sh`.
+- **D1 docs false pointer.** Docs cited the fail-at-base list
+  "in the commit body", but GitHub snapshot-push commits are
+  title-only. Docs now point at BUILD-REPORT sections + local
+  commit hashes and state the snapshot limitation.
+- **Cheap LOWs:** binding-id agreement assertion between the
+  kind-proof scan and lowering; partial-run banner when
+  `--corpus`/`--leak` flags are dropped (not just `--limit`).
+
+Evidence: tests-first (`audit213_*` proven failing at
+`1accd7f`: chained-depth compile 29.83 s debug vs the 10 s
+bound; recursion died by signal), harness 529/529,
+leak-allowed 0, contended gate runs green. Detail:
+BUILD-REPORT §35. Re-audit and phone verification pending.

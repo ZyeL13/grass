@@ -1,4 +1,4 @@
-# Grass v2.1.2 — Memory safe. Developer sane. Touch grass.
+# Grass v2.1.3 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -169,12 +169,16 @@ v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
 only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump. What
-exists is tested (222 automated tests + the 529-program proof
+exists is tested (224 automated tests + the 529-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
-JSON/HTTP arc — parked behind the independent re-audit of
-v2.1.2 (the v2.1 audit rejected RC as shipped in v2.1.1 on
-F1/RC-1/F2/RC-3; v2.1.2 is the fix round, not yet re-audited).
+JSON/HTTP arc — parked behind the independent audit of v2.1.3
+(the v2.1 audit rejected RC as shipped in v2.1.1 on
+F1/RC-1/F2/RC-3; v2.1.2 fixed those and its re-audit passed
+with warnings — compile-time polynomial on statement-chained
+type depth, unguarded recursion, a load-flaky harness gate, and
+a docs evidence pointer; v2.1.3 is that warnings fix round, not
+yet re-audited).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -253,7 +257,22 @@ array, or map comparison, no string indexing, no chained comparisons
 operator/index chains (`1 + 1 + ...`, `a[0][0]...`) counted
 together; past it the compiler reports `nested too deep` with the
 limit instead of recursing until it aborts, and container literals
-within the limit compile in non-exponential time. Division or
+within the limit compile in non-exponential time. Type depth
+built across statements (`x1 := [x0]`, `x2 := [x1]`, ...) is not
+capped by that limit and does not need to be: inference shares
+types by reference and caps the type stored per HIR node at three
+container levels (every consumer reads at most two), so an
+800-deep chain compiles in well under a second and a 5,000-deep
+chain in about a second on the dev VM (v2.1.3; before, 800 took
+~18s and 2,000 timed out). Runtime recursion is bounded by a
+stack budget, not a call count: `main` runs on a dedicated
+64 MiB-stack thread and every function entry checks its frame
+against a 56 MiB budget, stopping with `grass: recursion too
+deep ...` and exit 1 instead of segfaulting (v2.1.3; before,
+`f(1000000)` died by signal with no message). Small frames
+recurse roughly 500,000 deep; functions with many locals trip
+the budget sooner. If the thread cannot be created the program
+runs inline under a conservative 7.5 MiB budget. Division or
 remainder by zero traps at runtime: the process dies by signal
 (SIGILL, exit 132, on ARM64 for both `/` and `%`; on x86_64 `/`
 is SIGILL/132 and `%` is SIGFPE/136), with no Grass-level message
@@ -473,7 +492,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-222 automated tests (201 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+224 automated tests (203 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -537,7 +556,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.1.2; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.1.3; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

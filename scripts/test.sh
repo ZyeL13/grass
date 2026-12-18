@@ -126,6 +126,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: python3 not found; the proof harness cannot run (Termux: pkg install python)" >&2
     exit 1
 fi
-python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
+python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
 
 echo "== All tests passed =="

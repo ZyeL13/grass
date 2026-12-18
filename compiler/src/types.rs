@@ -49,6 +49,7 @@
 //! `line` and `column`, and every error here uses both.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::ast::{BinOp, Expr, FnBody, FnDef, Program, Stmt, UnaryOp};
 use crate::diag::Diagnostic;
@@ -77,23 +78,44 @@ impl IrType {
     /// How the type is named in an error message, with an article:
     /// "a number", "an array of strings".
     fn describe(&self) -> String {
+        self.describe_at(0)
+    }
+
+    // Depth-capped: statement-chained types can nest thousands of
+    // levels (audit v2.1.2 residual), and an uncapped recursive
+    // description is quadratic string copying on top of an
+    // unreadable message. Three levels name the shape; deeper
+    // nesting collapses to an ellipsis.
+    fn describe_at(&self, depth: usize) -> String {
         match self {
             IrType::Int => "a number".to_string(),
             IrType::Str => "a string".to_string(),
             IrType::Bool => "true/false".to_string(),
-            IrType::Array(elem) => format!("an array of {}", elem.describe_plural()),
-            IrType::Map(elem) => format!("a map of {}", elem.describe_plural()),
+            IrType::Array(elem) if depth < 3 => {
+                format!("an array of {}", elem.describe_plural_at(depth + 1))
+            }
+            IrType::Map(elem) if depth < 3 => {
+                format!("a map of {}", elem.describe_plural_at(depth + 1))
+            }
+            IrType::Array(_) => "a deeply nested array".to_string(),
+            IrType::Map(_) => "a deeply nested map".to_string(),
             IrType::Unknown => "a value of unknown type".to_string(),
         }
     }
 
-    fn describe_plural(&self) -> String {
+    fn describe_plural_at(&self, depth: usize) -> String {
         match self {
             IrType::Int => "numbers".to_string(),
             IrType::Str => "strings".to_string(),
             IrType::Bool => "true/false values".to_string(),
-            IrType::Array(elem) => format!("arrays of {}", elem.describe_plural()),
-            IrType::Map(elem) => format!("maps of {}", elem.describe_plural()),
+            IrType::Array(elem) if depth < 3 => {
+                format!("arrays of {}", elem.describe_plural_at(depth + 1))
+            }
+            IrType::Map(elem) if depth < 3 => {
+                format!("maps of {}", elem.describe_plural_at(depth + 1))
+            }
+            IrType::Array(_) => "deeply nested arrays".to_string(),
+            IrType::Map(_) => "deeply nested maps".to_string(),
             IrType::Unknown => "values of unknown type".to_string(),
         }
     }
@@ -108,8 +130,14 @@ enum Ty {
     Int,
     Str,
     Bool,
-    Array(Box<Ty>),
-    Map(Box<Ty>),
+    // Rc, not Box: cloning a statement-chained type must be
+    // O(1), or every variable use copies O(depth) nodes and
+    // compile time goes polynomial (audit v2.1.2 residual).
+    Array(Rc<Ty>),
+    Map(Rc<Ty>),
+    // Never constructed today; kept so unify/ir_ty semantics for
+    // an unconstrained type stay explicit if a producer appears.
+    #[allow(dead_code)]
     Unknown,
     Var(usize),
 }
@@ -218,6 +246,24 @@ pub enum HirExpr {
 }
 
 impl HirExpr {
+    /// The stored type by reference, when the node carries one.
+    /// Kind/shape readers use this instead of `ty()`: cloning a
+    /// statement-chained type is O(depth) per read and made
+    /// compile time polynomial (audit v2.1.2 residual).
+    pub fn ty_ref(&self) -> Option<&IrType> {
+        match self {
+            HirExpr::Var { ty, .. }
+            | HirExpr::Bin { ty, .. }
+            | HirExpr::If { ty, .. }
+            | HirExpr::Call { ty, .. }
+            | HirExpr::ArrayLit { ty, .. }
+            | HirExpr::Index { ty, .. }
+            | HirExpr::Push { ty, .. }
+            | HirExpr::MapLit { ty, .. } => Some(ty),
+            _ => None,
+        }
+    }
+
     /// The type of this value. Lowering reads it to decide how to
     /// print a value and how to store it.
     pub fn ty(&self) -> IrType {
@@ -429,21 +475,53 @@ impl<'a> Checker<'a> {
                 Some(t) => self.resolve(t),
                 None => Ty::Var(*i),
             },
-            Ty::Array(elem) => Ty::Array(Box::new(self.resolve(elem))),
-            Ty::Map(elem) => Ty::Map(Box::new(self.resolve(elem))),
+            Ty::Array(elem) => Ty::Array(Rc::new(self.resolve(elem))),
+            Ty::Map(elem) => Ty::Map(Rc::new(self.resolve(elem))),
             t => t.clone(),
+        }
+    }
+
+    /// Follow only the head variable bindings, by reference: no
+    /// clone of the nested type. Hot paths (ir_ty, occurs,
+    /// try_unify, substitute) walk with this; a full `resolve`
+    /// clone per nesting level made statement-chained type depth
+    /// compile in polynomial time (audit v2.1.2 residual: 800
+    /// chained decls ~18s release).
+    fn resolve_ref<'s>(&'s self, ty: &'s Ty) -> &'s Ty {
+        match ty {
+            Ty::Var(i) => match self.vars.get(*i).and_then(|b| b.as_ref()) {
+                Some(t) => self.resolve_ref(t),
+                None => ty,
+            },
+            t => t,
         }
     }
 
     /// The concrete IR type for a checker type, for the HIR nodes.
     /// An unbound variable (or Unknown) becomes `Unknown`.
+    /// O(depth), one walk, no intermediate clones.
     fn ir_ty(&self, ty: &Ty) -> IrType {
-        match self.resolve(ty) {
+        self.ir_ty_at(ty, 0)
+    }
+
+    /// Depth-capped at 3 container levels: every HIR/IR consumer
+    /// (kind proof, header shape, one-level printing, index
+    /// element kind) reads at most the top two levels, and the
+    /// cap keeps the stored type O(1) however deep the checker
+    /// type nests across statements. The innermost capped level
+    /// is `Array(Unknown)`/`Map(Unknown)`, which still proves
+    /// "counted container children" to shape/kind readers; the
+    /// full type lives on in the checker for diagnostics and
+    /// print-nesting rejection.
+    fn ir_ty_at(&self, ty: &Ty, depth: usize) -> IrType {
+        match self.resolve_ref(ty) {
             Ty::Int => IrType::Int,
             Ty::Str => IrType::Str,
             Ty::Bool => IrType::Bool,
-            Ty::Array(elem) => IrType::Array(Box::new(self.ir_ty(&elem))),
-            Ty::Map(elem) => IrType::Map(Box::new(self.ir_ty(&elem))),
+            Ty::Array(elem) if depth < 3 => IrType::Array(Box::new(self.ir_ty_at(elem, depth + 1))),
+            Ty::Map(elem) if depth < 3 => IrType::Map(Box::new(self.ir_ty_at(elem, depth + 1))),
+            Ty::Array(_) => IrType::Array(Box::new(IrType::Unknown)),
+            Ty::Map(_) => IrType::Map(Box::new(IrType::Unknown)),
             Ty::Unknown | Ty::Var(_) => IrType::Unknown,
         }
     }
@@ -456,10 +534,10 @@ impl<'a> Checker<'a> {
     /// occurs check: binding `var` to a type containing itself
     /// would need an infinite type.
     fn occurs(&self, var: usize, ty: &Ty) -> bool {
-        match self.resolve(ty) {
-            Ty::Var(v) => v == var,
-            Ty::Array(elem) => self.occurs(var, &elem),
-            Ty::Map(elem) => self.occurs(var, &elem),
+        match self.resolve_ref(ty) {
+            Ty::Var(v) => *v == var,
+            Ty::Array(elem) => self.occurs(var, elem),
+            Ty::Map(elem) => self.occurs(var, elem),
             _ => false,
         }
     }
@@ -469,21 +547,65 @@ impl<'a> Checker<'a> {
     /// unknown value carries no information, so it must not erase
     /// information a later unification would provide.
     fn try_unify(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyFail> {
-        let a = self.resolve(a);
-        let b = self.resolve(b);
-        match (&a, &b) {
-            (x, y) if x == y => Ok(()),
-            (Ty::Array(x), Ty::Array(y)) => self.try_unify(x, y),
-            (Ty::Map(x), Ty::Map(y)) => self.try_unify(x, y),
-            (Ty::Var(i), t) | (t, Ty::Var(i)) if *t != Ty::Unknown => {
-                if self.occurs(*i, t) {
-                    return Err(UnifyFail::Infinite);
+        // Walk by reference (head bindings only); the one clone
+        // left is the binding itself. Resolving both sides into
+        // fresh trees first was O(depth) allocation per level and
+        // made chained type depth polynomial.
+        enum Act {
+            Done,
+            Bind(usize, Ty),
+            Conflict,
+            // Children to unify: references into the caller's
+            // trees when both sides are concrete containers, or
+            // owned clones when a bound variable supplied the
+            // container (one O(depth) clone, then concrete).
+            RecurseRef,
+            RecurseOwned(Ty, Ty),
+        }
+        let act = {
+            let ra = self.resolve_ref(a);
+            let rb = self.resolve_ref(b);
+            match (ra, rb) {
+                (Ty::Unknown, _) | (_, Ty::Unknown) => Act::Done,
+                // Same variable (possibly reached through a
+                // var-to-var binding): already unified. Without
+                // this, occurs() sees the variable inside itself.
+                (Ty::Var(i), Ty::Var(j)) if i == j => Act::Done,
+                (Ty::Array(x), Ty::Array(y)) | (Ty::Map(x), Ty::Map(y)) => {
+                    if matches!(a, Ty::Array(_) | Ty::Map(_))
+                        && matches!(b, Ty::Array(_) | Ty::Map(_))
+                    {
+                        Act::RecurseRef
+                    } else {
+                        Act::RecurseOwned((**x).clone(), (**y).clone())
+                    }
                 }
-                self.vars[*i] = Some(t.clone());
+                (Ty::Var(i), t) | (t, Ty::Var(i)) => {
+                    if self.occurs(*i, t) {
+                        return Err(UnifyFail::Infinite);
+                    }
+                    Act::Bind(*i, t.clone())
+                }
+                (x, y) if x == y => Act::Done,
+                _ => Act::Conflict,
+            }
+        };
+        match act {
+            Act::Done => Ok(()),
+            Act::Conflict => Err(UnifyFail::Conflict),
+            Act::Bind(i, t) => {
+                self.vars[i] = Some(t);
                 Ok(())
             }
-            (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(()),
-            _ => Err(UnifyFail::Conflict),
+            Act::RecurseOwned(x, y) => self.try_unify(&x, &y),
+            Act::RecurseRef => {
+                let (x, y) = match (a, b) {
+                    (Ty::Array(x), Ty::Array(y)) => (x, y),
+                    (Ty::Map(x), Ty::Map(y)) => (x, y),
+                    _ => unreachable!("recurse decided above"),
+                };
+                self.try_unify(x, y)
+            }
         }
     }
 
@@ -514,11 +636,11 @@ impl<'a> Checker<'a> {
     /// parameter the body pinned to `Array(Var)` instantiates to
     /// `Array(fresh)` when the element variable is quantified.
     fn substitute(&self, ty: &Ty, map: &HashMap<usize, Ty>) -> Ty {
-        match self.resolve(ty) {
-            Ty::Var(v) => map.get(&v).cloned().unwrap_or(Ty::Var(v)),
-            Ty::Array(elem) => Ty::Array(Box::new(self.substitute(&elem, map))),
-            Ty::Map(elem) => Ty::Map(Box::new(self.substitute(&elem, map))),
-            t => t,
+        match self.resolve_ref(ty) {
+            Ty::Var(v) => map.get(v).cloned().unwrap_or(Ty::Var(*v)),
+            Ty::Array(elem) => Ty::Array(Rc::new(self.substitute(elem, map))),
+            Ty::Map(elem) => Ty::Map(Rc::new(self.substitute(elem, map))),
+            t => t.clone(),
         }
     }
 
@@ -961,7 +1083,7 @@ impl<'a> Checker<'a> {
                     Some(t) => t,
                     None => self.fresh_var(),
                 };
-                let arr_ty = Ty::Array(Box::new(elem_ty));
+                let arr_ty = Ty::Array(Rc::new(elem_ty));
                 Ok((
                     HirExpr::ArrayLit {
                         elems: hir_elems,
@@ -995,7 +1117,7 @@ impl<'a> Checker<'a> {
                             *column,
                             format!("an array index must be a number (found {})", id),
                         )?;
-                        (*elem, false)
+                        ((*elem).clone(), false)
                     }
                     Ty::Map(elem) => {
                         let id = self.describe(&index_ty);
@@ -1006,12 +1128,12 @@ impl<'a> Checker<'a> {
                             *column,
                             format!("a map key must be a string (found {})", id),
                         )?;
-                        (*elem, true)
+                        ((*elem).clone(), true)
                     }
                     Ty::Var(v) => {
                         let elem = self.fresh_var();
                         if matches!(self.resolve(&index_ty), Ty::Str) {
-                            self.vars[v] = Some(Ty::Map(Box::new(elem.clone())));
+                            self.vars[v] = Some(Ty::Map(Rc::new(elem.clone())));
                             (elem, true)
                         } else {
                             let id = self.describe(&index_ty);
@@ -1022,7 +1144,7 @@ impl<'a> Checker<'a> {
                                 *column,
                                 format!("an array index must be a number (found {})", id),
                             )?;
-                            self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                            self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                             (elem, false)
                         }
                     }
@@ -1068,7 +1190,7 @@ impl<'a> Checker<'a> {
                 let ad = self.describe(&array_ty);
                 self.unify_or(
                     &array_ty,
-                    &Ty::Array(Box::new(elem.clone())),
+                    &Ty::Array(Rc::new(elem.clone())),
                     *line,
                     *column,
                     format!("push(...) needs an array first (found {})", ad),
@@ -1082,7 +1204,7 @@ impl<'a> Checker<'a> {
                     *column,
                     format!("push(...) value is {} but the array holds {}", vd, ed),
                 )?;
-                let result_ty = Ty::Array(Box::new(elem));
+                let result_ty = Ty::Array(Rc::new(elem));
                 Ok((
                     HirExpr::Push {
                         array: Box::new(hir_array),
@@ -1104,7 +1226,7 @@ impl<'a> Checker<'a> {
                         // its length; only the unproven case pins,
                         // because inference has no union types.)
                         let elem = self.fresh_var();
-                        self.vars[v] = Some(Ty::Array(Box::new(elem)));
+                        self.vars[v] = Some(Ty::Array(Rc::new(elem)));
                         false
                     }
                     Ty::Unknown => {
@@ -1174,7 +1296,7 @@ impl<'a> Checker<'a> {
                     Some(t) => t,
                     None => self.fresh_var(),
                 };
-                let map_ty = Ty::Map(Box::new(elem_ty));
+                let map_ty = Ty::Map(Rc::new(elem_ty));
                 Ok((
                     HirExpr::MapLit {
                         entries: hir_entries,
@@ -1242,7 +1364,7 @@ impl<'a> Checker<'a> {
         let md = self.describe(&map_ty);
         self.unify_or(
             &map_ty,
-            &Ty::Map(Box::new(elem)),
+            &Ty::Map(Rc::new(elem)),
             line,
             column,
             format!("{}(...) needs a map first (found {})", name, md),
@@ -1406,7 +1528,7 @@ impl<'a> Checker<'a> {
                             *column,
                             format!("an array index must be a number (found {})", id),
                         )?;
-                        *elem
+                        (*elem).clone()
                     }
                     Ty::Map(elem) => {
                         let id = self.describe(&index_ty);
@@ -1417,14 +1539,14 @@ impl<'a> Checker<'a> {
                             *column,
                             format!("a map key must be a string (found {})", id),
                         )?;
-                        *elem
+                        (*elem).clone()
                     }
                     Ty::Var(v) => {
                         // Same pinning rule as index reads: a string
                         // key pins a map, anything else an array.
                         let elem = self.fresh_var();
                         if is_map {
-                            self.vars[v] = Some(Ty::Map(Box::new(elem.clone())));
+                            self.vars[v] = Some(Ty::Map(Rc::new(elem.clone())));
                         } else {
                             let id = self.describe(&index_ty);
                             self.unify_or(
@@ -1434,7 +1556,7 @@ impl<'a> Checker<'a> {
                                 *column,
                                 format!("an array index must be a number (found {})", id),
                             )?;
-                            self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                            self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                         }
                         elem
                     }
@@ -1577,11 +1699,11 @@ impl<'a> Checker<'a> {
                 // `len` — a map must be proven by its literal or by
                 // a key operation before it can be walked.
                 let (elem, is_map) = match self.resolve(&array_ty) {
-                    Ty::Array(elem) => (*elem, false),
+                    Ty::Array(elem) => ((*elem).clone(), false),
                     Ty::Map(_) => (Ty::Str, true),
                     Ty::Var(v) => {
                         let elem = self.fresh_var();
-                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                         (elem, false)
                     }
                     other => {
