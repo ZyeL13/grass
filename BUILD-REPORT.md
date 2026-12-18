@@ -1715,3 +1715,19 @@ everywhere (Cargo, grassc usage, Go CLI, version test).
 
 Not done: independent audit (next, per plan), phone verification,
 heterogeneous values, hash table, JSON/HTTP.
+
+## 33. v2.1.1 — Quiet test.sh (18 Dec 2026)
+
+`scripts/test.sh` is quiet by default: stage headers, final
+summaries with counts (Rust `test result:` lines, Go passed
+count, harness programs/pass/fail), passing per-test lines
+hidden. Failures print the stage's full output (failing names,
+panic/assert messages) and exit nonzero, unchanged; Go SKIP
+detection still captures `-v` internally and fails loudly;
+missing `python3` still loud. `--verbose` /
+`GRASS_TEST_VERBOSE=1` restores full output. Verified on VM:
+quiet run green; temporary forced Rust and Go failures both
+visible with nonzero exit (reverted, not committed); verbose
+mode shows per-test lines. Counts unchanged: 218 tests
+(197 Rust + 21 Go) + harness 500. Version 2.1.1 everywhere.
+Phone v2.1.1 NOT VERIFIED.

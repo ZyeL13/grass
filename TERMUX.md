@@ -101,7 +101,10 @@ pkg install python   # proof harness (oracle + enumeration) is Python
 ./scripts/test.sh
 ```
 
-`test.sh` fails loudly if `python3` is missing — the harness is the
+`test.sh` is quiet by default (v2.1.1): stage headers, counts,
+and failures in full; passing per-test lines are hidden.
+`./scripts/test.sh --verbose` (or `GRASS_TEST_VERBOSE=1`) restores
+the full output. It fails loudly if `python3` is missing — the harness is the
 ownership proof gate, not an optional extra. Building and running
 Grass itself does not need Python.
 

@@ -1,4 +1,4 @@
-# Grass v2.1.0 — Memory safe. Developer sane. Touch grass.
+# Grass v2.1.1 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -442,7 +442,8 @@ grass/
 ## Tests
 
 ```bash
-./scripts/test.sh
+./scripts/test.sh            # quiet: summaries + failures only
+./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
 218 automated tests (197 Rust + 21 Go) plus the 500-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
@@ -509,7 +510,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.1.0; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.1.1; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it
