@@ -1,0 +1,12 @@
+# A value escaped from a temporary map: the temporary header and
+# its key copy die at the call boundary, the value must survive.
+fn get_row(m) => m["row"]
+fn wrap_map(x) => {"v": x}
+fn main() {
+  r := get_row({"row": [7]})
+  w := wrap_map([8])
+  e := [777]
+  print(r)
+  print(w["v"])
+  print(e)
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaustive-to-a-bound small-program harness for Grass RC v2.0.0.
+"""Exhaustive-to-a-bound small-program harness for Grass RC.
 
 Generates a deterministic list of small programs from a template
 grammar that covers every reference-placement row (decl store,
@@ -9,14 +9,17 @@ second local, depth 2-3 nesting, sentinel allocation after the
 suspect), computes the expected stdout/exit with the independent
 oracle (harness/oracle.py, shared-reference semantics), compiles each
 program with a given grassc, runs it, and compares stdout + exit code.
+Since v2.1.0 the same placement grammar runs over maps: suspect
+values produced from a map, stored into maps (literal value, insert,
+update, delete), escaped from temporary maps, and iterated by key.
 
 Bound (the claim is "exhaustive to this bound", never unqualified
-proof): <=2 helper functions + main, <=~10 statements in main, array
-depth <=3, one suspect value per program placed in exactly one
-placement row, producers drawn from the fixed producer list below,
-sentinel [777] allocated after the suspect and printed with the
-original and the suspect so a use-after-free that reuses the freed
-slot is observable in stdout. See harness/README.md.
+proof): <=2 helper functions + main, <=~10 statements in main,
+container depth <=3, one suspect value per program placed in exactly
+one placement row, producers drawn from the fixed producer lists
+below, sentinel [777] allocated after the suspect and printed with
+the original and the suspect so a use-after-free that reuses the
+freed slot is observable in stdout. See harness/README.md.
 
 Modes:
   (default)   enumeration programs only
@@ -79,6 +82,11 @@ HELPERS = {
     "sink": "fn sink(c, v) { c[0] = v\n return 0 }\n",
     "grow": "fn grow(a, n) => if n == 0 { a } else { grow(push(a, [1]), n - 1) }\n",
     "pushw": "fn pushw(a, v) => push(a, v)\n",
+    "get_row": "fn get_row(m) => m[\"row\"]\n",
+    "wrap_map": "fn wrap_map(x) => {\"v\": x}\n",
+    "stash_map": "fn stash_map(c, v) { c[\"v\"] = v\n return [0] }\n",
+    "sink_map": "fn sink_map(c, v) { c[\"v\"] = v\n return 0 }\n",
+    "first_key": "fn first_key(m) { probe := has(m, \"row\")\n for k in m { return k }\n return \"none\" }\n",
 }
 
 
@@ -254,6 +262,180 @@ def return_escape_programs():
     return progs
 
 
+# ---------------------------------------------------------- map placements
+# Producers of a suspect value from m := {"row": [7], "other": [8]}.
+# (name, expr, show, write-through, init, helpers needed); {v} in
+# show/write is the placed variable expression, show prints the
+# innermost [7]-like value.
+MAP_PRODUCERS = [
+    ("map_elem", 'm["row"]', "{v}", "{v}[0] = 99\n", "[0]", ()),
+    ("map_get_row", "get_row(m)", "{v}", "{v}[0] = 99\n", "[0]", ("get_row",)),
+    ("map_contain_index", '{"v": m["row"]}["v"]', "{v}", "{v}[0] = 99\n", "[0]", ()),
+    ("map_wrap_index", 'wrap_map(m["row"])["v"]', "{v}", "{v}[0] = 99\n", "[0]",
+     ("wrap_map",)),
+    ("map_if_elem", 'if true { m["row"] } else { [9] }', "{v}", "{v}[0] = 99\n",
+     "[0]", ()),
+    ("map_container", '{"v": m["row"]}', '{v}["v"]',
+     'row := {v}["v"]\n row[0] = 99\n', '{"v": [0]}', ()),
+    ("map_wrap", 'wrap_map(m["row"])', '{v}["v"]',
+     'row := {v}["v"]\n row[0] = 99\n', '{"v": [0]}', ("wrap_map",)),
+    ("map_in_array", '[{"v": m["row"]}]', '{v}[0]["v"]',
+     'row := {v}[0]["v"]\n row[0] = 99\n', '[{"v": [0]}]', ()),
+]
+
+
+def map_main_placement_programs():
+    progs = []
+    setup = 'm := {"row": [7], "other": [8]}\n'
+    for pname, expr, show_t, write_t, init, hs in MAP_PRODUCERS:
+        head = helpers(*hs)
+
+        def show(v):
+            return show_t.format(v=v)
+
+        placements = [
+            ("decl", f"r := {expr}\n e := [777]\n print(m[\"row\"])\n print({show('r')})\n print(e)\n"),
+            ("decl_write", f"r := {expr}\n {write_t.format(v='r')} e := [777]\n print(m[\"row\"])\n print({show('r')})\n print(e)\n"),
+            ("assign", f"r := {init}\n r = {expr}\n e := [777]\n print(m[\"row\"])\n print({show('r')})\n print(e)\n"),
+            ("second_local", f"r := {expr}\n d := r\n d = {init}\n e := [777]\n print(m[\"row\"])\n print({show('r')})\n print(e)\n"),
+            ("container_store", f"c := [{expr}]\n e := [777]\n print(m[\"row\"])\n print({show('c[0]')})\n print(e)\n"),
+            # stored as a map literal value
+            ("map_value_store", f"c := {{\"k\": {expr}}}\n e := [777]\n print(m[\"row\"])\n print({show('c[\"k\"]')})\n print(e)\n"),
+            # inserted into an empty map
+            ("map_insert", f"c := {{}}\n c[\"k\"] = {expr}\n e := [777]\n print(m[\"row\"])\n print({show('c[\"k\"]')})\n print(e)\n"),
+            # update replacing a counted value
+            ("map_update", f"c := {{\"k\": {init}}}\n c[\"k\"] = {expr}\n e := [777]\n print(m[\"row\"])\n print({show('c[\"k\"]')})\n print(e)\n"),
+            # deleted from its map; original and sentinel must survive
+            ("map_delete", f"c := {{\"k\": {expr}, \"z\": {init}}}\n gone := del(c, \"k\")\n e := [777]\n print(gone)\n print(m[\"row\"])\n print(len(c))\n print(e)\n"),
+            ("push_value", f"c := push([], {expr})\n e := [777]\n print(m[\"row\"])\n print({show('c[0]')})\n print(e)\n"),
+            ("if_value", f"r := if true {{ {expr} }} else {{ {init} }}\n e := [777]\n print(m[\"row\"])\n print({show('r')})\n print(e)\n"),
+            ("while_store", f"b := {init}\n i := 0\n while i < 2 {{ b = {expr}\n i = i + 1 }}\n e := [777]\n print(m[\"row\"])\n print({show('b')})\n print(e)\n"),
+        ]
+        for place, body in placements:
+            src = f"{head}fn main() {{\n {setup} {body}}}\n"
+            progs.append(Program(f"main_{pname}_{place}", src))
+    return progs
+
+
+def map_shape_programs():
+    """Map shapes that do not cross the producer grammar: key
+    iteration/escape, alias insert/delete, growth, nesting."""
+    shapes = [
+        ("map_for_keys_store_out", "",
+         'm := {"row": [7], "other": [8]}\n b := [0]\n for k in m { b = m[k] }\n e := [777]\n print(m["row"])\n print(b)\n print(e)\n'),
+        ("map_for_key_escape_delete", "",
+         'm := {"row": [7], "other": [8]}\n saved := "none"\n for k in m { saved = k }\n a := del(m, "row")\n b := del(m, "other")\n e := [777]\n print(saved)\n print(len(m))\n print(e)\n'),
+        ("map_for_key_escape_drop", "",
+         'm := {"row": [7]}\n saved := "none"\n for k in m { saved = k }\n m = {"new": [9]}\n e := [777]\n print(saved)\n print(m["new"])\n print(e)\n'),
+        ("map_alias_insert", "",
+         'm := {"row": [7]}\n n := m\n n["new"] = [9]\n e := [777]\n print(len(m))\n print(m["new"])\n print(e)\n'),
+        ("map_alias_delete", "",
+         'm := {"row": [7], "other": [8]}\n n := m\n gone := del(n, "row")\n e := [777]\n print(has(m, "row"))\n print(m["other"])\n print(e)\n'),
+        ("map_update_same_value", "",
+         'm := {"row": [7]}\n m["row"] = m["row"]\n e := [777]\n print(m["row"])\n print(e)\n'),
+        ("map_insert_growth_alias", "",
+         'keys := ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]\n m := {}\n alias := m\n n := 0\n for key in keys { m[key] = [n]\n n = n + 1 }\n total := 0\n for key in alias { total = total + alias[key][0] }\n print(len(alias))\n print(total)\n print(m["l"])\n'),
+        ("map_delete_reinsert_order", "",
+         'm := {"a": 1, "b": 2, "c": 3}\n gone := del(m, "a")\n m["a"] = 9\n print(m)\n'),
+        ("map_duplicate_literal_counted", "",
+         'm := {"a": [1], "a": [2]}\n e := [777]\n print(m["a"])\n print(len(m))\n print(e)\n'),
+        ("map_dynamic_key_from_for", "",
+         'src := {"x": [7], "y": [8]}\n dst := {}\n for k in src { dst[k] = src[k] }\n gone := del(src, "x")\n e := [777]\n print(dst["x"])\n print(dst["y"])\n print(e)\n'),
+        ("map_nested_escape", "",
+         'outer := {"inner": {"x": [7]}}\n inner := outer["inner"]\n outer = {"inner": {"x": [9]}}\n e := [777]\n print(inner["x"])\n print(outer["inner"]["x"])\n print(e)\n'),
+        ("map_in_array_delete", "",
+         'a := [{"v": [7]}]\n gone := del(a[0], "v")\n e := [777]\n print(has(a[0], "v"))\n print(len(a[0]))\n print(e)\n'),
+        ("map_stash_write", helpers("stash_map"),
+         'c := {"v": [0]}\n x := [7]\n r := stash_map(c, x)\n x[0] = 99\n e := [777]\n print(c["v"])\n print(e)\n'),
+        ("map_sink_temp", helpers("sink_map"),
+         'c := {"v": [0]}\n r := sink_map(c, [7])\n e := [777]\n print(c["v"])\n print(e)\n'),
+    ]
+    return [Program(name, f"{head}fn main() {{\n {body}}}\n")
+            for name, head, body in shapes]
+
+
+# Return escapes over maps: f called with a fresh temporary map
+# {"row": [7]} and with a live caller map. The caller temporary
+# must not be freed under the result; a returned key must not
+# dangle when the temporary map dies.
+MAP_RETURN_BODIES = [
+    ("map_elem", (), 'fn f(a) => a["row"]\n', "r"),
+    ("map_get_row", ("get_row",), "fn f(a) => get_row(a)\n", "r"),
+    ("map_contain_index", (), 'fn f(a) => {"v": a["row"]}["v"]\n', "r"),
+    ("map_wrap_index", ("wrap_map",), 'fn f(a) => wrap_map(a["row"])["v"]\n', "r"),
+    ("map_container", (), 'fn f(a) => {"v": a["row"]}\n', 'r["v"]'),
+    ("map_wrap", ("wrap_map",), 'fn f(a) => wrap_map(a["row"])\n', 'r["v"]'),
+    ("map_local_container", (), 'fn f(a) { b := {"v": a["row"]}\n return b }\n', 'r["v"]'),
+    ("map_local_elem", (), 'fn f(a) { b := {"v": a["row"]}\n return b["v"] }\n', "r"),
+    ("map_if_contain", (), 'fn f(a) => if true { {"v": a["row"]}["v"] } else { [9] }\n', "r"),
+    ("map_for_keys_store", (), 'fn f(a) { b := [0]\n probe := has(a, "row")\n for k in a { b = a[k] }\n return b }\n', "r"),
+    ("map_stash_return", ("stash_map",),
+     'fn f(a) { c := {"v": [0]}\n r := stash_map(c, a["row"])\n return c }\n', 'r["v"]'),
+    ("map_first_key", ("first_key",), "fn f(a) => first_key(a)\n", "r"),
+]
+
+
+def map_return_escape_programs():
+    progs = []
+    for name, hs, fdef, show_r in MAP_RETURN_BODIES:
+        head = helpers(*hs) + fdef
+        src = (f"{head}fn main() {{\n r := f({{\"row\": [7]}})\n e := [777]\n"
+               f" print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret_{name}_temp", src))
+        src = (f"{head}fn main() {{\n m := {{\"row\": [7], \"other\": [8]}}\n"
+               f" r := f(m)\n e := [777]\n print(m[\"row\"])\n"
+               f" print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret_{name}_live", src))
+    # map-of-map depth variants
+    for name, fdef, show_r in [
+        ("map_inner", 'fn f(a) => a["inner"]\n', 'r["x"]'),
+        ("map_wrap_inner", 'fn f(a) => {"v": a["inner"]}\n', 'r["v"]["x"]'),
+    ]:
+        src = (f"{fdef}fn main() {{\n r := f({{\"inner\": {{\"x\": [7]}}}})\n"
+               f" e := [777]\n print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret_{name}_temp", src))
+        src = (f"{fdef}fn main() {{\n m := {{\"inner\": {{\"x\": [7]}}}}\n"
+               f" r := f(m)\n e := [777]\n print(m[\"inner\"][\"x\"])\n"
+               f" print({show_r})\n print(e)\n}}\n")
+        progs.append(Program(f"ret_{name}_live", src))
+    return progs
+
+
+def map_control_programs():
+    controls = [
+        ("ctl_map_print",
+         'm := {"a": 1, "b": 2}\n print(m)\n e := {}\n e["x"] = 5\n print(e)\n print({"hi": "there"})\n print({"on": true, "off": false})\n'),
+        ("ctl_map_print_escaped_key",
+         'print({"a\\"b": 1, "c\\\\d": 2, "e\\nf": 3, "g\\th": 4})\n'),
+        ("ctl_map_missing_key",
+         'm := {"a": 1}\n print(m["zzz"])\n'),
+        ("ctl_map_has_del",
+         'm := {"a": 1}\n print(has(m, "a"))\n print(has(m, "z"))\n print(del(m, "a"))\n print(del(m, "a"))\n print(len(m))\n'),
+        ("ctl_map_iteration_order",
+         'm := {"a": 1, "b": 2, "c": 3}\n m["b"] = 9\n for k in m { print(k) }\n print(m)\n'),
+        ("ctl_map_len_dynamic_key",
+         'k := "dyn"\n m := {k: 42}\n print(len(m))\n print(m["dyn"])\n print(has(m, k))\n'),
+        ("ctl_map_alias_write",
+         'm := {"a": 1}\n n := m\n n["b"] = 2\n n["a"] = 9\n print(m)\n'),
+        ("ctl_map_mutate_iter_insert",
+         'm := {"a": 1}\n for k in m { print(k)\n if len(m) == 1 { m["b"] = 2 } }\n print(len(m))\n'),
+        ("ctl_map_mutate_iter_delete",
+         'm := {"a": 1, "b": 2, "c": 3}\n first := true\n for k in m { print(k)\n if first { gone := del(m, "a")\n first = false } }\n print(len(m))\n'),
+        ("ctl_map_nested_via_index",
+         'm := {"inner": {"x": 3}}\n print(m["inner"])\n a := [{"a": 1}, {"b": 2}]\n print(a[1])\n'),
+        ("ctl_map_growth_sum",
+         'keys := ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]\n m := {}\n n := 0\n for key in keys { m[key] = n\n n = n + 1 }\n total := 0\n for key in m { total = total + m[key] }\n print(len(m))\n print(total)\n'),
+        ("ctl_map_duplicate_key_order",
+         'm := {"a": 1, "b": 2, "a": 3}\n print(m)\n print(len(m))\n'),
+        ("ctl_map_for_value_sum",
+         'm := {"a": 1, "b": 2, "c": 3}\n total := 0\n for k in m { total = total + m[k] }\n print(total)\n'),
+        ("ctl_map_string_update",
+         'm := {"hi": "there"}\n m["hi"] = "you"\n m["yo"] = "sup"\n print(m)\n'),
+    ]
+    return [Program(name, f"fn main() {{\n {body}}}\n")
+            for name, body in controls]
+
+
 # ---------------------------------------------------------- stash / controls
 def stash_and_control_programs():
     progs = []
@@ -296,6 +478,8 @@ def stash_and_control_programs():
 
 def enumeration_programs():
     return (main_placement_programs() + return_escape_programs()
+            + map_main_placement_programs() + map_shape_programs()
+            + map_return_escape_programs() + map_control_programs()
             + stash_and_control_programs())
 
 
@@ -323,6 +507,18 @@ LEAK_BODIES = [
     ("leak_pick", helpers("pick"), "r := pick(true, [[7]], [[9]])\n s = s + r[0][0]\n"),
     ("leak_borrowing_len", helpers("wrap"),
      "x := [7]\n b := if true { [4] } else { x }\n s = s + len(wrap(b))\n"),
+    ("leak_map_literal", "", 'r := {"v": [7]}\n s = s + r["v"][0]\n'),
+    ("leak_map_insert_delete", "",
+     'm := {}\n m["v"] = [7]\n s = s + m["v"][0]\n d := del(m, "v")\n'),
+    ("leak_map_get_temp", "", 'r := {"v": [7]}["v"]\n s = s + r[0]\n'),
+    ("leak_map_wrap_ret", helpers("wrap_map"),
+     'r := wrap_map([7])\n s = s + r["v"][0]\n'),
+    ("leak_map_for_keys", "",
+     'm := {"a": [7], "b": [8]}\n for k in m { s = s + m[k][0] }\n'),
+    ("leak_map_has_del", "",
+     'm := {"v": [7]}\n if has(m, "v") { s = s + 7 }\n d := del(m, "v")\n'),
+    ("leak_map_nested", "", 'r := {"inner": {"v": [7]}}\n s = s + r["inner"]["v"][0]\n'),
+    ("leak_map_in_array", "", 'r := [{"v": [7]}]\n s = s + r[0]["v"][0]\n'),
 ]
 
 
@@ -331,7 +527,7 @@ def leak_programs(iters=LEAK_ITERS):
     for name, head, body in LEAK_BODIES:
         # rename locals per repeat: Grass rejects redeclaration
         repeated = "".join(
-            re.sub(r"\b(r|m|b|c|x|q|e)\b", rf"\g<1>{k}", body)
+            re.sub(r"\b(r|m|b|c|x|q|e|k|d)\b", rf"\g<1>{k}", body)
             for k in range(LEAK_REPEAT))
         def make(n):
             return (f"{head}fn main() {{\n i := 0\n s := 0\n"

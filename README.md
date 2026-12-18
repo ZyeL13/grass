@@ -1,10 +1,10 @@
-# Grass v2.0.2 — Memory safe. Developer sane. Touch grass.
+# Grass v2.1.0 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
 Grass is a new programming language: Rust-inspired safety with
 Go-level simplicity, Python-inspired syntax. Ownership is
-**reference counting** (v2.0.0): arrays are shared, writes alias,
+**reference counting** (v2.0.0): arrays and maps are shared, writes alias,
 and the last reference frees — exactly, with no garbage collector
 and no ownership annotations.
 
@@ -67,8 +67,46 @@ out-of-range index prints `grass: index 5 out of bounds (array length
 immutable array's elements cannot change either; `:=` / `let mut`
 arrays can be index-assigned.
 
+Maps (v2.1.0) have string keys and one homogeneous value type per
+map, inferred like arrays: `{"ana": 10, "budi": 7}` is a map of
+numbers, `{"row": [7]}` a map of arrays. There is no mixed-value
+(heterogeneous JSON-style) type yet — that is a later decision, and
+mixing value types is a compile error that says so. The empty map
+`{}` takes its value type from context, like `[]`. Keys are any
+string expression, not only literals. `m["ana"]` reads (a missing
+key prints `grass: key not found: "ana"` and exits 1, like an
+out-of-bounds index); `m["citra"] = 12` inserts or updates;
+`len(m)` counts entries; `has(m, "ana")` tests a key and
+`del(m, "ana")` removes one, returning whether it existed — both
+are builtins like `len`/`push` (minimal grammar growth: `in`
+already means iteration), and both are keywords now, so variables
+named `has`/`del` no longer parse. Entries keep **insertion
+order**: updating keeps position, delete-then-reinsert appends, a
+duplicate literal key updates in place, and `for k in m` walks
+keys in insertion order. Printing is one level, like arrays:
+`{"ana": 10, "budi": 7}` with keys quoted and escaped
+(`\"`, `\\`, `\n`, `\t`), string values raw, `{}` when empty;
+nested maps/arrays are a compile error to print (print the values),
+and map equality is a compile error like array equality. Lookup,
+insert, and delete are a **linear scan** over the entries — O(n),
+stated plainly; no hash table yet. Keys are copied into map-owned
+storage on insert, so a key built from a variable or a loop never
+dangles; keys handed out by `for` are interned copies that outlive
+the map, so storing or returning a loop key is safe (the intern
+table holds one copy per distinct iterated key for the process
+lifetime — bounded today because strings only come from literals;
+that bound must be revisited when dynamic strings arrive).
+Mutating a map during `for` iteration is defined (live index walk:
+inserts are visited, deleting the current key skips the next) but
+don't. Inference limits, also stated: `m["a"]`, `has`, and `del`
+pin an unproven value as a map, but `len(x)`, `for k in x`, and
+`c[k]` with neither side proven pin it as an array (the pre-map
+behaviour; HM inference has no union types) — write `has(m, "a")`
+once to pin a parameter as a map before walking it. See
+`examples/maps.grass`.
+
 Ownership (v2.0.0, reference counting): `b := a` *shares* the
-array — both names stay usable, and a write through one is visible
+array or map — both names stay usable, and a write through one is visible
 through the other. There are no moves and no use-after-move errors.
 Passing an array to a function, storing a call result, taking an
 element out of a container (`row := m[0]`, `row := first(m)`),
@@ -85,16 +123,17 @@ word in flight for polymorphic values only. See
 `examples/ownership.grass` and `examples/dialog.grass`.
 
 The invariant: **refcount equals live references** (slots +
-elements + temporaries + in-flight arguments/returns), freed
+elements/values + temporaries + in-flight arguments/returns), freed
 exactly at zero. Evidence, honestly bounded: a proof harness
-(`harness/`) with an independent oracle interpreter checks 334
-programs — exhaustive enumeration to a stated bound (272 generated:
-15 producers × 12 placements + 33 return-escape bodies × caller
-forms, depth ≤3, sentinel-observed), the round 4–11 trigger corpus
-(44), and 18 leak shapes flat under a memory cap. The harness was
-built first and proven against v1.0.6, where it caught all round-11
-HIGHs (272/334 pass); under RC it passes 334/334 with no leak
-allowances. That is exhaustive-to-the-bound evidence, not a formal
+(`harness/`) with an independent oracle interpreter checks 500
+programs — exhaustive enumeration to a stated bound (424 generated:
+array and map producers × placements + return-escape bodies ×
+caller forms, depth ≤3, sentinel-observed), the trigger corpus
+(50: round 4–11 shapes plus map shapes), and 26 leak shapes flat
+under a memory cap. The harness was built first and proven against
+v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
+then-334 programs); under RC, extended with map shapes in v2.1.0,
+it passes 500/500 with no leak allowances. That is exhaustive-to-the-bound evidence, not a formal
 proof — ASan/Valgrind/enumeration are dynamic detection, and the
 claim is exactly as strong as the bound in `harness/README.md`.
 
@@ -112,11 +151,13 @@ fn main() {
 
 v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
 only ownership semantics (sharing everywhere, use-after-move errors
-gone, dialog inert) — hence the major bump. What exists is tested
-(207 automated tests + the 334-program proof harness).
-`examples/sieve.grass` is a whole program in the language. Future
-candidates: maps, package manager, LSP, LLVM backend, JSON/HTTP arc
-— all parked until the foundation passes audit.
+gone, dialog inert) — hence the major bump. v2.1.0 is the first
+grammar change since the freeze (maps), hence the minor bump. What
+exists is tested (218 automated tests + the 500-program proof
+harness). `examples/sieve.grass` is a whole program in the
+language. Future candidates: package manager, LSP, LLVM backend,
+JSON/HTTP arc — parked behind the independent audit of the RC
+foundation (maps included), which is next.
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -147,7 +188,7 @@ dangling symlink still errors) but inert, with a one-line note —
 old invocations keep working and change nothing. See
 `examples/dialog.grass`.
 
-The grammar (frozen at v1.0.0, unchanged in v2.0.0) is exactly this shape:
+The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in v2.1.0) is exactly this shape:
 
 ```text
 program     := fn_def+
@@ -159,7 +200,7 @@ statement   := declaration | assignment | index_assignment
              | print_stmt
 declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 assignment  := ident "=" expr
-index_assignment := ident "[" expr "]" "=" expr
+index_assignment := ident "[" expr "]" "=" expr   // a[0] = v, m["k"] = v
 if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 while_stmt  := "while" expr "{" statement* "}"
 for_stmt    := "for" ident "in" expr "{" statement* "}"
@@ -174,26 +215,32 @@ multiplicative := unary (("*" | "/" | "%") unary)*
 unary       := "-" unary | postfix
 postfix     := primary ("[" expr "]")*
 primary     := number | string | "true" | "false" | ident | call
-             | array_literal | "len" "(" expr ")"
-             | "push" "(" expr "," expr ")" | "(" expr ")"
+             | array_literal | map_literal | "len" "(" expr ")"
+             | "push" "(" expr "," expr ")"
+             | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
+             | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
+map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
 call        := ident "(" [expr ("," expr)*] ")"
 ```
 
-Values are 64-bit integers, strings, booleans, and arrays of those
-(nested arrays work; printing them does not — print the elements).
+Values are 64-bit integers, strings, booleans, arrays of those, and
+maps from strings to one homogeneous value type (nested containers
+work; printing them does not — print the elements/values).
 Anything else is a clean diagnostic, not a crash. Deliberate limits
-(each with a diagnostic, never a silent miscompile): no string or
-array comparison, no string indexing, no chained comparisons
+(each with a diagnostic, never a silent miscompile): no string,
+array, or map comparison, no string indexing, no chained comparisons
 (`a < b < c`), no type annotations, division or remainder by zero
 traps at runtime, integer overflow wraps silently. A variable
 declared inside a branch or loop and used after it is a compile
 error (`may not be initialized here`) — definite assignment is
 checked, because reading it could load an empty slot. Memory:
-arrays are freed exactly when their last reference goes away,
-nested elements included; the only ways memory is not reclaimed
-are process exit, a runtime trap (div-by-zero, out-of-bounds), and
-out-of-memory itself. Type errors point at the exact line *and*
+arrays and maps are freed exactly when their last reference goes
+away, nested elements/values and map key copies included; the only
+ways memory is not reclaimed are process exit, a runtime trap
+(div-by-zero, out-of-bounds, missing key), out-of-memory itself,
+and the interned loop-key table (one copy per distinct iterated
+key, bounded by the program's string literals today). Type errors point at the exact line *and*
 column; the message always names the variable or operator involved.
 
 ## Architecture
@@ -305,9 +352,10 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.0.0
+## What is deliberately NOT in v2.1.0
 
-- Maps, package manager, modules, imports
+- Heterogeneous (JSON-style) map values, package manager, modules,
+  imports
 - LSP / `grass test`
 - Type annotations, custom types, string/array comparison,
   string indexing, `main:` as an entry point (`fn main()` stays)
@@ -318,7 +366,8 @@ ignored).
   explicitly with `push` tricks if you need independence
 
 Each of those is a later version, gated on the foundation passing
-audit first. The wider "Grass Native Expression v0" proposal
+independent audit first (the audit is next; v2.1.0 maps were built
+before it by the owner's choice, and the audit covers them). The wider "Grass Native Expression v0" proposal
 (`type` declarations, `|>` pipelines, `?` error propagation,
 `match`) is a roadmap, not one version — see `ROADMAP.md` and
 `BUILD-REPORT.md` §12–§29.
@@ -361,6 +410,7 @@ grass/
 ├── examples/collections.grass  the v0.8 proof program (push/for/logic)
 ├── examples/blockfn.grass  the v0.9 proof program (block functions)
 ├── examples/sieve.grass  the v1.0 proof program (sieve + stats)
+├── examples/maps.grass  the v2.1.0 proof program (maps, has/del, key iteration)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -374,14 +424,14 @@ grass/
 │       ├── lexer.rs     source text -> tokens (+ lexer tests)
 │       ├── ast.rs       tokens -> AST (parser) (+ parser tests)
 │       ├── types.rs     AST -> typecheck + HIR (inference, let/mut)
-│       ├── rc.rs        HIR -> RC placement (retain/release, depth tags)
+│       ├── rc.rs        HIR -> RC placement (retain/release, shape tags)
 │       ├── ir.rs        Grass IR (slots + RC instructions)
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
 │       └── diag.rs      diagnostics (human + JSON)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 │   ├── oracle.py        independent interpreter (shared-reference semantics)
-│   ├── enumerate.py     334-program gate vs a given grassc
-│   ├── corpus/          round 4–11 trigger programs (44)
+│   ├── enumerate.py     500-program gate vs a given grassc
+│   ├── corpus/          trigger programs (50: rounds 4–11 + maps)
 │   └── V106-RESULTS.md  harness vs v1.0.6 (catches round-11 HIGHs)
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
 └── scripts/
@@ -395,7 +445,7 @@ grass/
 ./scripts/test.sh
 ```
 
-208 automated tests (187 Rust + 21 Go) plus the 334-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+218 automated tests (197 Rust + 21 Go) plus the 500-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -432,7 +482,14 @@ grass/
   index-assign through alias, declared-in-branch still rejected,
   reference cycles as type errors, duplicate unproven escape exact
   in a loop under a memory cap, nested arrays freed in a loop,
-  for-store-inside-while regression, dialog sharing), audit-round
+  for-store-inside-while regression, dialog sharing), maps end to
+  end (literal/print/len/insert/update/has/del/iteration order/
+  delete-reinsert/empty/dynamic key/duplicate key, alias
+  write-through, nested maps/arrays, polymorphic helpers, loop-key
+  escape after delete/drop, missing key exit 1, map type errors
+  including polymorphic equality and immutable del, map cycles as
+  occurs-check type errors, map insert/update/delete freed in a
+  loop under a memory cap), audit-round
   regression shapes from rounds 6–10 re-asserted under sharing
   semantics (exact stdout, no decisions announced), silent-leak
   shapes flat under a memory cap, deterministic fuzzing (6,000 cases, compiler must never panic), property
@@ -452,7 +509,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.0.0; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.1.0; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

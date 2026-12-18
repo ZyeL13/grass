@@ -516,3 +516,95 @@ Dialog/policy retire (§3): `--interactive` / `--strict` /
 `grass.policy` are accepted but inert with a note; decision JSON
 is always empty. Use-after-move errors disappear. Grammar
 unchanged; major bump v2.0.0.
+
+## 7. Maps extension (v2.1.0, decided 2026-12-18)
+
+Maps were built before the independent audit of §6, by the owner's
+choice; the audit covers this section too. The design goal was to
+change the invariant's *vocabulary* as little as possible: one
+store rule, one tag mechanism, one release helper, now over two
+container kinds.
+
+- **Shape word replaces depth.** The header's third word and the
+  runtime tag of an unproven value now hold a *shape*:
+  `-1` = scalar/string (not counted); a container shape is
+  `2 * (child_tag + 1) + kind`, kind 0 = array, 1 = map
+  (`Array(Int)` = 0, `Map(Int)` = 1, `Array(Map(Int))` = 4, …).
+  Children are counted references iff `shape >= 2`; the child tag
+  is `shape / 2 - 1`. One recursive `grass.release` therefore walks
+  arrays and maps nested in any order, deciding per block from
+  that block's own header.
+- **Exactness argument.** Two bits of every header must be exact,
+  and are: the kind bit (this block is an array or a map — known
+  statically at every construction) and the child-counted bit
+  (`shape >= 2` — set from the proven child type, or from the
+  stored value's runtime tag when the child type is unproven).
+  Deeper shape bits may *understate* nesting when a child type was
+  unproven at construction; that is harmless because release
+  recurses through each child's own header, never through the
+  parent's deeper bits. The tag a reader derives from a container
+  (`shape / 2 - 1`) may likewise understate, and is only ever used
+  for conditional retain/release of that child value itself, where
+  the counted/not-counted distinction is the exact part.
+- **Shape-from-value replaces max-depth.** v2.0.0 index-assign and
+  push took `max(old depth, value depth)`. v2.1.0 sets the header
+  shape from the stored value alone. Sound because every other
+  element/entry shares the value's type instantiation — if the
+  value's tag says its children are counted, so are theirs; if it
+  says scalar, theirs are scalar too — and an empty container has
+  no elements to disagree. The harness's update/insert/delete
+  shapes are the check on this reasoning.
+- **Map layout.** Header block
+  `[refcount][length][shape][capacity][entries_ptr]` (length and
+  shape at the array offsets, so `len` and tag derivation are
+  shared code) plus a separate entries buffer of
+  `[key_ptr][value]` pairs in insertion order. The buffer is
+  separate so insert growth (doubling) reallocates entries without
+  moving the header aliases point at — write-through insert is
+  safe. Lookup/insert/delete/has are a linear scan with `strcmp`:
+  O(n), stated, no hash table yet.
+- **Key ownership.** Keys are copied into map-owned storage on
+  insert (any string expression may be a key; the copy never
+  dangles), kept on update, freed on delete and on map drop. Key
+  copies are not references and are not counted. Iterated keys are
+  the one escape hazard: a `for k in m` key pointing into the
+  map's copy would dangle if stored and the map then mutated or
+  dropped, and strings are otherwise static/non-RC. Loop keys are
+  therefore **interned**: `grass.intern` returns a deduplicated
+  process-lifetime copy, so a stored/returned key is always safe.
+  The intern table is never freed; its bound today is the distinct
+  string literals in the program, because strings originate only
+  from literals and map keys derived from them — there is no
+  string construction or input yet. When dynamic strings/JSON
+  arrive, that bound breaks and this must be revisited (RC strings
+  or another ownership design); it is a stated limitation, not a
+  hidden leak.
+- **Cycles stay impossible.** `T = Map<T>` is rejected by the same
+  occurs check as `T = Array<T>`, directly, mutually, and through
+  a polymorphic stash (tested). No cycle collector.
+- **Evaluation order.** A map get materialises immediately into a
+  retained temporary: the missing-key error fires at the right
+  point, and a later subexpression deleting the entry cannot free
+  the value being used. `has`/`del` likewise materialise at once,
+  so `del`'s side effect cannot drift after later subexpressions.
+  Literal entries evaluate key-then-value, left to right; a
+  duplicate key is an update (old counted value released exactly
+  once, first position kept).
+
+Placement rows added to the §6 table (same store rule):
+
+| node | creates | destroys |
+|---|---|---|
+| map literal | header+entries rc=1 (owned); values stored per entry (duplicate key releases the replaced value) | — |
+| map get `m[k]` | owned temporary (retained if counted; missing key exits 1) | temporary after use / on store transfer |
+| map put `m[k] = v` | value stored; key copied on insert; shape set from value | old value released if counted, after new retain |
+| `has` / `del` | bool temporary; del removes in place | deleted key copy freed, counted value released |
+| for over map | map retained into hidden slot; interned key stored into loop var | loop var + hidden map after loop (and on return); interned keys never freed (bounded, above) |
+| map drop (rc=0) | — | key copies freed, counted values released recursively, entries + header freed |
+
+Evidence: the §4 harness extended with map producers × placements,
+return escapes from temporary maps, alias/update/delete/iterate
+shapes, a map corpus, and map leak shapes — 500/500, leak-allowed
+0, on top of the 334-program array gate. Exhaustive-to-the-bound,
+not formal proof, same as §6. Phone verification pending; the
+independent audit is next.

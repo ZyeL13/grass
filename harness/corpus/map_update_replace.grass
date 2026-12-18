@@ -1,0 +1,13 @@
+# Update replaces a counted value (old released exactly once);
+# updating an entry with its own value must be a no-op net.
+fn main() {
+  m := {"row": [7], "other": [8]}
+  keep := m["row"]
+  m["row"] = [9]
+  m["other"] = m["other"]
+  e := [777]
+  print(keep)
+  print(m["row"])
+  print(m["other"])
+  print(e)
+}

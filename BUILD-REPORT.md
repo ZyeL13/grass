@@ -1628,3 +1628,90 @@ harness. Version 2.0.2 everywhere.
 VM verification: `scripts/test.sh` green, 0 skips, harness 334/334.
 Phone retest expectation: harness 334/334 (ctl_mod_zero exit 132
 accepted). Phone v2.0.2 NOT VERIFIED until zyel re-runs `test.sh`.
+
+## 32. v2.1.0 — Maps (18 Dec 2026)
+
+Built before the independent audit of the RC foundation, by zyel's
+choice (maps first, audit after; the audit covers maps too).
+Grammar change = minor bump; first grammar change since the v1.0.0
+freeze. Phone v2.1.0 NOT VERIFIED.
+
+Design settled (README "Maps", OWNERSHIP-FOUNDATION §7):
+
+- String keys (any string expression), one homogeneous value type
+  per map inferred like arrays. Heterogeneous JSON-style values
+  deliberately not invented: no dynamic `Value` type; mixing value
+  types is a compile error naming the limit. JSON/HTTP stay parked
+  behind audit + that decision.
+- Literal `{"a": 1}`, empty `{}` typed from context (like `[]`, no
+  `map()` builtin), `m["a"]` read (missing key prints
+  `grass: key not found: "a"`, exit 1), `m["a"] = v` insert/update,
+  `len(m)`, `for k in m` keys in insertion order, builtins
+  `has(m, "a")` / `del(m, "a")` (del returns whether an entry was
+  removed; both are keywords now). `has`/`del` builtins over an
+  `in` operator: `in` already means iteration, `len`/`push` set
+  the builtin precedent, grammar grows minimally.
+- Insertion order is semantic: update keeps position,
+  delete-then-reinsert appends, duplicate literal key updates in
+  place. Printing one level like arrays (`{"a": 1, "b": hi}`, keys
+  quoted/escaped, string values raw, `{}` empty); nested print and
+  map equality are compile errors, including polymorphic equality
+  instantiated with a map. Immutable `let` map: index-assign and
+  direct `del` are compile errors; mutation through an alias is
+  allowed (binding-level immutability, like arrays).
+- Inference pinning limits stated in README: `m["a"]`/`has`/`del`
+  pin an unproven value as a map; `len(x)`, `for k in x`, and
+  `c[k]` with neither side proven pin it as an array (pre-map
+  behaviour; no union types in HM inference).
+- Mutate-during-iteration defined (live index walk: inserts
+  visited, deleting the current key skips the next), documented
+  as do-not.
+
+RC design (the point of the version):
+
+- Header `[refcount][length][shape][capacity][entries_ptr]` +
+  separate entries buffer of `[key_ptr][value]` pairs; growth
+  doubles the buffer without moving the header aliases point at,
+  so write-through insert is safe. Linear-scan lookup/insert/
+  delete/has, O(n) stated; no hash table yet.
+- The v2.0.0 depth word/tag generalised to a shape word
+  (`2 * (child_tag + 1) + kind`, kind 0 array / 1 map; children
+  counted iff shape >= 2), so one release helper walks nesting in
+  any order. Kind bit and child-counted bit exact; deeper bits may
+  understate under unproven child types, harmless because release
+  recurses through child headers. Shape-from-value replaces
+  max-depth on push/index-assign/put (other elements share the
+  value's type instantiation; empty containers have none to
+  disagree). Argument recorded in OWNERSHIP-FOUNDATION §7.
+- Keys copied into map-owned storage on insert, freed on
+  delete/drop; values retained/released on insert/update/delete/
+  drop by the one store rule. Iterated keys are interned
+  (deduplicated process-lifetime copies) so a stored/returned loop
+  key never dangles; the intern table is bounded by distinct
+  string literals today and must be revisited when dynamic
+  strings/JSON arrive — stated limitation, not a hidden leak.
+- Cycles impossible: occurs check rejects `T = Map<T>` directly,
+  mutually, and through a polymorphic stash (tested).
+- Map get / has / del materialise immediately (error and
+  side-effect timing exact; a later delete cannot free a value in
+  use).
+
+Harness: oracle extended with map semantics (dict = insertion
+order, live-index key iteration, missing-key trap, print format);
+enumeration +152 (8 map producers × 12 placements, 14 map shapes,
+28 return escapes incl. returned loop key from a temporary map,
+14 controls), corpus +6 `map_*.grass`, leak +8 map shapes.
+334 → 500 programs (424 enum + 50 corpus + 26 leak).
+
+Verification (VM, 18 Dec 2026): `scripts/test.sh` green, 0 skips —
+218 tests (197 Rust + 21 Go; +10 map tests incl. golden
+diagnostics, cycle/type errors, capped map loop) and harness
+500/500, leak-allowed 0, under both VA cap and forced RSS mode
+(`GRASS_LEAK_CAP_MODE=rss`, the phone mechanism). Clippy
+`--all-targets -D warnings` clean; `gofmt`/`go vet` clean; all 13
+examples compiled output byte-identical to the oracle, including
+new `examples/maps.grass` (formatter-stable). Version 2.1.0
+everywhere (Cargo, grassc usage, Go CLI, version test).
+
+Not done: independent audit (next, per plan), phone verification,
+heterogeneous values, hash table, JSON/HTTP.

@@ -18,7 +18,7 @@ import (
 	"syscall"
 )
 
-const version = "2.0.2"
+const version = "2.1.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -55,7 +55,7 @@ Usage:
   grass fmt [--check] <file.grass>   format a source file in place
   grass version                      show versions of grass and grassc
 
-Ownership is reference counting (v2.0.0): arrays are shared, writes
+Ownership is reference counting (v2.0.0): arrays and maps are shared, writes
 alias, and the last reference frees. --interactive / --strict and
 grass.policy are accepted for compatibility but inert — there is no
 ownership trade-off left to decide.
@@ -74,6 +74,8 @@ Grammar sketch (full grammar in README):
       s := if x == 42 { "ok" } else { "meh" }  // if as a value
       a := [5, 2, 8]         // an array (heap-allocated, bounds-checked)
       print(a[0] + len(a))  // index and measure it
+      m := {"ana": 10}       // a map: string keys, one value type
+      m["budi"] = 7          // insert or update; has/del test/remove
       while x > 0 { x = x - 1 }  // '=' assigns to a mutable variable
   }
 `

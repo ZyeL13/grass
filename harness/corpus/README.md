@@ -1,4 +1,4 @@
-# Audit-shape regression corpus (rounds 4–11)
+# Trigger regression corpus (audit rounds 4–11 + maps)
 
 Each `.grass` file is a self-contained trigger program from an audit
 round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**
@@ -19,6 +19,13 @@ Sources:
   and BUILD-REPORT.md §17, §23–§25, reduced to the headline shape per
   finding (the full variant matrices live in the enumeration
   templates in `harness/enumerate.py`).
+
+Map shapes (v2.1.0, `map_*.grass`): alias delete/insert,
+update replacing a counted value (and update with own value),
+value escaped from a temporary map, map-in-array/array-in-map
+release, loop-key escape after delete/drop, insert growth under
+an alias. These are not audit triggers; they pin the map RC
+shapes the enumeration bound does not compose.
 
 Round 11 coverage (the currently-open HIGHs): `r11_sec1*` (SEC11-1,
 `[a[0]][0]` laundering through wrap/push/local/index-assign/push-base/

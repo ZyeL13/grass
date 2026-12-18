@@ -9,8 +9,12 @@
 //! name resolution, inference, and mutability live here; slots and
 //! control-flow lowering live there.
 //!
-//! Types: 64-bit integers, strings, booleans, and (v0.5) arrays of
-//! any of those, nested. Functions have NO type annotations, so
+//! Types: 64-bit integers, strings, booleans, (v0.5) arrays of
+//! any of those, nested, and (v2.1) maps with string keys and a
+//! homogeneous value type, nested the same way. There is no
+//! dynamic/heterogeneous value type: a JSON object with mixed
+//! value types does not typecheck yet — that is a later decision,
+//! not something inference should invent. Functions have NO type annotations, so
 //! their parameter and return types are INFERRED by unification
 //! (Hindley-Milner style): each parameter starts as a fresh type
 //! variable; the body constrains it (`x * x` forces `x` to be a
@@ -59,6 +63,10 @@ pub enum IrType {
     /// heap pointer; the element type is what codegen needs to print
     /// the elements.
     Array(Box<IrType>),
+    /// A map with string keys and homogeneous values (v2.1). At
+    /// runtime a map is a heap pointer to a header block; the value
+    /// type is what codegen needs to print the values.
+    Map(Box<IrType>),
     /// The type could not be pinned down by inference. Compatible
     /// with everything in checks; codegen never has to print one
     /// (the checker rejects printing an unknown-typed value).
@@ -74,6 +82,7 @@ impl IrType {
             IrType::Str => "a string".to_string(),
             IrType::Bool => "true/false".to_string(),
             IrType::Array(elem) => format!("an array of {}", elem.describe_plural()),
+            IrType::Map(elem) => format!("a map of {}", elem.describe_plural()),
             IrType::Unknown => "a value of unknown type".to_string(),
         }
     }
@@ -84,6 +93,7 @@ impl IrType {
             IrType::Str => "strings".to_string(),
             IrType::Bool => "true/false values".to_string(),
             IrType::Array(elem) => format!("arrays of {}", elem.describe_plural()),
+            IrType::Map(elem) => format!("maps of {}", elem.describe_plural()),
             IrType::Unknown => "values of unknown type".to_string(),
         }
     }
@@ -99,6 +109,7 @@ enum Ty {
     Str,
     Bool,
     Array(Box<Ty>),
+    Map(Box<Ty>),
     Unknown,
     Var(usize),
 }
@@ -165,12 +176,15 @@ pub enum HirExpr {
         elems: Vec<HirExpr>,
         ty: IrType,
     },
-    /// Indexing `a[i]` (v0.5). `ty` is the element type. The bounds
-    /// check is emitted by codegen, at runtime.
+    /// Indexing `a[i]` (v0.5) / `m["k"]` (v2.1). `ty` is the
+    /// element/value type; `is_map` selects bounds-check vs
+    /// missing-key lowering (the container's HIR type may be frozen
+    /// Unknown for a parameter the index itself pinned).
     Index {
         array: Box<HirExpr>,
         index: Box<HirExpr>,
         ty: IrType,
+        is_map: bool,
     },
     /// The builtin `len(x)` (v0.5): array length (a load) or string
     /// length (`strlen`). Always a number.
@@ -183,6 +197,23 @@ pub enum HirExpr {
         array: Box<HirExpr>,
         value: Box<HirExpr>,
         ty: IrType,
+    },
+    /// A map literal `{"a": 1}` (v2.1). `ty` is the map type;
+    /// keys are string expressions, evaluated left to right.
+    MapLit {
+        entries: Vec<(HirExpr, HirExpr)>,
+        ty: IrType,
+    },
+    /// `has(m, k)` (v2.1): true/false.
+    Has {
+        map: Box<HirExpr>,
+        key: Box<HirExpr>,
+    },
+    /// `del(m, k)` (v2.1): removes in place, true/false for
+    /// whether the entry existed.
+    Del {
+        map: Box<HirExpr>,
+        key: Box<HirExpr>,
     },
 }
 
@@ -203,6 +234,8 @@ impl HirExpr {
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
             HirExpr::Push { ty, .. } => ty.clone(),
+            HirExpr::MapLit { ty, .. } => ty.clone(),
+            HirExpr::Has { .. } | HirExpr::Del { .. } => IrType::Bool,
         }
     }
 }
@@ -222,14 +255,16 @@ pub enum HirStmt {
     /// `x = <expr>` — assigns to a variable declared earlier. The
     /// checker proves the variable exists and is mutable.
     Assign { name: String, value: HirExpr },
-    /// `a[i] = <expr>` — assigns to an array element (v0.5). The
-    /// checker proves the variable exists, is a mutable array, the
-    /// index is a number, and the value matches the element type.
-    /// The bounds check is emitted by codegen, at runtime.
+    /// `a[i] = <expr>` (v0.5) / `m["k"] = <expr>` insert-or-update
+    /// (v2.1). The checker proves the variable exists, is mutable,
+    /// the index/key type agrees, and the value matches the
+    /// element/value type. The bounds check (arrays) is emitted by
+    /// codegen, at runtime; maps insert when the key is absent.
     IndexAssign {
         name: String,
         index: HirExpr,
         value: HirExpr,
+        is_map: bool,
     },
     /// `if cond { ... } else { ... }`. An empty `else_body` means
     /// there was no `else`.
@@ -243,11 +278,14 @@ pub enum HirStmt {
     /// `print(<expr>)` — a string, a number, true/false, or an array
     /// of those.
     Print { value: HirExpr },
-    /// `for x in a { ... }` (v0.8). `elem_ty` is the element type.
+    /// `for x in a { ... }` (v0.8) / `for k in m { ... }` (v2.1,
+    /// keys in insertion order). `elem_ty` is the element type
+    /// (string for map keys); `is_map` selects the lowering.
     For {
         var: String,
         array: HirExpr,
         elem_ty: IrType,
+        is_map: bool,
         body: Vec<HirStmt>,
     },
     /// `break` (v0.8).
@@ -392,6 +430,7 @@ impl<'a> Checker<'a> {
                 None => Ty::Var(*i),
             },
             Ty::Array(elem) => Ty::Array(Box::new(self.resolve(elem))),
+            Ty::Map(elem) => Ty::Map(Box::new(self.resolve(elem))),
             t => t.clone(),
         }
     }
@@ -404,6 +443,7 @@ impl<'a> Checker<'a> {
             Ty::Str => IrType::Str,
             Ty::Bool => IrType::Bool,
             Ty::Array(elem) => IrType::Array(Box::new(self.ir_ty(&elem))),
+            Ty::Map(elem) => IrType::Map(Box::new(self.ir_ty(&elem))),
             Ty::Unknown | Ty::Var(_) => IrType::Unknown,
         }
     }
@@ -419,6 +459,7 @@ impl<'a> Checker<'a> {
         match self.resolve(ty) {
             Ty::Var(v) => v == var,
             Ty::Array(elem) => self.occurs(var, &elem),
+            Ty::Map(elem) => self.occurs(var, &elem),
             _ => false,
         }
     }
@@ -433,6 +474,7 @@ impl<'a> Checker<'a> {
         match (&a, &b) {
             (x, y) if x == y => Ok(()),
             (Ty::Array(x), Ty::Array(y)) => self.try_unify(x, y),
+            (Ty::Map(x), Ty::Map(y)) => self.try_unify(x, y),
             (Ty::Var(i), t) | (t, Ty::Var(i)) if *t != Ty::Unknown => {
                 if self.occurs(*i, t) {
                     return Err(UnifyFail::Infinite);
@@ -462,7 +504,7 @@ impl<'a> Checker<'a> {
             Err(UnifyFail::Infinite) => Err(self.err(
                 line,
                 column,
-                "this would need an infinite type: a value cannot be an array of itself (check the recursive call)",
+                "this would need an infinite type: a value cannot be an array or map of itself (reference cycles are impossible by construction; check the recursive call)",
             )),
         }
     }
@@ -475,6 +517,7 @@ impl<'a> Checker<'a> {
         match self.resolve(ty) {
             Ty::Var(v) => map.get(&v).cloned().unwrap_or(Ty::Var(v)),
             Ty::Array(elem) => Ty::Array(Box::new(self.substitute(&elem, map))),
+            Ty::Map(elem) => Ty::Map(Box::new(self.substitute(&elem, map))),
             t => t,
         }
     }
@@ -678,9 +721,19 @@ impl<'a> Checker<'a> {
                                     ),
                                 ));
                             }
+                            Ty::Map(_) => {
+                                return Err(self.err(
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "cannot compare maps with '{}' (compare values or lengths instead)",
+                                        op_str(*op)
+                                    ),
+                                ));
+                            }
                             Ty::Var(v) => {
                                 // Not pinned yet: it may still
-                                // become a string or array at a
+                                // become a string, array or map at a
                                 // call site. Record the constraint
                                 // (audit H1) instead of accepting.
                                 self.eq_checks.push((
@@ -925,23 +978,53 @@ impl<'a> Checker<'a> {
             } => {
                 let (hir_array, array_ty) = self.check_expr(array)?;
                 let (hir_index, index_ty) = self.check_expr(index)?;
-                let id = self.describe(&index_ty);
-                self.unify_or(
-                    &index_ty,
-                    &Ty::Int,
-                    *line,
-                    *column,
-                    format!("an array index must be a number (found {})", id),
-                )?;
-                let elem_ty = match self.resolve(&array_ty) {
-                    Ty::Array(elem) => *elem,
+                // The container/index pair decides: array+number or
+                // map+string. An unproven container is pinned by a
+                // proven index (`m["a"]` makes `m` a map, `a[0]`
+                // makes `a` an array); when neither side is proven
+                // (`fn get(c, k) => c[k]`) it pins to array+number,
+                // the pre-map behaviour — write `m["a"]`, `has` or
+                // `del` to pin a map. Documented limitation.
+                let (elem_ty, is_map) = match self.resolve(&array_ty) {
+                    Ty::Array(elem) => {
+                        let id = self.describe(&index_ty);
+                        self.unify_or(
+                            &index_ty,
+                            &Ty::Int,
+                            *line,
+                            *column,
+                            format!("an array index must be a number (found {})", id),
+                        )?;
+                        (*elem, false)
+                    }
+                    Ty::Map(elem) => {
+                        let id = self.describe(&index_ty);
+                        self.unify_or(
+                            &index_ty,
+                            &Ty::Str,
+                            *line,
+                            *column,
+                            format!("a map key must be a string (found {})", id),
+                        )?;
+                        (*elem, true)
+                    }
                     Ty::Var(v) => {
-                        // Indexing pins the value down as an array:
-                        // `fn first(a) => a[0]` makes `a` an array of
-                        // a still-free element type.
                         let elem = self.fresh_var();
-                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
-                        elem
+                        if matches!(self.resolve(&index_ty), Ty::Str) {
+                            self.vars[v] = Some(Ty::Map(Box::new(elem.clone())));
+                            (elem, true)
+                        } else {
+                            let id = self.describe(&index_ty);
+                            self.unify_or(
+                                &index_ty,
+                                &Ty::Int,
+                                *line,
+                                *column,
+                                format!("an array index must be a number (found {})", id),
+                            )?;
+                            self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                            (elem, false)
+                        }
                     }
                     Ty::Str => {
                         return Err(self.err(
@@ -962,7 +1045,7 @@ impl<'a> Checker<'a> {
                             *line,
                             *column,
                             format!(
-                                "cannot index {} (only arrays can be indexed with '[...]')",
+                                "cannot index {} (only arrays and maps can be indexed with '[...]')",
                                 self.describe(&other)
                             ),
                         ));
@@ -973,6 +1056,7 @@ impl<'a> Checker<'a> {
                         array: Box::new(hir_array),
                         index: Box::new(hir_index),
                         ty: self.ir_ty(&elem_ty),
+                        is_map,
                     },
                     elem_ty,
                 ))
@@ -1011,13 +1095,14 @@ impl<'a> Checker<'a> {
             Expr::Len { value, line, column } => {
                 let (hir_value, ty) = self.check_expr(value)?;
                 let is_string = match self.resolve(&ty) {
-                    Ty::Array(_) => false,
+                    Ty::Array(_) | Ty::Map(_) => false,
                     Ty::Str => true,
                     Ty::Var(v) => {
                         // Not pinned down yet: `len` treats the value
-                        // as an array, the same way indexing does.
-                        // (`len` of a value already known to be a
-                        // string still gives the string length.)
+                        // as an array. (`len` of a value already
+                        // known to be a string or a map still gives
+                        // its length; only the unproven case pins,
+                        // because inference has no union types.)
                         let elem = self.fresh_var();
                         self.vars[v] = Some(Ty::Array(Box::new(elem)));
                         false
@@ -1026,7 +1111,7 @@ impl<'a> Checker<'a> {
                         return Err(self.err(
                             *line,
                             *column,
-                            "len(...) needs an array or a string (found a value of unknown type)",
+                            "len(...) needs an array, a map or a string (found a value of unknown type)",
                         ));
                     }
                     other => {
@@ -1034,7 +1119,7 @@ impl<'a> Checker<'a> {
                             *line,
                             *column,
                             format!(
-                                "len(...) needs an array or a string (found {})",
+                                "len(...) needs an array, a map or a string (found {})",
                                 self.describe(&other)
                             ),
                         ));
@@ -1048,7 +1133,129 @@ impl<'a> Checker<'a> {
                     Ty::Int,
                 ))
             }
+            Expr::MapLit { entries, .. } => {
+                let mut hir_entries = Vec::new();
+                let mut elem_ty: Option<Ty> = None;
+                for (key, value) in entries {
+                    let (hir_key, key_ty) = self.check_expr(key)?;
+                    let kd = self.describe(&key_ty);
+                    let (kl, kc) = expr_span(key);
+                    self.unify_or(
+                        &key_ty,
+                        &Ty::Str,
+                        kl,
+                        kc,
+                        format!("map keys must be strings (found {})", kd),
+                    )?;
+                    let (hir_value, ty) = self.check_expr(value)?;
+                    match &elem_ty {
+                        None => elem_ty = Some(ty),
+                        Some(expected) => {
+                            let ed = self.describe(expected);
+                            let ad = self.describe(&ty);
+                            let (vl, vc) = expr_span(value);
+                            self.unify_or(
+                                &ty,
+                                expected,
+                                vl,
+                                vc,
+                                format!(
+                                    "map values must all have the same type (found {} and {}; Grass maps are homogeneous — there is no mixed-value type yet)",
+                                    ed, ad
+                                ),
+                            )?;
+                        }
+                    }
+                    hir_entries.push((hir_key, hir_value));
+                }
+                // An empty map's value type is a fresh variable:
+                // how the map is used pins it down, like `[]`.
+                let elem_ty = match elem_ty {
+                    Some(t) => t,
+                    None => self.fresh_var(),
+                };
+                let map_ty = Ty::Map(Box::new(elem_ty));
+                Ok((
+                    HirExpr::MapLit {
+                        entries: hir_entries,
+                        ty: self.ir_ty(&map_ty),
+                    },
+                    map_ty,
+                ))
+            }
+            Expr::Has { map, key, line, column } => {
+                let (hir_map, hir_key) =
+                    self.check_map_builtin("has", map, key, *line, *column)?;
+                Ok((
+                    HirExpr::Has {
+                        map: Box::new(hir_map),
+                        key: Box::new(hir_key),
+                    },
+                    Ty::Bool,
+                ))
+            }
+            Expr::Del { map, key, line, column } => {
+                // Deleting mutates the map in place, so deleting
+                // through an immutable variable is refused, exactly
+                // like index-assigning one. (Through an alias or a
+                // temporary it is allowed — immutability is about
+                // the binding, as with arrays.)
+                if let Expr::Var { name, .. } = &**map {
+                    if let Some((_, false, _)) = self.env.get(name) {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "cannot delete from '{}': '{}' is immutable (declared with 'let'; use '{} := {{...}}' or 'let mut {} = {{...}}' to make it mutable)",
+                                name, name, name, name
+                            ),
+                        ));
+                    }
+                }
+                let (hir_map, hir_key) =
+                    self.check_map_builtin("del", map, key, *line, *column)?;
+                Ok((
+                    HirExpr::Del {
+                        map: Box::new(hir_map),
+                        key: Box::new(hir_key),
+                    },
+                    Ty::Bool,
+                ))
+            }
         }
+    }
+
+    /// Shared checking for `has(m, k)` / `del(m, k)`: the first
+    /// argument must be a map (an unproven value is pinned as one),
+    /// the key must be a string.
+    fn check_map_builtin(
+        &mut self,
+        name: &str,
+        map: &Expr,
+        key: &Expr,
+        line: usize,
+        column: usize,
+    ) -> Result<(HirExpr, HirExpr), Diagnostic> {
+        let (hir_map, map_ty) = self.check_expr(map)?;
+        let (hir_key, key_ty) = self.check_expr(key)?;
+        let elem = self.fresh_var();
+        let md = self.describe(&map_ty);
+        self.unify_or(
+            &map_ty,
+            &Ty::Map(Box::new(elem)),
+            line,
+            column,
+            format!("{}(...) needs a map first (found {})", name, md),
+        )?;
+        let kd = self.describe(&key_ty);
+        self.unify_or(
+            &key_ty,
+            &Ty::Str,
+            line,
+            column,
+            format!("{}(...) key must be a string (found {})", name, kd),
+        )?;
+        Ok((hir_map, hir_key))
     }
 
     /// Check one statement, returning its HIR form.
@@ -1159,13 +1366,23 @@ impl<'a> Checker<'a> {
                 };
                 let (hir_index, index_ty) = self.check_expr(index)?;
                 let (hir_value, value_ty) = self.check_expr(value)?;
+                // Wording follows the container kind when it is
+                // known (or pinned by a string key).
+                let is_map = matches!(self.resolve(&declared), Ty::Map(_))
+                    || (matches!(self.resolve(&declared), Ty::Var(_))
+                        && matches!(self.resolve(&index_ty), Ty::Str));
+                let (part, literal) = if is_map {
+                    ("entry", "{...}")
+                } else {
+                    ("element", "[...]")
+                };
                 if !mutable {
                     return Err(self.err(
                         *line,
                         *column,
                         format!(
-                            "cannot assign to an element of '{}': '{}' is immutable (declared with 'let'; use '{} := [...]' or 'let mut {} = [...]' to make it mutable)",
-                            name, name, name, name
+                            "cannot assign to an {} of '{}': '{}' is immutable (declared with 'let'; use '{} := {}' or 'let mut {} = {}' to make it mutable)",
+                            part, name, name, name, literal, name, literal
                         ),
                     ));
                 }
@@ -1179,19 +1396,46 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
-                let id = self.describe(&index_ty);
-                self.unify_or(
-                    &index_ty,
-                    &Ty::Int,
-                    *line,
-                    *column,
-                    format!("an array index must be a number (found {})", id),
-                )?;
                 let elem_ty = match self.resolve(&declared) {
-                    Ty::Array(elem) => *elem,
+                    Ty::Array(elem) => {
+                        let id = self.describe(&index_ty);
+                        self.unify_or(
+                            &index_ty,
+                            &Ty::Int,
+                            *line,
+                            *column,
+                            format!("an array index must be a number (found {})", id),
+                        )?;
+                        *elem
+                    }
+                    Ty::Map(elem) => {
+                        let id = self.describe(&index_ty);
+                        self.unify_or(
+                            &index_ty,
+                            &Ty::Str,
+                            *line,
+                            *column,
+                            format!("a map key must be a string (found {})", id),
+                        )?;
+                        *elem
+                    }
                     Ty::Var(v) => {
+                        // Same pinning rule as index reads: a string
+                        // key pins a map, anything else an array.
                         let elem = self.fresh_var();
-                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        if is_map {
+                            self.vars[v] = Some(Ty::Map(Box::new(elem.clone())));
+                        } else {
+                            let id = self.describe(&index_ty);
+                            self.unify_or(
+                                &index_ty,
+                                &Ty::Int,
+                                *line,
+                                *column,
+                                format!("an array index must be a number (found {})", id),
+                            )?;
+                            self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        }
                         elem
                     }
                     other => {
@@ -1199,7 +1443,7 @@ impl<'a> Checker<'a> {
                             *line,
                             *column,
                             format!(
-                                "'{}' is {} but only arrays have elements to assign",
+                                "'{}' is {} but only arrays and maps have elements or entries to assign",
                                 name,
                                 self.describe(&other)
                             ),
@@ -1213,12 +1457,19 @@ impl<'a> Checker<'a> {
                     &elem_ty,
                     *line,
                     *column,
-                    format!("elements of '{}' are {} but this value is {}", name, ed, vd),
+                    format!(
+                        "{} of '{}' are {} but this value is {}",
+                        if is_map { "values" } else { "elements" },
+                        name,
+                        ed,
+                        vd
+                    ),
                 )?;
                 Ok(HirStmt::IndexAssign {
                     name: name.clone(),
                     index: hir_index,
                     value: hir_value,
+                    is_map,
                 })
             }
             Stmt::If {
@@ -1321,15 +1572,29 @@ impl<'a> Checker<'a> {
                     None
                 };
                 let (array_hir, array_ty) = self.check_expr(array)?;
-                let elem = self.fresh_var();
-                let ad = self.describe(&array_ty);
-                self.unify_or(
-                    &array_ty,
-                    &Ty::Array(Box::new(elem.clone())),
-                    *line,
-                    *column,
-                    format!("'for' needs an array to walk (found {})", ad),
-                )?;
+                // Array: walk elements. Map: walk keys (strings) in
+                // insertion order. Unproven: pins to array, like
+                // `len` — a map must be proven by its literal or by
+                // a key operation before it can be walked.
+                let (elem, is_map) = match self.resolve(&array_ty) {
+                    Ty::Array(elem) => (*elem, false),
+                    Ty::Map(_) => (Ty::Str, true),
+                    Ty::Var(v) => {
+                        let elem = self.fresh_var();
+                        self.vars[v] = Some(Ty::Array(Box::new(elem.clone())));
+                        (elem, false)
+                    }
+                    other => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "'for' needs an array or a map to walk (found {})",
+                                self.describe(&other)
+                            ),
+                        ));
+                    }
+                };
                 let before: std::collections::HashSet<String> = self.env.keys().cloned().collect();
                 self.env.insert(var.clone(), (elem.clone(), false, true));
                 self.for_vars.push(var.clone());
@@ -1361,6 +1626,7 @@ impl<'a> Checker<'a> {
                     var: var.clone(),
                     array: array_hir,
                     elem_ty,
+                    is_map,
                     body: body_hir,
                 })
             }
@@ -1411,7 +1677,7 @@ impl<'a> Checker<'a> {
                         return Err(self.err(
                             line,
                             column,
-                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, or an array instead)",
+                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, an array or a map instead)",
                         ));
                     }
                     Ty::Array(elem) => match self.resolve(&elem) {
@@ -1422,11 +1688,33 @@ impl<'a> Checker<'a> {
                                 "cannot print an array whose element type is unknown (nothing pinned it down — put a value in it first, or print len(...) instead)",
                             ));
                         }
-                        Ty::Array(_) => {
+                        Ty::Array(_) | Ty::Map(_) => {
                             return Err(self.err(
                                 line,
                                 column,
                                 "cannot print nested arrays (print the elements instead, e.g. print(a[0]))",
+                            ));
+                        }
+                        _ => {}
+                    },
+                    // Maps print one level, like arrays:
+                    // {"a": 1, "b": 2} in insertion order, keys
+                    // quoted and escaped, string values raw (as in
+                    // arrays). Nested values are refused the same
+                    // way nested arrays are.
+                    Ty::Map(elem) => match self.resolve(&elem) {
+                        Ty::Unknown | Ty::Var(_) => {
+                            return Err(self.err(
+                                line,
+                                column,
+                                "cannot print a map whose value type is unknown (nothing pinned it down — put a value in it first, or print len(...) instead)",
+                            ));
+                        }
+                        Ty::Array(_) | Ty::Map(_) => {
+                            return Err(self.err(
+                                line,
+                                column,
+                                "cannot print nested maps (print the values instead, e.g. print(m[\"a\"]))",
                             ));
                         }
                         _ => {}
@@ -1575,6 +1863,9 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Index { line, column, .. } => (*line, *column),
         Expr::Len { line, column, .. } => (*line, *column),
         Expr::Push { line, column, .. } => (*line, *column),
+        Expr::MapLit { line, column, .. } => (*line, *column),
+        Expr::Has { line, column, .. } => (*line, *column),
+        Expr::Del { line, column, .. } => (*line, *column),
     }
 }
 
@@ -1589,6 +1880,7 @@ fn collect_unbound_vars(ty: &Ty, out: &mut Vec<usize>) {
             }
         }
         Ty::Array(elem) => collect_unbound_vars(elem, out),
+        Ty::Map(elem) => collect_unbound_vars(elem, out),
         _ => {}
     }
 }
@@ -1630,6 +1922,16 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
         Expr::Push { array, value, .. } => {
             collect_calls(array, out);
             collect_calls(value, out);
+        }
+        Expr::MapLit { entries, .. } => {
+            for (key, value) in entries {
+                collect_calls(key, out);
+                collect_calls(value, out);
+            }
+        }
+        Expr::Has { map, key, .. } | Expr::Del { map, key, .. } => {
+            collect_calls(map, out);
+            collect_calls(key, out);
         }
         _ => {}
     }
@@ -1809,6 +2111,17 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                     *column,
                     format!(
                         "cannot compare arrays with '{}' (compare elements or lengths instead)",
+                        op
+                    ),
+                )]);
+            }
+            Ty::Map(_) => {
+                return Err(vec![Diagnostic::new(
+                    file,
+                    *line,
+                    *column,
+                    format!(
+                        "cannot compare maps with '{}' (compare values or lengths instead)",
                         op
                     ),
                 )]);

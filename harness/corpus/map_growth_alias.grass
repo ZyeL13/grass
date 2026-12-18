@@ -1,0 +1,19 @@
+# Insert growth: the entries buffer reallocates while an alias
+# watches; keys and counted values must survive every grow.
+fn main() {
+  keys := ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"]
+  m := {}
+  alias := m
+  n := 0
+  for key in keys {
+    m[key] = [n]
+    n = n + 1
+  }
+  total := 0
+  for key in alias { total = total + alias[key][0] }
+  gone := del(alias, "a")
+  print(len(m))
+  print(total)
+  print(m["q"])
+  print(has(m, "a"))
+}

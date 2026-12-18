@@ -1,0 +1,33 @@
+# Maps: string keys, one value type per map, insertion order.
+# Index-assign inserts or updates; has/del test and remove.
+fn main() {
+    scores := {"ana": 10, "budi": 7}
+    scores["citra"] = 12
+    scores["budi"] = 8
+    print(scores)
+    print(len(scores))
+    print(scores["ana"])
+    print(has(scores, "citra"))
+    removed := del(scores, "budi")
+    print(removed)
+    print(scores)
+
+    # Iteration walks keys in insertion order.
+    total := 0
+    for name in scores {
+        print(name)
+        total = total + scores[name]
+    }
+    print(total)
+
+    # An empty map takes its value type from the first insert.
+    rows := {}
+    rows["first"] = [1, 2]
+    rows["second"] = [3]
+    print(rows["first"])
+
+    # Maps share like arrays: writes through an alias are visible.
+    alias := scores
+    alias["ana"] = 11
+    print(scores["ana"])
+}

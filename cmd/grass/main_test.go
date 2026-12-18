@@ -551,13 +551,13 @@ func TestStrictFlagInertUnderRC(t *testing.T) {
 	}
 }
 
-// TestVersionIs202 — v2.0.2 harness arch-trap-exit fix.
-func TestVersionIs202(t *testing.T) {
+// TestVersionIs210 — v2.1.0 maps (grammar change = minor version).
+func TestVersionIs210(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 2.0.2") {
-		t.Fatalf("code=%d stdout=%q, want grass 2.0.2", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 2.1.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 2.1.0", code, stdout)
 	}
 }
 

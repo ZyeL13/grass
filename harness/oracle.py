@@ -5,11 +5,25 @@ Written from README.md (grammar + stated semantics) and examples/*.grass.
 Shares no code with compiler/ (borrow.rs / codegen.rs / types.rs).
 
 Semantics defined here (the observable contract RC v2.0.0 must preserve):
-  * Shared references: arrays are heap objects; assignment, argument
-    passing, container storage, index reads and returns all alias the
-    same object. Writes through one alias are visible through every
-    other alias (write-through). There is no move semantics and no
-    use-after-move in the oracle: `b := a; print(a)` prints the array.
+  * Shared references: arrays and maps are heap objects; assignment,
+    argument passing, container storage, index reads and returns all
+    alias the same object. Writes through one alias are visible
+    through every other alias (write-through). There is no move
+    semantics and no use-after-move in the oracle: `b := a; print(a)`
+    prints the array.
+  * Maps (v2.1.0): string keys, one homogeneous value type (the
+    compiler enforces it; the oracle just stores values). Literal
+    {"a": 1}, empty {} filled by index-assign, m["a"] reads,
+    m["a"] = v inserts or updates, len(m), has(m, "a"), del(m, "a")
+    returning whether an entry was removed. Entries keep insertion
+    order: update keeps position, delete-then-reinsert appends, a
+    duplicate literal key updates in place. `for k in m` walks keys
+    in insertion order, live by index like the compiled loop:
+    inserting during iteration appends keys that will be visited,
+    deleting the current key shifts later keys left and skips the
+    next one. Missing-key read prints, to stdout,
+        grass: key not found: "<key>"
+    and exits 1.
   * push(a, v) returns a NEW outer array (grown copy) whose elements
     are the same objects as a's elements plus v; `a` itself is
     unchanged in length.
@@ -26,11 +40,13 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     and exits 1. This applies to reads and index-assignments.
   * print: ints decimal, bools `true`/`false`, strings raw, arrays
     one level: [1, 2] / [true, false] / [a, b] (elements separated by
-    ", "). Nested arrays are not printable in Grass (compile error in
-    the compiler); the oracle renders a nested element recursively so
-    it never crashes on such a program, but harness programs must not
-    rely on that rendering.
-  * len works on arrays and strings. && / || short-circuit.
+    ", "), maps one level: {"a": 1, "b": hi} (keys quoted, escaping
+    quote/backslash/newline/tab; string values raw like array
+    elements; {} when empty). Nested containers are not printable in
+    Grass (compile error in the compiler); the oracle renders a
+    nested element recursively so it never crashes on such a program,
+    but harness programs must not rely on that rendering.
+  * len works on arrays, maps, and strings. && / || short-circuit.
   * A step limit (default 5,000,000 statement/expression steps) stops
     runaway programs; exceeding it exits 124 with a note on stderr.
 
@@ -79,10 +95,10 @@ class ContinueExc(Exception):
 KEYWORDS = {
     "fn", "let", "mut", "if", "else", "while", "for", "in",
     "break", "continue", "return", "print", "len", "push",
-    "true", "false",
+    "has", "del", "true", "false",
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
-SINGLE = set("+-*/%<>=!(){}[],;")
+SINGLE = set("+-*/%<>=!(){}[],;:")
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "0": "\0"}
 
 
@@ -382,6 +398,13 @@ class Parser:
             v = self.parse_expr()
             self.expect(")")
             return ("push", a, v)
+        if t.kind in ("has", "del"):
+            self.expect("(")
+            m = self.parse_expr()
+            self.expect(",")
+            k = self.parse_expr()
+            self.expect(")")
+            return (t.kind, m, k)
         if t.kind == "if":
             self.pos -= 1
             return self.parse_if_expr()
@@ -397,6 +420,17 @@ class Parser:
                     elems.append(self.parse_expr())
             self.expect("]")
             return ("array", elems)
+        if t.kind == "{":
+            entries = []
+            if self.peek().kind != "}":
+                while True:
+                    k = self.parse_expr()
+                    self.expect(":")
+                    entries.append((k, self.parse_expr()))
+                    if not self.accept(","):
+                        break
+            self.expect("}")
+            return ("map", entries)
         if t.kind == "ident":
             if self.accept("("):
                 args = []
@@ -412,8 +446,9 @@ class Parser:
 
 # ---------------------------------------------------------------- runtime
 class Env:
-    """Lexical scope chain. Values are Python int/bool/str/list; lists
-    are shared by reference, which is exactly Grass aliasing."""
+    """Lexical scope chain. Values are Python int/bool/str/list/dict;
+    lists and dicts are shared by reference, which is exactly Grass
+    aliasing. Dict insertion order is Grass map entry order."""
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -444,6 +479,22 @@ def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def escape_key(k):
+    out = []
+    for c in k:
+        if c == '"':
+            out.append('\\"')
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\t":
+            out.append("\\t")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
 def render(v):
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -453,6 +504,10 @@ def render(v):
         return v
     if isinstance(v, list):
         return "[" + ", ".join(render(e) for e in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ", ".join(
+            f"{escape_key(k)}: {render(val)}" for k, val in v.items()
+        ) + "}"
     raise GrassError(f"cannot print {v!r}")
 
 
@@ -506,8 +561,13 @@ class Oracle:
                 target = self.index(target, self.eval(idx_expr, env))
             idx = self.eval(indices[-1], env)
             value = self.eval(rhs, env)
-            self.check_index(target, idx)
-            target[idx] = value
+            if isinstance(target, dict):
+                if not isinstance(idx, str):
+                    raise GrassError("map key is not a string")
+                target[idx] = value  # insert appends, update keeps place
+            else:
+                self.check_index(target, idx)
+                target[idx] = value
         elif tag == "if":
             if self.truthy(self.eval(s[1], env)):
                 self.exec_block(s[2], env)
@@ -526,22 +586,41 @@ class Oracle:
                     break
         elif tag == "for":
             arr = self.eval(s[2], env)
-            if not isinstance(arr, list):
-                raise GrassError("for over non-array")
-            # Iterate over a snapshot of the element references: the
-            # elements themselves are shared (write-through works),
-            # but push-rebinding the container does not extend the loop.
             loop_env = Env(env)
-            for elem in list(arr):
-                self.step()
-                loop_env.vars.clear()
-                loop_env.declare(s[1], elem)
-                try:
-                    self.exec_stmts(s[3], loop_env)
-                except ContinueExc:
-                    continue
-                except BreakExc:
-                    break
+            if isinstance(arr, dict):
+                # Live index walk over keys, like the compiled loop:
+                # length and key list are re-read every iteration, so
+                # inserts during iteration are visited and deleting
+                # the current key skips the next one.
+                i = 0
+                while i < len(arr):
+                    self.step()
+                    key = list(arr.keys())[i]
+                    loop_env.vars.clear()
+                    loop_env.declare(s[1], key)
+                    try:
+                        self.exec_stmts(s[3], loop_env)
+                    except ContinueExc:
+                        pass
+                    except BreakExc:
+                        break
+                    i += 1
+            elif isinstance(arr, list):
+                # Iterate over a snapshot of the element references: the
+                # elements themselves are shared (write-through works),
+                # but push-rebinding the container does not extend the loop.
+                for elem in list(arr):
+                    self.step()
+                    loop_env.vars.clear()
+                    loop_env.declare(s[1], elem)
+                    try:
+                        self.exec_stmts(s[3], loop_env)
+                    except ContinueExc:
+                        continue
+                    except BreakExc:
+                        break
+            else:
+                raise GrassError("for over non-array/map")
         elif tag == "break":
             raise BreakExc()
         elif tag == "continue":
@@ -570,6 +649,13 @@ class Oracle:
             raise Trap(1)
 
     def index(self, arr, idx):
+        if isinstance(arr, dict):
+            if not isinstance(idx, str):
+                raise GrassError("map key is not a string")
+            if idx not in arr:
+                self.out(f'grass: key not found: "{idx}"\n')
+                raise Trap(1)
+            return arr[idx]
         self.check_index(arr, idx)
         return arr[idx]
 
@@ -582,13 +668,35 @@ class Oracle:
             return env.lookup(e[1])
         if tag == "array":
             return [self.eval(x, env) for x in e[1]]
+        if tag == "map":
+            m = {}
+            for k_expr, v_expr in e[1]:
+                k = self.eval(k_expr, env)
+                if not isinstance(k, str):
+                    raise GrassError("map key is not a string")
+                # Duplicate key updates in place, keeping position.
+                m[k] = self.eval(v_expr, env)
+            return m
         if tag == "index":
             return self.index(self.eval(e[1], env), self.eval(e[2], env))
         if tag == "len":
             v = self.eval(e[1], env)
-            if isinstance(v, (list, str)):
+            if isinstance(v, (list, dict, str)):
                 return len(v)
-            raise GrassError("len of non-array/string")
+            raise GrassError("len of non-array/map/string")
+        if tag in ("has", "del"):
+            m = self.eval(e[1], env)
+            k = self.eval(e[2], env)
+            if not isinstance(m, dict):
+                raise GrassError(f"{tag} on non-map")
+            if not isinstance(k, str):
+                raise GrassError("map key is not a string")
+            if tag == "has":
+                return k in m
+            if k in m:
+                del m[k]
+                return True
+            return False
         if tag == "push":
             arr = self.eval(e[1], env)
             val = self.eval(e[2], env)
@@ -643,8 +751,8 @@ class Oracle:
             r = abs(a) % abs(b)
             return -r if a < 0 else r
         if op in ("==", "!="):
-            if isinstance(a, (list, str)) or isinstance(b, (list, str)):
-                raise GrassError("no string/array comparison in Grass")
+            if isinstance(a, (list, dict, str)) or isinstance(b, (list, dict, str)):
+                raise GrassError("no string/array/map comparison in Grass")
             return (a == b) if op == "==" else (a != b)
         if op in ("<", "<=", ">", ">="):
             if not (is_int(a) and is_int(b)):

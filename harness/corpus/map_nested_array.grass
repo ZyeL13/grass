@@ -1,0 +1,13 @@
+# Maps inside arrays and arrays inside maps: release must walk
+# both container kinds in either nesting order.
+fn main() {
+  a := [{"v": [7]}, {"v": [8]}]
+  m := {"rows": [[1], [2]]}
+  inner := a[0]
+  gone := del(inner, "v")
+  e := [777]
+  print(has(a[0], "v"))
+  print(a[1]["v"])
+  print(m["rows"][1])
+  print(e)
+}

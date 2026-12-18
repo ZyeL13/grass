@@ -1,4 +1,4 @@
-//! Reference-counting placement pass (v2.0.0): HIR -> IR.
+//! Reference-counting placement pass (v2.0.0, maps v2.1.0): HIR -> IR.
 //!
 //! Replaces the v0.6-v1.0.6 provenance/borrow analysis
 //! (`borrow.rs`, deleted). Seven audit rounds (4-11) showed that
@@ -6,20 +6,22 @@
 //! laundering provenance, joins erasing distinctions. See
 //! OWNERSHIP-FOUNDATION.md for the audit and §6 for this design.
 //!
-//! Invariant: at every program point, each live array block's
+//! Invariant: at every program point, each live container block's
 //! refcount equals the number of live references to it (variable
-//! slots + array elements + temporaries + in-flight
+//! slots + container elements/values + temporaries + in-flight
 //! arguments/returns), and a block is freed exactly when that
 //! count reaches zero. Reference cycles are impossible (the type
-//! checker's occurs check rejects `T = Array<T>`), so counts
-//! always reach zero.
+//! checker's occurs check rejects `T = Array<T>` and `T = Map<T>`),
+//! so counts always reach zero. Map key bytes are map-owned copies,
+//! freed on delete/drop; they are not references and are not
+//! counted (see ir.rs for the header/shape layout).
 //!
 //! Placement is syntactic, one rule for every store (decl/assign
-//! slot, container element, push value, index-assign value, call
-//! argument, return value): an owned reference transfers, a
-//! borrowed reference retains, a scalar does nothing. Values
-//! whose type is not proven travel with a runtime depth tag
-//! (-1 scalar/string, >= 0 array depth); retain/release of such
+//! slot, container element, map value, push value, index-assign
+//! value, call argument, return value): an owned reference
+//! transfers, a borrowed reference retains, a scalar does nothing.
+//! Values whose type is not proven travel with a runtime shape tag
+//! (-1 scalar/string, >= 0 container shape); retain/release of such
 //! a value is conditional on the tag, so polymorphic values are
 //! exact too — no declared-leak corner, no boundary clones, no
 //! dialog. `--interactive` / `--strict` / `grass.policy` are
@@ -28,7 +30,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{DepthSpec, IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam};
+use crate::ir::{IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam, ShapeSpec};
 use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
 
 /// Accepted-but-inert compatibility types (v0.7 dialog retired).
@@ -65,11 +67,13 @@ pub struct Decision {
 /// What is proven about a value's counted-ness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Proven array pointer: retain/release unconditional.
-    Array,
+    /// Proven container (array or map) pointer: retain/release
+    /// unconditional. Which container kind it is lives in the
+    /// block's header shape, not here.
+    Container,
     /// Proven scalar/string: never counted.
     Scalar,
-    /// Not proven: travels with a depth tag, conditional count.
+    /// Not proven: travels with a shape tag, conditional count.
     Unknown,
 }
 
@@ -77,32 +81,32 @@ enum Kind {
 /// conflicting proofs (merged shadow variables) -> Unknown/tagged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Proof {
-    array: bool,
+    container: bool,
     scalar: bool,
 }
 
 impl Proof {
-    fn array() -> Self {
+    fn container() -> Self {
         Proof {
-            array: true,
+            container: true,
             scalar: false,
         }
     }
     fn scalar() -> Self {
         Proof {
-            array: false,
+            container: false,
             scalar: true,
         }
     }
     fn join(&mut self, other: Proof) -> bool {
         let before = *self;
-        self.array |= other.array;
+        self.container |= other.container;
         self.scalar |= other.scalar;
         *self != before
     }
     fn kind(&self) -> Kind {
-        match (self.array, self.scalar) {
-            (true, false) => Kind::Array,
+        match (self.container, self.scalar) {
+            (true, false) => Kind::Container,
             (false, true) => Kind::Scalar,
             _ => Kind::Unknown,
         }
@@ -111,19 +115,46 @@ impl Proof {
 
 fn ty_proof(ty: &IrType) -> Proof {
     match ty {
-        IrType::Array(_) => Proof::array(),
+        IrType::Array(_) | IrType::Map(_) => Proof::container(),
         IrType::Int | IrType::Str | IrType::Bool => Proof::scalar(),
         IrType::Unknown => Proof::default(),
     }
 }
 
-fn depth_of_ty(ty: &IrType) -> i64 {
+/// Shape tag of a proven type (see ir.rs): scalar/string -1,
+/// container `2 * (child_tag + 1) + kind`. An `Unknown` child
+/// contributes -1 (scalar) here; callers that must be exact about
+/// child counted-ness use the child's runtime tag instead
+/// (`ShapeSpec::FromTag`) whenever the child type is unproven.
+fn shape_of_ty(ty: &IrType) -> i64 {
     match ty {
-        IrType::Array(elem) => match &**elem {
-            IrType::Array(_) => 1 + depth_of_ty(elem),
-            _ => 0,
+        IrType::Array(elem) => 2 * (shape_of_ty(elem) + 1),
+        IrType::Map(elem) => 2 * (shape_of_ty(elem) + 1) + 1,
+        _ => -1,
+    }
+}
+
+/// Shape spec for a container being built or updated: statically
+/// known when the child type is proven, otherwise from the child
+/// value's runtime tag slot. `child_ty` is the element/value type
+/// as far as it is known; `tag_slot` is the materialised child's
+/// tag slot, present whenever the child may be unproven.
+fn shape_spec(container_ty: &IrType, child_ty: &IrType, tag_slot: Option<usize>) -> ShapeSpec {
+    let is_map = matches!(container_ty, IrType::Map(_));
+    match child_ty {
+        IrType::Unknown => match tag_slot {
+            Some(ts) => ShapeSpec::FromTag { tag: ts, is_map },
+            None => ShapeSpec::Const(if is_map { 1 } else { 0 }),
         },
-        _ => 0,
+        _ => ShapeSpec::Const(shape_of_ty(container_ty)),
+    }
+}
+
+/// The tag slot of a materialised value, if it carries one.
+fn tag_slot_of(eval: &Eval) -> Option<usize> {
+    match &eval.tag {
+        Some(IrExpr::Var { slot, .. }) => Some(*slot),
+        _ => None,
     }
 }
 
@@ -134,13 +165,15 @@ struct FnKinds {
 }
 
 /// Kind inference: monotone proof accumulation over the whole
-/// program. A variable/parameter/return is proven-array if any
-/// use or initializer pins it as an array (index base, len, push
-/// base, for array, index-assign target, array-typed context);
-/// proven-scalar likewise (arithmetic, boolean ops, scalar
-/// context). Sound because each rule mirrors a type unification
-/// the checker already performed: if a value is used as an array
-/// anywhere, its type is an array at every instantiation.
+/// program. A variable/parameter/return is proven-container if any
+/// use or initializer pins it as a container (index base, len,
+/// push base, for container, index-assign target, has/del map,
+/// container-typed context); proven-scalar likewise (arithmetic,
+/// boolean ops, scalar context). Sound because each rule mirrors a
+/// type unification the checker already performed: if a value is
+/// used as a container anywhere, its type is a container at every
+/// instantiation. Array-vs-map is not tracked here — that lives in
+/// the block's header shape and in the HIR `is_map` flags.
 struct Infer<'a> {
     module: &'a HirModule,
     fns: HashMap<String, FnKinds>,
@@ -256,7 +289,7 @@ impl<'a> Infer<'a> {
                     // Only a proven parameter kind is a context;
                     // an unproven parameter proves nothing.
                     let pctx = match pctx.kind() {
-                        Kind::Array => Proof::array(),
+                        Kind::Container => Proof::container(),
                         Kind::Scalar => Proof::scalar(),
                         Kind::Unknown => Proof::default(),
                     };
@@ -273,11 +306,11 @@ impl<'a> Infer<'a> {
                 }
             }
             HirExpr::Index { array, index, .. } => {
-                changed |= self.scan_expr(func, array, Proof::array());
+                changed |= self.scan_expr(func, array, Proof::container());
                 changed |= self.scan_expr(func, index, Proof::scalar());
             }
             HirExpr::Push { array, value, ty } => {
-                changed |= self.scan_expr(func, array, Proof::array());
+                changed |= self.scan_expr(func, array, Proof::container());
                 let vctx = match ty {
                     IrType::Array(elem) => ty_proof(elem),
                     _ => Proof::default(),
@@ -288,9 +321,23 @@ impl<'a> Infer<'a> {
                 let ctx = if *is_string {
                     Proof::scalar()
                 } else {
-                    Proof::array()
+                    Proof::container()
                 };
                 changed |= self.scan_expr(func, value, ctx);
+            }
+            HirExpr::MapLit { entries, ty } => {
+                let vctx = match ty {
+                    IrType::Map(elem) => ty_proof(elem),
+                    _ => Proof::default(),
+                };
+                for (key, value) in entries {
+                    changed |= self.scan_expr(func, key, Proof::scalar());
+                    changed |= self.scan_expr(func, value, vctx);
+                }
+            }
+            HirExpr::Has { map, key } | HirExpr::Del { map, key } => {
+                changed |= self.scan_expr(func, map, Proof::container());
+                changed |= self.scan_expr(func, key, Proof::scalar());
             }
             HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
         }
@@ -309,7 +356,7 @@ impl<'a> Infer<'a> {
                     .insert(name.clone(), value.ty());
                 let ctx = self.var_proof(func, name);
                 let ctx = match ctx.kind() {
-                    Kind::Array => Proof::array(),
+                    Kind::Container => Proof::container(),
                     Kind::Scalar => Proof::scalar(),
                     Kind::Unknown => Proof::default(),
                 };
@@ -320,7 +367,7 @@ impl<'a> Infer<'a> {
                 changed |= self.prove_var(func, name, p);
                 let ctx = self.var_proof(func, name);
                 let ctx = match ctx.kind() {
-                    Kind::Array => Proof::array(),
+                    Kind::Container => Proof::container(),
                     Kind::Scalar => Proof::scalar(),
                     Kind::Unknown => Proof::default(),
                 };
@@ -329,10 +376,11 @@ impl<'a> Infer<'a> {
             HirStmt::IndexAssign {
                 name, index, value, ..
             } => {
-                changed |= self.prove_var(func, name, Proof::array());
+                changed |= self.prove_var(func, name, Proof::container());
                 changed |= self.scan_expr(func, index, Proof::scalar());
                 let elem_ctx = match self.var_tys.get(func).and_then(|t| t.get(name)) {
                     Some(IrType::Array(elem)) => ty_proof(elem),
+                    Some(IrType::Map(elem)) => ty_proof(elem),
                     _ => Proof::default(),
                 };
                 changed |= self.scan_expr(func, value, elem_ctx);
@@ -360,7 +408,7 @@ impl<'a> Infer<'a> {
                 body,
                 ..
             } => {
-                changed |= self.scan_expr(func, array, Proof::array());
+                changed |= self.scan_expr(func, array, Proof::container());
                 changed |= self.prove_var(func, var, ty_proof(elem_ty));
                 self.var_tys
                     .entry(func.to_string())
@@ -381,7 +429,7 @@ impl<'a> Infer<'a> {
                 }
                 let ctx = self.fns.get(func).map(|fk| fk.ret).unwrap_or_default();
                 let ctx = match ctx.kind() {
-                    Kind::Array => Proof::array(),
+                    Kind::Container => Proof::container(),
                     Kind::Scalar => Proof::scalar(),
                     Kind::Unknown => Proof::default(),
                 };
@@ -416,7 +464,7 @@ impl<'a> Infer<'a> {
                         }
                         let ctx = self.fns.get(&f.name).map(|fk| fk.ret).unwrap_or_default();
                         let ctx = match ctx.kind() {
-                            Kind::Array => Proof::array(),
+                            Kind::Container => Proof::container(),
                             Kind::Scalar => Proof::scalar(),
                             Kind::Unknown => Proof::default(),
                         };
@@ -447,8 +495,8 @@ enum Own {
 
 struct Eval {
     value: IrExpr,
-    /// Depth tag expression, present when the source may be
-    /// scalar-or-array (unproven source).
+    /// Shape tag expression, present when the source may be
+    /// scalar-or-container (unproven source).
     tag: Option<IrExpr>,
     own: Own,
     kind: Kind,
@@ -473,7 +521,7 @@ struct Lower<'a> {
     pending: Vec<(usize, Option<usize>)>,
     /// All param/decl slots to release at return/main exit.
     releasable: Vec<(usize, Option<usize>, Kind)>,
-    /// Enclosing for loops: (var slot, var tag, var kind, array slot).
+    /// Enclosing for loops: (var slot, var tag, var kind, container slot).
     for_stack: Vec<(usize, Option<usize>, Kind, usize)>,
     ret_kind: Kind,
 }
@@ -514,7 +562,7 @@ impl<'a> Lower<'a> {
     /// Store an evaluated value into a destination slot (the one
     /// store rule): owned transfers, borrowed retains (conditional
     /// on tag), scalar does nothing. `dest_tag` is Some when the
-    /// destination is unproven and must record the depth tag.
+    /// destination is unproven and must record the shape tag.
     fn store_into(
         &mut self,
         eval: Eval,
@@ -540,7 +588,7 @@ impl<'a> Lower<'a> {
         if let Some(ts) = dest_tag {
             if eval.tag.is_none() {
                 let tag_value = match eval.kind {
-                    Kind::Array => IrExpr::DepthOf { slot },
+                    Kind::Container => IrExpr::ShapeOf { slot },
                     _ => IrExpr::Int(-1),
                 };
                 out.push(IrInstr::Store {
@@ -552,7 +600,7 @@ impl<'a> Lower<'a> {
         match eval.own {
             Own::Owned => self.transfer(&eval),
             Own::Borrowed => match eval.kind {
-                Kind::Array => match tag_slot {
+                Kind::Container => match tag_slot {
                     Some(ts) => out.push(IrInstr::RetainCond { slot, tag: ts }),
                     None => out.push(IrInstr::Retain { slot }),
                 },
@@ -841,8 +889,8 @@ impl<'a> Lower<'a> {
                 self.flush(mark, out);
                 let kind = {
                     let mut p = ty_proof(ty);
-                    if ret_kind == Kind::Array {
-                        p.join(Proof::array());
+                    if ret_kind == Kind::Container {
+                        p.join(Proof::container());
                     } else if ret_kind == Kind::Scalar {
                         p.join(Proof::scalar());
                     }
@@ -889,22 +937,16 @@ impl<'a> Lower<'a> {
                     }
                     elem_values.push(m.value);
                 }
-                let depth = match ty {
-                    IrType::Array(elem) => match &**elem {
-                        IrType::Array(_) => DepthSpec::Const(depth_of_ty(ty)),
-                        IrType::Unknown => match first_tag {
-                            Some(ts) => DepthSpec::FromTag(ts),
-                            None => DepthSpec::Const(0),
-                        },
-                        _ => DepthSpec::Const(0),
-                    },
-                    _ => DepthSpec::Const(0),
+                let elem_ty = match ty {
+                    IrType::Array(elem) => (**elem).clone(),
+                    _ => IrType::Unknown,
                 };
+                let shape = shape_spec(ty, &elem_ty, first_tag);
                 let slot = self.alloc();
                 out.push(IrInstr::ArrayLit {
                     slot,
                     elems: elem_values,
-                    depth,
+                    shape,
                 });
                 self.flush(mark, out);
                 self.pending.push((slot, None));
@@ -915,19 +957,24 @@ impl<'a> Lower<'a> {
                     },
                     tag: None,
                     own: Own::Owned,
-                    kind: Kind::Array,
+                    kind: Kind::Container,
                     temp: Some(slot),
                 }
             }
-            HirExpr::Index { array, index, ty } => {
+            HirExpr::Index {
+                array,
+                index,
+                ty,
+                is_map,
+            } => {
                 let base = self.eval(array, out);
                 let base_slot = match &base.value {
                     IrExpr::Var { slot, .. } if base.temp.is_none() => *slot,
                     _ => {
-                        let m = self.materialise(base, Kind::Array, out);
+                        let m = self.materialise(base, Kind::Container, out);
                         // If the base was owned, its pending release
-                        // stays: the element is borrowed from it
-                        // until the statement ends. materialise
+                        // stays: the element/value is borrowed from
+                        // it until the statement ends. materialise
                         // registered a pending entry for the temp;
                         // keep exactly one.
                         m.temp.expect("materialised base has a temp slot")
@@ -935,11 +982,66 @@ impl<'a> Lower<'a> {
                 };
                 let idx = self.eval(index, out);
                 let idx_temp = self.materialise(idx, Kind::Scalar, out);
+                let kind = ty_proof(ty).kind();
+                if *is_map {
+                    // Load the value into a temp NOW: a missing key
+                    // must error at this point in evaluation order
+                    // (before later subexpressions run), and the
+                    // temp's retain keeps the value alive if a later
+                    // subexpression deletes the entry. The temp is
+                    // owned; the consumer's store transfers it.
+                    let slot = self.alloc();
+                    let key_slot = idx_temp.temp.expect("materialised key has a temp slot");
+                    out.push(IrInstr::Store {
+                        slot,
+                        value: IrExpr::MapGet {
+                            map_slot: base_slot,
+                            key_slot,
+                            ty: ty.clone(),
+                        },
+                    });
+                    let tag_slot = if kind == Kind::Unknown {
+                        let ts = self.alloc();
+                        out.push(IrInstr::Store {
+                            slot: ts,
+                            value: IrExpr::TagFromShape {
+                                container_slot: base_slot,
+                            },
+                        });
+                        out.push(IrInstr::RetainCond { slot, tag: ts });
+                        Some(ts)
+                    } else {
+                        if kind == Kind::Container {
+                            out.push(IrInstr::Retain { slot });
+                        }
+                        None
+                    };
+                    let own = if kind == Kind::Scalar {
+                        Own::Scalar
+                    } else {
+                        Own::Owned
+                    };
+                    if own == Own::Owned {
+                        self.pending.push((slot, tag_slot));
+                    }
+                    return Eval {
+                        value: IrExpr::Var {
+                            slot,
+                            ty: ty.clone(),
+                        },
+                        tag: tag_slot.map(|ts| IrExpr::Var {
+                            slot: ts,
+                            ty: IrType::Int,
+                        }),
+                        own,
+                        kind,
+                        temp: Some(slot),
+                    };
+                }
                 out.push(IrInstr::BoundsCheck {
                     slot: base_slot,
                     index: idx_temp.value.clone(),
                 });
-                let kind = ty_proof(ty).kind();
                 Eval {
                     value: IrExpr::Index {
                         array: Box::new(IrExpr::Var {
@@ -950,8 +1052,8 @@ impl<'a> Lower<'a> {
                         ty: ty.clone(),
                     },
                     tag: if kind == Kind::Unknown {
-                        Some(IrExpr::TagFromDepth {
-                            array_slot: base_slot,
+                        Some(IrExpr::TagFromShape {
+                            container_slot: base_slot,
                         })
                     } else {
                         None
@@ -968,7 +1070,7 @@ impl<'a> Lower<'a> {
             HirExpr::Push { array, value, ty } => {
                 let mark = self.pending.len();
                 let base = self.eval(array, out);
-                let base_m = self.materialise(base, Kind::Array, out);
+                let base_m = self.materialise(base, Kind::Container, out);
                 let elem_kind = match ty {
                     IrType::Array(elem) => ty_proof(elem).kind(),
                     _ => Kind::Unknown,
@@ -976,36 +1078,24 @@ impl<'a> Lower<'a> {
                 let v = self.eval(value, out);
                 let v_m = self.materialise(v, elem_kind, out);
                 self.transfer(&v_m);
-                let depth = match ty {
-                    IrType::Array(elem) => match &**elem {
-                        IrType::Array(_) => DepthSpec::Const(depth_of_ty(ty)),
-                        IrType::Unknown => {
-                            let ts = match &v_m.tag {
-                                Some(IrExpr::Var { slot: ts, .. }) => *ts,
-                                _ => {
-                                    let ts = self.alloc();
-                                    out.push(IrInstr::Store {
-                                        slot: ts,
-                                        value: IrExpr::Int(-1),
-                                    });
-                                    ts
-                                }
-                            };
-                            DepthSpec::MaxBaseTag {
-                                base: Box::new(base_m.value.clone()),
-                                tag: ts,
-                            }
-                        }
-                        _ => DepthSpec::Const(0),
-                    },
-                    _ => DepthSpec::Const(0),
+                // The new block's shape comes from the value: base
+                // elements share the value's type instantiation, so
+                // their shape is the value's shape (an empty base
+                // has no elements to disagree). This replaces
+                // v2.0.0's max(base depth, value depth), which the
+                // shape encoding cannot express and type consistency
+                // makes unnecessary.
+                let elem_ty = match ty {
+                    IrType::Array(elem) => (**elem).clone(),
+                    _ => IrType::Unknown,
                 };
+                let shape = shape_spec(ty, &elem_ty, tag_slot_of(&v_m));
                 let slot = self.alloc();
                 out.push(IrInstr::Push {
                     slot,
                     base: base_m.value,
                     value: v_m.value,
-                    depth,
+                    shape,
                 });
                 // Base temporary (if owned) dies after the copy.
                 self.flush(mark, out);
@@ -1017,7 +1107,7 @@ impl<'a> Lower<'a> {
                     },
                     tag: None,
                     own: Own::Owned,
-                    kind: Kind::Array,
+                    kind: Kind::Container,
                     temp: Some(slot),
                 }
             }
@@ -1034,12 +1124,88 @@ impl<'a> Lower<'a> {
                     temp: None,
                 }
             }
+            HirExpr::MapLit { entries, ty } => {
+                let mark = self.pending.len();
+                let elem_kind = match ty {
+                    IrType::Map(elem) => ty_proof(elem).kind(),
+                    _ => Kind::Unknown,
+                };
+                let mut entry_values = Vec::new();
+                let mut first_tag: Option<usize> = None;
+                for (key, value) in entries {
+                    let k = self.eval(key, out);
+                    let k_m = self.materialise(k, Kind::Scalar, out);
+                    let v = self.eval(value, out);
+                    let v_m = self.materialise(v, elem_kind, out);
+                    self.transfer(&v_m);
+                    if first_tag.is_none() {
+                        first_tag = tag_slot_of(&v_m);
+                    }
+                    entry_values.push((k_m.value, v_m.value));
+                }
+                let elem_ty = match ty {
+                    IrType::Map(elem) => (**elem).clone(),
+                    _ => IrType::Unknown,
+                };
+                let shape = shape_spec(ty, &elem_ty, first_tag);
+                let slot = self.alloc();
+                out.push(IrInstr::MapLit {
+                    slot,
+                    entries: entry_values,
+                    shape,
+                });
+                self.flush(mark, out);
+                self.pending.push((slot, None));
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own: Own::Owned,
+                    kind: Kind::Container,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::Has { map, key } | HirExpr::Del { map, key } => {
+                let is_del = matches!(expr, HirExpr::Del { .. });
+                let base = self.eval(map, out);
+                let base_m = self.materialise(base, Kind::Container, out);
+                let map_slot = base_m.temp.expect("materialised map has a temp slot");
+                let k = self.eval(key, out);
+                let k_m = self.materialise(k, Kind::Scalar, out);
+                let key_slot = k_m.temp.expect("materialised key has a temp slot");
+                // Emit the query/delete NOW into a result temp, so
+                // its timing is its position in evaluation order
+                // (del's side effect must not drift after later
+                // subexpressions). The map temp stays pending until
+                // the enclosing flush, keeping the map alive.
+                let slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot,
+                    value: if is_del {
+                        IrExpr::MapDel { map_slot, key_slot }
+                    } else {
+                        IrExpr::MapHas { map_slot, key_slot }
+                    },
+                });
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: IrType::Bool,
+                    },
+                    tag: None,
+                    own: Own::Scalar,
+                    kind: Kind::Scalar,
+                    temp: Some(slot),
+                }
+            }
         }
     }
 
     fn release_slot(&self, slot: usize, tag: Option<usize>, kind: Kind, out: &mut Vec<IrInstr>) {
         match kind {
-            Kind::Array => out.push(IrInstr::Release { slot }),
+            Kind::Container => out.push(IrInstr::Release { slot }),
             Kind::Unknown => {
                 if let Some(ts) = tag {
                     out.push(IrInstr::ReleaseCond { slot, tag: ts });
@@ -1112,37 +1278,53 @@ impl<'a> Lower<'a> {
                 }
             }
             HirStmt::IndexAssign {
-                name, index, value, ..
+                name,
+                index,
+                value,
+                is_map,
             } => {
                 let vs = self.env.get(name).cloned().expect("declared variable");
                 let idx = self.eval(index, out);
                 let idx_m = self.materialise(idx, Kind::Scalar, out);
-                out.push(IrInstr::BoundsCheck {
-                    slot: vs.slot,
-                    index: idx_m.value.clone(),
-                });
+                if !is_map {
+                    out.push(IrInstr::BoundsCheck {
+                        slot: vs.slot,
+                        index: idx_m.value.clone(),
+                    });
+                }
                 let elem_ty = match &vs.ty {
                     IrType::Array(elem) => (**elem).clone(),
+                    IrType::Map(elem) => (**elem).clone(),
                     _ => IrType::Unknown,
                 };
                 let elem_kind = ty_proof(&elem_ty).kind();
                 let e = self.eval(value, out);
                 let m = self.materialise(e, elem_kind, out);
                 self.transfer(&m);
-                let depth = match &elem_ty {
-                    IrType::Array(_) => Some(DepthSpec::Const(depth_of_ty(&vs.ty))),
-                    IrType::Unknown => match &m.tag {
-                        Some(IrExpr::Var { slot: ts, .. }) => Some(DepthSpec::MaxOldTag(*ts)),
-                        _ => None,
-                    },
-                    _ => None,
+                // Header shape after the store comes from the new
+                // value (proven type, or its runtime tag): every
+                // other element/value shares its type instantiation.
+                let container_ty = if *is_map {
+                    IrType::Map(Box::new(elem_ty.clone()))
+                } else {
+                    IrType::Array(Box::new(elem_ty.clone()))
                 };
-                out.push(IrInstr::IndexStore {
-                    slot: vs.slot,
-                    index: idx_m.value,
-                    value: m.value,
-                    depth,
-                });
+                let shape = shape_spec(&container_ty, &elem_ty, tag_slot_of(&m));
+                if *is_map {
+                    out.push(IrInstr::MapPut {
+                        map_slot: vs.slot,
+                        key: idx_m.value,
+                        value: m.value,
+                        shape,
+                    });
+                } else {
+                    out.push(IrInstr::IndexStore {
+                        slot: vs.slot,
+                        index: idx_m.value,
+                        value: m.value,
+                        shape,
+                    });
+                }
             }
             HirStmt::If {
                 cond,
@@ -1188,11 +1370,11 @@ impl<'a> Lower<'a> {
                 var,
                 array,
                 elem_ty,
+                is_map,
                 body,
-                ..
             } => {
                 let arr = self.eval(array, out);
-                let arr_m = self.materialise(arr, Kind::Array, out);
+                let arr_m = self.materialise(arr, Kind::Container, out);
                 self.transfer(&arr_m);
                 let arr_slot = arr_m.temp.expect("array materialised");
                 let idx_slot = self.alloc();
@@ -1205,7 +1387,14 @@ impl<'a> Lower<'a> {
                     slot: first_slot,
                     value: IrExpr::Int(1),
                 });
-                let var_kind = self.var_kind(var);
+                // A map loop variable holds an interned key string:
+                // always scalar, whatever the name-global kind
+                // inference concluded from other uses of the name.
+                let var_kind = if *is_map {
+                    Kind::Scalar
+                } else {
+                    self.var_kind(var)
+                };
                 let var_slot = self.alloc();
                 let var_tag = if var_kind == Kind::Unknown {
                     Some(self.alloc())
@@ -1266,36 +1455,57 @@ impl<'a> Lower<'a> {
                     ty: IrType::Bool,
                 };
                 let mut body_out = Vec::new();
-                // Element store: retain new, release old, store.
+                // Element/key store: retain new, release old, store.
+                // Map keys are interned copies (scalar strings that
+                // outlive the map), so there is nothing to retain;
+                // the index walks the live entries, so inserting
+                // during iteration appends keys that will be visited
+                // and deleting shifts later keys left (deleting the
+                // current key skips the next one) — defined, and
+                // documented as do-not-mutate-during-iteration.
                 let elem_temp = self.alloc();
-                body_out.push(IrInstr::Store {
-                    slot: elem_temp,
-                    value: IrExpr::Index {
-                        array: Box::new(IrExpr::Var {
-                            slot: arr_slot,
-                            ty: IrType::Unknown,
-                        }),
-                        index: Box::new(IrExpr::Var {
-                            slot: idx_slot,
-                            ty: IrType::Int,
-                        }),
-                        ty: elem_ty.clone(),
-                    },
-                });
+                if *is_map {
+                    body_out.push(IrInstr::MapKeyAt {
+                        slot: elem_temp,
+                        map_slot: arr_slot,
+                        index_slot: idx_slot,
+                    });
+                } else {
+                    body_out.push(IrInstr::Store {
+                        slot: elem_temp,
+                        value: IrExpr::Index {
+                            array: Box::new(IrExpr::Var {
+                                slot: arr_slot,
+                                ty: IrType::Unknown,
+                            }),
+                            index: Box::new(IrExpr::Var {
+                                slot: idx_slot,
+                                ty: IrType::Int,
+                            }),
+                            ty: elem_ty.clone(),
+                        },
+                    });
+                }
                 let elem_tag_temp = self.alloc();
                 body_out.push(IrInstr::Store {
                     slot: elem_tag_temp,
-                    value: IrExpr::TagFromDepth {
-                        array_slot: arr_slot,
+                    value: if *is_map {
+                        IrExpr::Int(-1)
+                    } else {
+                        IrExpr::TagFromShape {
+                            container_slot: arr_slot,
+                        }
                     },
                 });
                 match var_kind {
-                    Kind::Array => body_out.push(IrInstr::Retain { slot: elem_temp }),
+                    Kind::Container if !is_map => {
+                        body_out.push(IrInstr::Retain { slot: elem_temp })
+                    }
                     Kind::Unknown => body_out.push(IrInstr::RetainCond {
                         slot: elem_temp,
                         tag: elem_tag_temp,
                     }),
-                    Kind::Scalar => {}
+                    _ => {}
                 }
                 self.release_slot(var_slot, var_tag, var_kind, &mut body_out);
                 body_out.push(IrInstr::Store {

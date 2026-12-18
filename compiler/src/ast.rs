@@ -1,20 +1,25 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! Grass grammar (frozen at v1.0):
+//! Grass grammar (frozen at v1.0; maps added in v2.1.0, the first
+//! grammar change since the freeze — hence the minor bump):
 //!
 //! ```text
 //! program     := fn_def+
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
-//!              | "fn" ident "(" [ident ("," ident)*] ")" "=>" expr
+//!              | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
 //! statement   := declaration | assignment | index_assignment
-//!              | if_stmt | while_stmt | print_stmt
+//!              | if_stmt | while_stmt | for_stmt | "break" | "continue"
+//!              | "return" expr | print_stmt
 //! declaration := ident ":=" expr | "let" ["mut"] ident "=" expr
 //! assignment  := ident "=" expr
 //! index_assignment := ident "[" expr "]" "=" expr
 //! if_stmt     := "if" expr "{" statement* "}" ["else" ("if" ... | "{" statement* "}")]
 //! while_stmt  := "while" expr "{" statement* "}"
+//! for_stmt    := "for" ident "in" expr "{" statement* "}"
 //! print_stmt  := "print" "(" expr ")" [";"]
-//! expr        := if_expr | comparison
+//! expr        := if_expr | or_expr
+//! or_expr     := and_expr ("||" and_expr)*
+//! and_expr    := comparison ("&&" comparison)*
 //! if_expr     := "if" expr "{" expr "}" "else" ("if" ... | "{" expr "}")
 //! comparison  := additive (("==" | "!=" | "<" | "<=" | ">" | ">=") additive)?
 //! additive    := multiplicative (("+" | "-") multiplicative)*
@@ -22,15 +27,23 @@
 //! unary       := "-" unary | postfix
 //! postfix     := primary ("[" expr "]")*
 //! primary     := number | string | "true" | "false" | ident | call
-//!              | array_literal | "len" "(" expr ")" | "(" expr ")"
+//!              | array_literal | map_literal | "len" "(" expr ")"
+//!              | "push" "(" expr "," expr ")"
+//!              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
+//!              | "(" expr ")"
 //! array_literal := "[" [expr ("," expr)*] "]"
+//! map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
 //! call        := ident "(" [expr ("," expr)*] ")"
 //! ```
 //!
-//! Values are 64-bit integers, strings, booleans, and arrays (v0.5:
+//! Values are 64-bit integers, strings, booleans, arrays (v0.5:
 //! `[1, 2, 3]`, indexed with `a[0]`, measured with the builtin
 //! `len(a)`; elements of a mutable array can be assigned with
-//! `a[0] = ...`). `if` is both a statement and an expression;
+//! `a[0] = ...`), and maps (v2.1: `{"a": 1}`, string keys,
+//! homogeneous values, `m["a"]` reads, `m["a"] = v` inserts or
+//! updates, `has(m, "a")` / `del(m, "a")` builtins, `for k in m`
+//! walks keys in insertion order; `{}` is the empty map, its value
+//! type inferred from use like `[]`). `if` is both a statement and an expression;
 //! `else if` chains work in both forms. Functions are untyped: no
 //! annotations on parameters or return values — the typechecker
 //! infers them (see types.rs). A function's body is one expression
@@ -180,9 +193,10 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
-    /// Indexing: `a[i]` (v0.5). `line`/`column` point at the `[`.
-    /// The typechecker proves `array` is an array and `index` is a
-    /// number; the bounds check itself is at runtime.
+    /// Indexing: `a[i]` (v0.5) or `m["k"]` (v2.1). `line`/`column`
+    /// point at the `[`. The typechecker proves the container and
+    /// index types agree (array+number, map+string); the bounds /
+    /// missing-key check itself is at runtime.
     Index {
         array: Box<Expr>,
         index: Box<Expr>,
@@ -201,6 +215,35 @@ pub enum Expr {
     Push {
         array: Box<Expr>,
         value: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
+    /// A map literal: `{"a": 1, "b": 2}` (v2.1). Keys must be
+    /// strings (any string expression, not only literals); all
+    /// values must have the same type. `{}` is allowed; its value
+    /// type is inferred from how it is used, like `[]`.
+    MapLit {
+        entries: Vec<(Expr, Expr)>,
+        line: usize,
+        column: usize,
+    },
+    /// The builtin `has(m, k)` (v2.1): true/false, is `k` in `m`?
+    /// A builtin rather than an `in` operator: `in` already means
+    /// iteration in `for`, and `len`/`push` set the builtin
+    /// precedent — minimal grammar growth.
+    Has {
+        map: Box<Expr>,
+        key: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
+    /// The builtin `del(m, k)` (v2.1): remove the entry in place,
+    /// returns true if it existed. An expression (like `push`), so
+    /// write `removed := del(m, "a")`; there are no expression
+    /// statements in Grass.
+    Del {
+        map: Box<Expr>,
+        key: Box<Expr>,
         line: usize,
         column: usize,
     },
@@ -307,6 +350,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Continue => "'continue'".to_string(),
         TokenKind::Push => "'push'".to_string(),
         TokenKind::Return => "'return'".to_string(),
+        TokenKind::Has => "'has'".to_string(),
+        TokenKind::Del => "'del'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -318,6 +363,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::RBracket => "']'".to_string(),
         TokenKind::Semi => "';'".to_string(),
         TokenKind::Comma => "','".to_string(),
+        TokenKind::Colon => "':'".to_string(),
         TokenKind::ColonEq => "':='".to_string(),
         TokenKind::Assign => "'='".to_string(),
         TokenKind::EqEq => "'=='".to_string(),
@@ -627,7 +673,7 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Let) => self.parse_let(),
             Some(TokenKind::Ident(_)) => self.parse_decl_or_assign(),
             _ => Err(self.err_here(format!(
-                "expected a statement but found {} (statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'a[i] = ...', 'if ...', 'while ...', 'for x in a ...', 'break', 'continue', 'print(...)')",
+                "expected a statement but found {} (statements: 'x := ...', 'let [mut] x = ...', 'x = ...', 'a[i] = ...', 'm[\"k\"] = ...', 'if ...', 'while ...', 'for x in a ...', 'break', 'continue', 'print(...)'; del(...) is a value — write 'removed := del(m, \"k\")')",
                 self.found_desc()
             ))),
         }
@@ -1124,6 +1170,66 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
+            TokenKind::LBrace => {
+                // A map literal: `{"a": 1, "b": 2}`, or `{}` for
+                // empty. `{` in expression position can only start
+                // a map — blocks appear after `if`/`while`/`for`/
+                // `fn` headers, never where a value is expected, so
+                // there is no ambiguity to resolve.
+                let mut entries = Vec::new();
+                if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBrace)) {
+                    loop {
+                        let key = self.parse_expr()?;
+                        self.expect(
+                            &TokenKind::Colon,
+                            "':' between the key and the value in a map literal",
+                        )?;
+                        let value = self.parse_expr()?;
+                        entries.push((key, value));
+                        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "'}' to close the map literal")?;
+                Ok(Expr::MapLit {
+                    entries,
+                    line: tok.line, column: tok.column,
+                })
+            }
+            TokenKind::Has | TokenKind::Del => {
+                // The builtins `has(m, k)` / `del(m, k)` (v2.1).
+                // Keywords, parsed here rather than as calls — they
+                // can never be user functions.
+                let is_has = matches!(tok.kind, TokenKind::Has);
+                let name = if is_has { "has" } else { "del" };
+                self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
+                let map = self.parse_expr()?;
+                self.expect(
+                    &TokenKind::Comma,
+                    &format!("',' between the map and the key in {}(...)", name),
+                )?;
+                let key = self.parse_expr()?;
+                self.expect(
+                    &TokenKind::RParen,
+                    &format!("')' after the key in {}(...)", name),
+                )?;
+                if is_has {
+                    Ok(Expr::Has {
+                        map: Box::new(map),
+                        key: Box::new(key),
+                        line: tok.line, column: tok.column,
+                    })
+                } else {
+                    Ok(Expr::Del {
+                        map: Box::new(map),
+                        key: Box::new(key),
+                        line: tok.line, column: tok.column,
+                    })
+                }
+            }
             TokenKind::Push => {
                 self.expect(&TokenKind::LParen, "'(' after 'push'")?;
                 let array = self.parse_expr()?;
@@ -1153,7 +1259,7 @@ impl<'a> Parser<'a> {
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', 'len(...)', 'push(...)', '(...)', 'if ...')",
+                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),
@@ -1569,6 +1675,58 @@ mod tests {
     fn rejects_len_as_variable() {
         // `len` is a keyword: it cannot name a variable.
         let d = parse_err("fn main() { len := 5 }");
+        assert!(d.message.contains("expected a statement"), "{d:?}");
+    }
+
+    #[test]
+    fn parses_map_literals_and_builtins() {
+        // v2.1: literal, empty, nested, dynamic key, has/del, and a
+        // map as an if-expression branch value.
+        let prog = parse_ok(
+            "fn main() { m := {\"a\": 1, \"b\": 2} e := {} n := {\"x\": {\"y\": 3}} \
+             k := \"a\" d := {k: m[\"a\"]} print(has(m, \"a\")) r := del(m, \"b\") \
+             s := if true { {\"z\": 9} } else { e } print(s) }",
+        );
+        let body = main_block(&prog);
+        match &body[0] {
+            Stmt::Decl { value, .. } => match value {
+                Expr::MapLit { entries, .. } => assert_eq!(entries.len(), 2),
+                other => panic!("expected map literal, got {other:?}"),
+            },
+            other => panic!("expected declaration, got {other:?}"),
+        }
+        match &body[1] {
+            Stmt::Decl { value, .. } => match value {
+                Expr::MapLit { entries, .. } => assert!(entries.is_empty()),
+                other => panic!("expected empty map, got {other:?}"),
+            },
+            other => panic!("expected declaration, got {other:?}"),
+        }
+        match &body[5] {
+            Stmt::Print { expr, .. } => {
+                assert!(matches!(expr, Expr::Has { .. }), "has builtin: {expr:?}")
+            }
+            other => panic!("expected print, got {other:?}"),
+        }
+        match &body[6] {
+            Stmt::Decl { value, .. } => {
+                assert!(matches!(value, Expr::Del { .. }), "del builtin: {value:?}")
+            }
+            other => panic!("expected declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_map_literal_without_colon() {
+        let d = parse_err("fn main() { m := {\"a\" 1} }");
+        assert!(d.message.contains("':'"), "{d:?}");
+    }
+
+    #[test]
+    fn rejects_has_as_variable() {
+        // `has`/`del` are keywords now (v2.1): they cannot name
+        // variables — a documented minor-version grammar change.
+        let d = parse_err("fn main() { has := 5 }");
         assert!(d.message.contains("expected a statement"), "{d:?}");
     }
 

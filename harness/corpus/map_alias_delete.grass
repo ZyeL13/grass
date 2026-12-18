@@ -1,0 +1,14 @@
+# Map aliasing: delete and insert through one alias are visible
+# through the other; the surviving counted value must not be freed.
+fn main() {
+  m := {"row": [7], "other": [8]}
+  n := m
+  gone := del(n, "row")
+  n["new"] = [9]
+  e := [777]
+  print(has(m, "row"))
+  print(m["other"])
+  print(m["new"])
+  print(len(m))
+  print(e)
+}

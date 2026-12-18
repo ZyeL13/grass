@@ -1,0 +1,21 @@
+# An iterated key stored out of the loop, then the map emptied and
+# dropped: the key string must not dangle.
+fn first_key(m) {
+  probe := has(m, "row")
+  for k in m { return k }
+  return "none"
+}
+fn main() {
+  saved := first_key({"row": [7]})
+  m := {"alpha": [1], "beta": [2]}
+  last := "none"
+  for k in m { last = k }
+  a := del(m, "alpha")
+  b := del(m, "beta")
+  m = {"gamma": [3]}
+  e := [777]
+  print(saved)
+  print(last)
+  print(m["gamma"])
+  print(e)
+}

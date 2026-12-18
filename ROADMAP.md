@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v2.0.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v2.1.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -28,22 +28,24 @@ Prinsip yang mengikat semua tahap:
   konsisten — bukan lewat ambisi fitur yang belum perlu. Fitur
   baru tidak boleh merusak identitas yang sudah terbentuk.
 
-Status per 16 Des 2026: v2.0.0 (reference counting). Jalur
-v0.8 → v1.0.0 selesai 13 Des; v1.0.1–v1.0.6 adalah fix audit
-round 5–10; round 11 REJECT lagi, lalu audit fondasi
+Status per 18 Des 2026: v2.1.0 (maps). Jalur v0.8 → v1.0.0
+selesai 13 Des; v1.0.1–v1.0.6 adalah fix audit round 5–10;
+round 11 REJECT lagi, lalu audit fondasi
 (`OWNERSHIP-FOUNDATION.md`) menyimpulkan model provenance tidak
 bisa dipertahankan — v2.0.0 mengganti ownership jadi reference
 counting, grammar tidak berubah, dialog pensiun (flag inert).
-Fondasi dibuktikan dulu, fitur berikutnya parkir sampai audit
-fondasi lolos.
+v2.1.0 menambah maps (perubahan grammar pertama sejak freeze,
+minor bump) atas pilihan zyel: maps dibangun dulu, audit
+independen atas fondasi RC + maps menyusul sebagai langkah
+berikutnya. JSON/HTTP tetap parkir di belakang audit itu.
 
 | # | Tahap | Status |
 |---|-------|--------|
 | 1 | Frontend CLI & Build Orchestrator | ✅ Ada |
 | 2 | Lexer & Tokenizer | ⚠️ Separuh (tanpa INDENT/DEDENT — sengaja) |
-| 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, tanpa error recovery) |
-| 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR) |
-| 5 | Ownership & Memory Strategy (rc.rs) | ✅ reference counting sejak v2.0.0 (borrow.rs + dialog v0.6–v1.0.6 pensiun) |
+| 3 | Parser & Untyped AST | ⚠️ Separuh (let/mut ✅ sejak v0.4, map literal + has/del ✅ sejak v2.1.0, tanpa error recovery) |
+| 4 | Name Resolution & Type Inference (types.rs) | ✅ Ada sejak v0.4 (HIR; tipe map homogen ✅ sejak v2.1.0) |
+| 5 | Ownership & Memory Strategy (rc.rs) | ✅ reference counting sejak v2.0.0, maps ✅ sejak v2.1.0 (borrow.rs + dialog v0.6–v1.0.6 pensiun) |
 | 6 | Grass IR & Lowering | ⚠️ Separuh (flat list, bukan CFG/SSA; retain/release insertion ✅ sejak v2.0.0) |
 | 7 | Native Codegen & Diagnostic Engine | ⚠️ Separuh besar (codegen ✅, kolom error ✅ sejak v0.4, snippet+caret di CLI ✅ v0.10, tanpa kode error) |
 
@@ -155,9 +157,31 @@ memori = 334/334, setelah harness yang sama menangkap kegagalan
 v1.0.6 (272/334, semua HIGH round 11). Itu bukti sebatas bound-nya,
 bukan bukti formal. Detail: BUILD-REPORT §29.
 
-**Yang belum:** audit independen atas model RC ini sendiri;
-optimasi elisi retain/release (belum perlu); `clone()` user-facing
-(belum diputuskan).
+**v2.1.0 — maps:** kunci string, satu tipe nilai homogen per map
+(inferensi seperti array; nilai heterogen ala JSON adalah keputusan
+nanti, belum ada tipe `Value` dinamis). Literal `{"a": 1}`, map
+kosong `{}` bertipe dari konteks, `m["a"]` (kunci hilang = pesan
+runtime + exit 1), `m["a"] = v` insert/update, `len(m)`,
+`for k in m` urutan insertion, builtin `has(m, "a")` / `del(m, "a")`
+(`in` sudah berarti iterasi; grammar tumbuh minimal, keduanya jadi
+keyword). Blok header `[refcount][length][shape][capacity]
+[entries]` + buffer entries terpisah (insert boleh realloc tanpa
+memindah header yang ditunjuk alias — write-through aman); kunci
+disalin ke storage milik map, kunci hasil iterasi di-intern supaya
+boleh escape; lookup/insert/delete linear scan O(n) dinyatakan
+apa adanya. Word `depth` v2.0.0 digeneralisasi jadi **shape**
+(kind bit array/map + child tag), jadi satu helper release
+menelusuri nesting array/map urutan apa pun; siklus tetap mustahil
+(occurs check menolak `T = Map<T>`). Bukti: harness diperluas
+dengan bentuk map (producer × placement, return escape dari map
+temporer, alias/update/delete/iterate, korpus map, leak map) =
+500/500, leak-allowed 0. Detail: BUILD-REPORT §32,
+OWNERSHIP-FOUNDATION §7.
+
+**Yang belum:** audit independen atas model RC + maps ini
+(berikutnya, pilihan zyel: maps dulu baru audit); optimasi elisi
+retain/release (belum perlu); `clone()` user-facing (belum
+diputuskan); nilai map heterogen (keputusan sebelum JSON).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 
@@ -169,9 +193,10 @@ dengan stack slot per fungsi).
 - **CFG/SSA.** IR saat ini bukan Control Flow Graph / SSA form.
 - **Penyisipan retain/release deterministik ✅ sejak v2.0.0:**
   `rc.rs` menurunkan HIR langsung ke IR dengan instruksi
-  Retain/Release (kondisional per depth tag untuk nilai tak
-  terbukti); slot yang di-release di-null-kan supaya re-entry loop
-  tidak release dua kali.
+  Retain/Release (kondisional per shape tag untuk nilai tak
+  terbukti; depth tag v2.0.0 digeneralisasi di v2.1.0); slot yang
+  di-release di-null-kan supaya re-entry loop tidak release dua
+  kali.
 
 ## 7. Native Codegen & Diagnostic Engine (`codegen.rs` & `diag.rs`) — ⚠️ Separuh besar
 
@@ -244,13 +269,25 @@ itu pekerjaan setelahnya.
   (diumumkan) atau declared-leak yang benar-benar dihormati
   (free temp dicabut + drop lokal ditekan). Detail:
   BUILD-REPORT §23–§28.
+- **v2.0.0 — Reference counting.** ✅ 16 Des 2026. Model ownership
+  diganti total (lihat tahap 5); grammar byte-for-byte sama, dialog
+  inert. Detail: BUILD-REPORT §29.
+- **v2.0.1–v2.0.2 — Fix phone/harness.** ✅ 16–18 Des 2026.
+  Leak-cap RSS fallback untuk Termux, trap-exit per arsitektur.
+- **v2.1.0 — Maps.** ✅ 18 Des 2026 (218 tes + harness 500).
+  Perubahan grammar pertama sejak freeze v1.0.0, minor bump.
+  Kunci string, nilai homogen, has/del, iterasi urutan insertion,
+  RC penuh (shape tag, kunci disalin + di-intern). Phone belum
+  verifikasi. Detail: BUILD-REPORT §32. Berikutnya: audit
+  independen fondasi RC + maps.
 - **Setelah v0.5 (diparkir, bukan janji):**
   - `|>` pipeline + lambda, lalu `?` error propagation + `match`
     dengan `Ok`/`Err` (dari proposal Native Expression v0).
   - Built-in JSON/HTTP fetch, lalu contract/tx verifier — supaya Grass
     bisa dipakai menulis autonomous agent script langsung di Termux.
-    Urutan dependensinya: collections → HTTP client + TLS di Android
-    → JSON parse → verifier (eth_call + decode ABI). Garis keamanan:
+    Urutan dependensinya: collections ✅ → maps ✅ (v2.1.0) → audit
+    independen fondasi → keputusan nilai heterogen → HTTP client +
+    TLS di Android → JSON parse → verifier (eth_call + decode ABI). Garis keamanan:
     verifier itu read-only; apa pun yang sign/kirim tx tetap di balik
     preview + yes eksplisit pemilik, sama seperti aturan baw.
   - Package manager, formatter, testing command, LSP, LLVM sebagai

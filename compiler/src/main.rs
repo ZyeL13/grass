@@ -25,18 +25,18 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.0.2";
+const VERSION: &str = "2.1.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.0, reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
-         grammar (untyped functions, let/mut, arrays, push/for, block functions):\n\
+         grammar (untyped functions, let/mut, arrays, maps, push/for, block functions):\n\
          \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
          \x20 fn main() {{\n\
          \x20     x := 40 + 2            // declare mutable (64-bit integer)\n\
@@ -50,6 +50,8 @@ fn usage() -> String {
          \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  // if as a value\n\
          \x20     a := [5, 2, 8]         // an array on the heap; the compiler frees it\n\
          \x20     print(a[0] + len(a))   // indexing is bounds-checked\n\
+         \x20     m := {{\"ana\": 10}}       // a map: string keys, one value type\n\
+         \x20     m[\"budi\"] = 7          // insert or update; has/del test/remove\n\
          \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a mutable variable\n\
          \x20 }}\n"
     )
@@ -1885,6 +1887,8 @@ mod tests {
             "print",
             "len",
             "push",
+            "has",
+            "del",
             "true",
             "false",
             "x",
@@ -1906,6 +1910,7 @@ mod tests {
             "]",
             ",",
             ";",
+            ":",
             ":=",
             "=",
             "=>",
@@ -1946,6 +1951,7 @@ mod tests {
             "fn main() { m := [[1], [2]]; for row in m { print(row) } }",
             "fn grow(a, v) { b := push(a, v); return b }\nfn main() { print(grow([1], 2)) }",
             "fn main() { x := 0; while x < 3 { x = x + 1; if x == 2 { continue } print(x) } }",
+            "fn main() { m := {\"a\": [1]}; m[\"b\"] = [2]; print(has(m, \"a\")); print(del(m, \"b\")); for k in m { print(m[k]) } }",
         ];
         const CHARS: &[u8] = b"abcxyz01(){}[],;:=+-%<>!&|# \"\n";
         let mut rng = FuzzRng(0xD1B54A32D192ED03);
@@ -2212,6 +2218,14 @@ mod tests {
             (
                 "fn f() { x := 1 }\nfn main() { print(f()) }",
                 "1:4: function 'f' may finish without returning (every path needs a 'return')",
+            ),
+            (
+                "fn main() { let m = {\"a\": 1}; m[\"b\"] = 2 }",
+                "1:31: cannot assign to an entry of 'm': 'm' is immutable (declared with 'let'; use 'm := {...}' or 'let mut m = {...}' to make it mutable)",
+            ),
+            (
+                "fn main() { m := {\"a\": 1, \"b\": \"x\"}; print(m) }",
+                "1:32: map values must all have the same type (found a number and a string; Grass maps are homogeneous — there is no mixed-value type yet)",
             ),
         ];
         for (src, expected) in cases {
@@ -3309,5 +3323,115 @@ mod tests {
             "fn main() { m := [[1], [2]]; x := [9]; b := if 1 > 2 { x } else { m[0] }; b[0] = 5; print(m[0]); print(b) }\n",
         );
         assert_eq!((stdout.as_str(), code), ("[5]\n[5]\n", 0));
+    }
+
+    // ---- maps (v2.1.0) ----
+
+    #[test]
+    fn maps_basics() {
+        let (stdout, code) = compile_and_run(
+            "maps-basics",
+            "fn main() {\n m := {\"a\": 1, \"b\": 2}\n print(m)\n print(len(m))\n print(m[\"a\"])\n m[\"c\"] = 3\n m[\"a\"] = 9\n print(m)\n print(has(m, \"b\"))\n print(has(m, \"z\"))\n removed := del(m, \"b\")\n print(removed)\n print(del(m, \"b\"))\n print(m)\n for k in m { print(k)\n print(m[k]) }\n m[\"b\"] = 7\n print(m)\n e := {}\n e[\"x\"] = 5\n print(e)\n key := \"dyn\"\n d := {key: 42}\n print(d[\"dyn\"])\n dup := {\"a\": 1, \"b\": 2, \"a\": 3}\n print(dup)\n print({\"hi\": \"there\"})\n print({\"on\": true, \"off\": false})\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "{\"a\": 1, \"b\": 2}\n2\n1\n{\"a\": 9, \"b\": 2, \"c\": 3}\ntrue\nfalse\ntrue\nfalse\n{\"a\": 9, \"c\": 3}\na\n9\nc\n3\n{\"a\": 9, \"c\": 3, \"b\": 7}\n{\"x\": 5}\n42\n{\"a\": 3, \"b\": 2}\n{\"hi\": there}\n{\"on\": true, \"off\": false}\n"
+        );
+    }
+
+    #[test]
+    fn maps_alias_and_nested() {
+        // Write-through sharing like arrays; nested containers via
+        // index; polymorphic helpers over maps.
+        let (stdout, code) = compile_and_run(
+            "maps-alias-nested",
+            "fn get_row(m) => m[\"row\"]\nfn wrap_map(x) => {\"v\": x}\nfn id(x) => x\nfn main() {\n m := {\"row\": [7, 8], \"other\": [9]}\n n := m\n n[\"row\"] = [70]\n print(m[\"row\"])\n gone := del(n, \"other\")\n print(has(m, \"other\"))\n r := get_row(m)\n r[0] = 71\n print(m[\"row\"])\n w := wrap_map([1])\n print(w[\"v\"])\n print(id({\"a\": 1}))\n print(id(5))\n nested := {\"inner\": {\"x\": 3}}\n print(nested[\"inner\"])\n print(nested[\"inner\"][\"x\"])\n arr := [{\"a\": 1}, {\"b\": 2}]\n print(arr[1])\n ints := {\"row\": 5}\n print(get_row(ints))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "[70]\nfalse\n[71]\n[1]\n{\"a\": 1}\n5\n{\"x\": 3}\n3\n{\"b\": 2}\n5\n"
+        );
+    }
+
+    #[test]
+    fn maps_key_escape() {
+        // Iterated keys are interned: stored/returned keys survive
+        // the map being emptied and dropped.
+        let (stdout, code) = compile_and_run(
+            "maps-key-escape",
+            "fn first_key(m) { probe := has(m, \"row\")\n for k in m { return k }\n return \"none\" }\nfn main() {\n saved := first_key({\"row\": [7]})\n m := {\"alpha\": [1], \"beta\": [2]}\n last := \"none\"\n for k in m { last = k }\n a := del(m, \"alpha\")\n b := del(m, \"beta\")\n m = {\"gamma\": [3]}\n e := [777]\n print(saved)\n print(last)\n print(m[\"gamma\"])\n print(e)\n}\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("row\nbeta\n[3]\n[777]\n", 0));
+    }
+
+    #[test]
+    fn maps_missing_key_exits_1() {
+        let (stdout, code) = compile_and_run(
+            "maps-missing-key",
+            "fn main() { m := {\"a\": 1}\n print(m[\"zzz\"]) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("grass: key not found: \"zzz\"\n", 1));
+    }
+
+    #[test]
+    fn maps_type_errors() {
+        for src in [
+            // mixed value types: no heterogeneous map type yet
+            "fn main() { m := {\"a\": 1, \"b\": \"x\"}; print(m) }\n",
+            // non-string keys
+            "fn main() { m := {1: 2}; print(m) }\n",
+            "fn main() { m := {\"a\": 1}; print(m[0]) }\n",
+            "fn main() { a := [1]; print(a[\"x\"]) }\n",
+            // map equality, direct and via polymorphic instantiation
+            "fn main() { m := {\"a\": 1}; print(m == m) }\n",
+            "fn eq(a, b) => a == b\nfn main() { print(eq({\"a\": 1}, {\"a\": 1})) }\n",
+            // nested / unknown printing, like arrays
+            "fn main() { m := {\"inner\": {\"x\": 1}}; print(m) }\n",
+            "fn main() { a := [{\"x\": 1}]; print(a) }\n",
+            "fn main() { m := {}; print(m) }\n",
+            // immutable binding: index-assign and del
+            "fn main() { let m = {\"a\": 1}; m[\"b\"] = 2 }\n",
+            "fn main() { let m = {\"a\": 1}; r := del(m, \"a\"); print(r) }\n",
+            // builtins on the wrong container kind
+            "fn main() { a := [1]; print(has(a, \"x\")) }\n",
+            "fn main() { a := [1]; print(del(a, \"x\")) }\n",
+            "fn main() { m := {\"a\": 1}; print(push(m, 2)) }\n",
+            "fn main() { m := {\"a\": 1}; print(has(m, 1)) }\n",
+            // has/del are keywords now, not identifiers
+            "fn main() { has := 1; print(has) }\n",
+        ] {
+            let diags = compile_error("maps-type-error", src);
+            assert!(!diags.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn maps_cycles_are_type_errors() {
+        // T = Map<T> is rejected by the occurs check, exactly like
+        // T = Array<T>: a map cannot contain itself, directly,
+        // mutually, or through a polymorphic stash.
+        for src in [
+            "fn main() { m := {}; m[\"self\"] = m }\n",
+            "fn link(x, y) { x[\"v\"] = y; return 0 }\nfn main() { a := {}; b := {}; print(link(a, b)); print(link(b, a)) }\n",
+            "fn stash_map(c, v) { c[\"v\"] = v; return 0 }\nfn main() { a := {}; print(stash_map(a, a)) }\n",
+        ] {
+            let diags = compile_error("maps-cycle", src);
+            assert!(!diags.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn maps_freed_in_loop() {
+        // Insert/update/delete/drop of nested values each
+        // iteration: header, entries buffer, key copies, and
+        // counted values all freed; flat under cap.
+        let (stdout, code) = compile_and_run_capped(
+            "maps-loop",
+            "fn main() { i := 0; s := 0; while i < 500000 { m := {\"v\": [i]}; m[\"w\"] = [i + 1]; m[\"v\"] = [7]; gone := del(m, \"w\"); s = s + m[\"v\"][0]; i = i + 1 } print(s) }\n",
+            49152,
+        );
+        assert_eq!((stdout.as_str(), code), ("3500000\n", 0));
     }
 }

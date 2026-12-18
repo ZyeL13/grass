@@ -46,6 +46,13 @@ pub enum TokenKind {
     Push,
     /// The keyword `return` (v0.9).
     Return,
+    /// The keyword `has` (v2.1: builtin `has(m, "k")` — is the key
+    /// in the map?). A keyword like `len`/`push`, so it can never be
+    /// shadowed.
+    Has,
+    /// The keyword `del` (v2.1: builtin `del(m, "k")` — remove the
+    /// entry, returns true/false for whether it existed).
+    Del,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -71,6 +78,8 @@ pub enum TokenKind {
     Semi,
     /// `,` — separates parameters and call arguments.
     Comma,
+    /// `:` — separates a map key from its value (`{"a": 1}`, v2.1).
+    Colon,
     /// `:=` — declares a variable (`x := 40 + 2`).
     ColonEq,
     /// `=` — assigns to an already-declared variable (`x = x + 1`).
@@ -219,14 +228,16 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 advance!();
             }
             // Two-character operators share one shape: the first char
-            // plus an optional `=`. A lone `:` or `!` is an error with
-            // a hint, not a silent token.
+            // plus an optional `=`. A lone `!` is an error with a
+            // hint, not a silent token. A lone `:` is the map
+            // key/value separator (v2.1); `:=` still declares.
             ':' | '=' | '!' | '<' | '>' => {
                 let start_col = col;
                 let next = chars.get(i + 1).copied();
                 // (token kind, does it consume the following char?)
                 let (kind, two_char) = match (c, next) {
                     (':', Some('=')) => (TokenKind::ColonEq, true),
+                    (':', _) => (TokenKind::Colon, false),
                     ('=', Some('=')) => (TokenKind::EqEq, true),
                     ('=', Some('>')) => (TokenKind::FatArrow, true),
                     ('=', _) => (TokenKind::Assign, false),
@@ -235,14 +246,6 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     ('<', _) => (TokenKind::Lt, false),
                     ('>', Some('=')) => (TokenKind::GtEq, true),
                     ('>', _) => (TokenKind::Gt, false),
-                    (':', _) => {
-                        return Err(Diagnostic::new(
-                            file,
-                            line,
-                            col,
-                            "unexpected character ':' (did you mean ':=' to declare a variable?)",
-                        ));
-                    }
                     ('!', _) => {
                         return Err(Diagnostic::new(
                             file,
@@ -404,6 +407,8 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "continue" => TokenKind::Continue,
                     "push" => TokenKind::Push,
                     "return" => TokenKind::Return,
+                    "has" => TokenKind::Has,
+                    "del" => TokenKind::Del,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -417,7 +422,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (Grass understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , # comments, and := = == != < <= > >= + - * / % => && ||)", c),
+                    format!("unexpected character '{}' (Grass understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , : # comments, and := = == != < <= > >= + - * / % => && ||)", c),
                 ));
             }
         }
@@ -533,9 +538,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lone_colon_with_a_hint() {
-        let d = lex("test.grass", "x : 1").expect_err("lone : must fail");
-        assert!(d.message.contains("did you mean ':='"), "{d:?}");
+    fn lexes_map_colon_and_has_del_keywords() {
+        // v2.1: `:` separates map keys from values; `:=` still
+        // declares; `has`/`del` are builtin keywords.
+        let toks = lex(
+            "test.grass",
+            "m := {\"a\": 1}\nprint(has(m, \"a\"))\nprint(del(m, \"a\"))",
+        )
+        .unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert!(kinds.contains(&TokenKind::ColonEq));
+        assert!(kinds.contains(&TokenKind::Colon));
+        assert!(kinds.contains(&TokenKind::Has));
+        assert!(kinds.contains(&TokenKind::Del));
+        // `:=` is one token, never Colon + Assign.
+        let toks = lex("test.grass", "x := 1").unwrap();
+        assert!(matches!(toks[1].kind, TokenKind::ColonEq));
     }
 
     #[test]

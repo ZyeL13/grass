@@ -65,7 +65,7 @@ if echo "$go_out" | grep -q -- "--- SKIP"; then
 fi
 
 echo "== Proof harness (oracle + enumeration + corpus + leak) =="
-# v2.0.0 acceptance gate: 334 programs checked against an
+# Acceptance gate: 500 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
 # A missing python3 fails loudly, like a skip (audit M1) — the

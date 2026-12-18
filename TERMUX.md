@@ -119,6 +119,11 @@ memory grows past it. The harness prints which mode it chose
 mode. If neither mechanism can run, the test fails loudly — it
 never passes silently.
 
+Maps (v2.1.0): `grass run examples/maps.grass` after rebuilding.
+Phone v2.1.0 is NOT VERIFIED until `test.sh` runs green on the
+phone (218 tests + 500-program harness; leak enforcement should
+print `rss`).
+
 ## What Grass does NOT need on the phone
 
 No Docker, no root, no laptop, no LLVM install beyond what `pkg

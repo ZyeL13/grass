@@ -1,15 +1,34 @@
 //! Grass IR: slot-based instructions between the RC placement pass
 //! (`rc.rs`, HIR -> IR) and codegen (IR -> Cranelift).
 //!
-//! Memory model (v2.0.0, reference counting): every array block is
-//! `[refcount][length][depth][elem0]...`. Retain/release are
-//! explicit instructions inserted by the placement pass at syntactic
-//! sites; codegen transcribes them. Values whose type is not proven
-//! (polymorphic parameter/local/return/element) travel with a
-//! runtime depth tag in a second slot: -1 = scalar/string (not
-//! counted), >= 0 = array of that depth. Conditional retain/release
-//! consult the tag. See OWNERSHIP-FOUNDATION.md §6 for the
-//! invariant and placement table.
+//! Memory model (v2.0.0 reference counting, v2.1.0 maps): every
+//! container block starts `[refcount][length][shape]`. An array
+//! block is `[refcount][length][shape][elem0]...`; a map header
+//! block is `[refcount][length][shape][capacity][entries]`, where
+//! `entries` points to a separate buffer of `[key][value]` pairs
+//! in insertion order (separate so insert can grow the buffer
+//! without moving the header aliases point at). Key bytes are
+//! copied into map-owned allocations on insert and freed on
+//! delete/drop.
+//!
+//! The shape word generalises v2.0.0's depth word so one release
+//! helper can walk arrays and maps nested in any order. A value's
+//! shape tag is -1 for a scalar/string (not counted) and >= 0 for
+//! a container, encoded recursively as
+//! `shape = 2 * (child_tag + 1) + kind` with kind 0 = array,
+//! 1 = map: Array(Int) = 0, Map(Int) = 1, Array(Array(Int)) = 2,
+//! Map(Array(Int)) = 3, Array(Map(Int)) = 4, and so on. Decoding:
+//! kind is `shape % 2`; the child tag is `shape / 2 - 1`, and
+//! children are counted references iff `shape >= 2`. A block's
+//! header shape is its own tag. The kind bit and the
+//! child-counted bit of every header are exact; deeper bits can
+//! understate nesting when an element type was unproven at
+//! construction, which is harmless because release recurses
+//! through each child's own header (see OWNERSHIP-FOUNDATION.md
+//! §7). Values whose type is not proven travel with this tag in a
+//! second slot/argument/return word; conditional retain/release
+//! consult it. See OWNERSHIP-FOUNDATION.md §6 for the invariant
+//! and placement table.
 
 pub use crate::types::IrType;
 
@@ -30,17 +49,15 @@ pub enum IrBinOp {
     Or,
 }
 
-/// How a new container's header depth is computed at runtime.
+/// How a container's header shape is computed at runtime.
 #[derive(Debug, Clone)]
-pub enum DepthSpec {
-    /// Statically known depth (element type proven).
+pub enum ShapeSpec {
+    /// Statically known shape (element/value type proven).
     Const(i64),
-    /// From an element's depth tag: tag >= 0 ? tag + 1 : 0.
-    FromTag(usize),
-    /// push: max(base depth, value tag depth).
-    MaxBaseTag { base: Box<IrExpr>, tag: usize },
-    /// index-assign: max(old depth, value tag depth).
-    MaxOldTag(usize),
+    /// From a child value's shape tag: `2 * (tag + 1) + kind`,
+    /// where kind is 0 for an array, 1 for a map. A scalar child
+    /// (tag -1) gives shape 0 (array) or 1 (map).
+    FromTag { tag: usize, is_map: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -61,23 +78,43 @@ pub enum IrExpr {
     },
     // Calls materialise via IrInstr::CallStore (value+tag slots),
     // never as a bare expression.
-    /// Indexing: bounds-checked load of an element.
+    /// Array indexing: bounds-checked load of an element.
     Index {
         array: Box<IrExpr>,
         index: Box<IrExpr>,
         ty: IrType,
     },
+    /// Map lookup `m[k]`: helper call; a missing key prints
+    /// `grass: key not found: "k"` and exits 1. Both operands are
+    /// slots the placement pass materialised.
+    MapGet {
+        map_slot: usize,
+        key_slot: usize,
+        ty: IrType,
+    },
+    /// `has(m, k)`: helper call returning 0/1.
+    MapHas {
+        map_slot: usize,
+        key_slot: usize,
+    },
+    /// `del(m, k)`: helper call removing in place, returning 0/1
+    /// for whether the entry existed. The value stored was already
+    /// released by the helper when counted.
+    MapDel {
+        map_slot: usize,
+        key_slot: usize,
+    },
     Len {
         value: Box<IrExpr>,
         is_string: bool,
     },
-    /// Depth tag of an element: container depth > 0 ? depth - 1 : -1.
-    /// `array` is the container slot holding the block pointer.
-    TagFromDepth {
-        array_slot: usize,
+    /// Shape tag of a container's child: shape >= 2 ? shape/2 - 1
+    /// : -1. The slot holds the container block pointer.
+    TagFromShape {
+        container_slot: usize,
     },
-    /// Static depth tag for a proven array value: load header depth.
-    DepthOf {
+    /// Shape tag of a proven container value: load its header shape.
+    ShapeOf {
         slot: usize,
     },
 }
@@ -92,8 +129,10 @@ impl IrExpr {
             IrExpr::Neg(_) => IrType::Int,
             IrExpr::Bin { ty, .. } => ty.clone(),
             IrExpr::Index { ty, .. } => ty.clone(),
+            IrExpr::MapGet { ty, .. } => ty.clone(),
+            IrExpr::MapHas { .. } | IrExpr::MapDel { .. } => IrType::Bool,
             IrExpr::Len { .. } => IrType::Int,
-            IrExpr::TagFromDepth { .. } | IrExpr::DepthOf { .. } => IrType::Int,
+            IrExpr::TagFromShape { .. } | IrExpr::ShapeOf { .. } => IrType::Int,
         }
     }
 }
@@ -104,11 +143,11 @@ pub enum IrInstr {
         slot: usize,
         value: IrExpr,
     },
-    /// Retain the array pointer in a slot (null-safe).
+    /// Retain the container pointer in a slot (null-safe).
     Retain {
         slot: usize,
     },
-    /// Release the array pointer in a slot (null-safe, recursive).
+    /// Release the container pointer in a slot (null-safe, recursive).
     Release {
         slot: usize,
     },
@@ -130,35 +169,64 @@ pub enum IrInstr {
         args: Vec<IrExpr>,
     },
     /// Allocate an array literal into a slot: header rc=1, length,
-    /// depth per spec; elements already retained/transferred by
+    /// shape per spec; elements already retained/transferred by
     /// the placement pass.
     ArrayLit {
         slot: usize,
         elems: Vec<IrExpr>,
-        depth: DepthSpec,
+        shape: ShapeSpec,
+    },
+    /// Allocate a map literal into a slot: header rc=1, length 0,
+    /// shape per spec, then one map-put per entry (keys copied,
+    /// duplicate keys update in place keeping first position;
+    /// values already retained/transferred by the placement pass).
+    MapLit {
+        slot: usize,
+        entries: Vec<(IrExpr, IrExpr)>,
+        shape: ShapeSpec,
     },
     /// push: grown copy into a slot. Copies header+elements,
-    /// retains copied elements when base depth > 0, stores value
-    /// (already retained/transferred), sets rc=1, length+1, depth.
+    /// retains copied elements when they are counted references,
+    /// stores value (already retained/transferred), sets rc=1,
+    /// length+1, shape.
     Push {
         slot: usize,
         base: IrExpr,
         value: IrExpr,
-        depth: DepthSpec,
+        shape: ShapeSpec,
     },
     /// Bounds check for slot[index]; exits 1 with message if bad.
     BoundsCheck {
         slot: usize,
         index: IrExpr,
     },
-    /// slot[index] = value, with old-element release and depth
+    /// slot[index] = value, with old-element release and shape
     /// update. Bounds already checked by a preceding BoundsCheck.
-    /// `depth` is the new header depth spec, or None to keep.
     IndexStore {
         slot: usize,
         index: IrExpr,
         value: IrExpr,
-        depth: Option<DepthSpec>,
+        shape: ShapeSpec,
+    },
+    /// Map insert-or-update: `map_slot[key] = value`, value already
+    /// retained/transferred by the placement pass. The helper
+    /// copies the key bytes on insert, releases the old value on
+    /// update when counted, grows the entries buffer when full,
+    /// and stores the new header shape.
+    MapPut {
+        map_slot: usize,
+        key: IrExpr,
+        value: IrExpr,
+        shape: ShapeSpec,
+    },
+    /// Load the interned key string at entry `index_slot` of the
+    /// map in `map_slot` into `slot` (for-loop over keys). The
+    /// interned copy outlives the map, so the loop variable may
+    /// escape (stored, returned) without dangling.
+    MapKeyAt {
+        slot: usize,
+        map_slot: usize,
+        index_slot: usize,
     },
     Print {
         value: IrExpr,
@@ -194,7 +262,7 @@ pub struct IrParam {
 pub struct IrFunction {
     pub name: String,
     pub params: Vec<IrParam>,
-    /// True when the return value carries a depth tag word.
+    /// True when the return value carries a shape tag word.
     pub ret_tag: bool,
     pub body: Vec<IrInstr>,
 }
