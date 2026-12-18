@@ -1914,7 +1914,9 @@ Fix:
 - Counts: 225 tests (204 Rust + 21 Go), harness 529/529
   unchanged.
 
-Verification (VM): see commit body. Phone v2.1.4 NOT VERIFIED:
+Verification (VM): recorded in the v2.1.4 local commit body
+(snapshot-push commits may be title-only; this section is
+the in-repo record). Phone v2.1.4 NOT VERIFIED:
 expect banner v2.1.4, heartbeat lines during long stages,
 Rust 204 passed, Go 21 passed, harness 529/529 `rss`, total
 under ~10 minutes. Bionic pthread behavior still only
@@ -1954,9 +1956,95 @@ directly with 200k lines of stdout, so it bites on any
 platform. Counts: 226 tests (205 Rust + 21 Go), harness
 529/529 unchanged.
 
-Verification (VM): see commit body. Phone v2.1.5 NOT VERIFIED:
+Verification (VM): recorded in the v2.1.5 local commit body
+(snapshot-push commits may be title-only; this section is
+the in-repo record). Phone v2.1.5 NOT VERIFIED at the time;
+verified green 2026-12-18 (Rust 205, Go 21, harness 529/529
+RSS, ~3 min):
 expect banner v2.1.5, heartbeat lines during long stages,
 Rust 205 passed, Go 21 passed, harness 529/529 `rss`, total
 under ~10 minutes; `audit212_f1_for_name_reuse` should pass
 in seconds. Bionic pthread behavior still only confirmable
 on the phone.
+
+## 38. Fix v2.1.5 re-audit 3 MEDIUMs (v2.1.6, 2026-12-19)
+
+Re-audit of v2.1.5 (`37e9efb`): PASS WITH WARNINGS, no HIGH,
+JSON not blocked. Three MEDIUM residuals, each one boundary
+deeper than its v2.1.3/v2.1.4 fix. All three proven failing at
+`37e9efb` before the fix:
+
+- **test.sh interrupt path.** Trap was cleanup-only: PTY
+  Ctrl-C during the Rust stage left the script alive, removed
+  the lock immediately, and orphaned the setsid stage (cargo
+  reparented to PPID 1); a second test.sh could start
+  concurrently. Reproduced with a stub cargo: SIGINT to the
+  script, still alive after 12s, lock gone, stage orphaned.
+  Fix: trap INT/TERM kills the stage process group (TERM, 2s
+  grace, KILL), reaps it, only then removes the lock, exits
+  130/143; the lock is only ever removed by the run that
+  created it. Verbose Rust/build/harness stages run through
+  the same bounded stage machinery (timeout + interrupt);
+  invalid `GRASS_TEST_STAGE_TIMEOUT`/`HEARTBEAT`/`THREADS`
+  fail loudly (exit 2) instead of silently defaulting;
+  ignored Rust tests fail the gate like Go skips; poll
+  latency 5s -> 1s. Proven: stub-cargo SIGINT exit 130,
+  SIGTERM exit 143, PTY Ctrl-C exit 130, verbose SIGINT exit
+  130, no orphans, lock removed only after stage death;
+  lock refusal exit 1 with the other run's lock preserved;
+  timeout path still exit 124 with partial dump.
+- **Recursion fallback segfault.** pthread_create failure
+  (forced `ulimit -v 65536`) plus host main stack under the
+  assumed 8 MiB (`ulimit -s 512`/`1024`) segfaulted exit 139
+  with no message: the inline budget was a fixed 7.5 MiB.
+  Fix: if the dedicated 64 MiB thread cannot be created
+  (attr destroyed on every path), the inline budget derives
+  from the
+  actual host stack limit via getrlimit(RLIMIT_STACK) — half
+  the limit, capped at 7.5 MiB, floored at 32 KiB
+  (RLIM_INFINITY or getrlimit failure keeps the cap).
+  `pthread_join` return is checked: failure prints to stderr
+  and exits 1 instead of inventing an exit code. The
+  recursion diagnostic moves from stdout to stderr (fputs).
+  Smaller dedicated stacks (16/4 MiB) were tried and
+  rejected: under the leak gate's 48 MiB VA cap a 16 MiB
+  thread stack succeeds but starves the heap arena, every
+  malloc mmaps, and 2M-iteration leak shapes timed out
+  (4 suite failures) — the inline rlimit budget alone closes
+  the segfault. Proven: `f(1000000)` clean exit 1 + stderr
+  message under
+  `ulimit -v 65536` with `-s 512` and `-s 1024`, and under
+  `-v 32768 -s 512`; shallow `f(100)` exact under the same
+  caps; `f(500000)` still runs on the normal path.
+- **Quadratic deep-type repeated use.** Index checking (and
+  siblings: if-result, push, len, index-assign, for, print,
+  equality, generalization) full-clone `resolve()`d the
+  container type per statement: 5,000-deep chain + 5,000 uses
+  `yi := x4999[0]` took 13.5s release wall on this VM
+  (auditor: 14.7-19.5s), 33.6s in the debug test. Every
+  caller only inspected the head, so `resolve` is replaced
+  by `head`: follow bindings, shallow-copy the head with the
+  original element `Rc` (O(1)); generalization collects
+  unbound vars by reference through the binding table;
+  substitute with nothing quantified is an O(1) clone;
+  try_unify scalar equality no longer deep-compares nested
+  types on a kind mismatch. Same program: ~1.6s release wall
+  including link. Correctness unchanged (full suite +
+  harness below).
+
+Tests first: `audit215_deep_type_repeated_use_compiles_fast`
+(33.6s debug at base vs 10s bound) and
+`audit215_recursion_fallback_small_stack_guarded` (signal
+death, code -1, at base) added;
+`audit213_recursion_depth_guarded` now asserts the diagnostic
+is on stderr with stdout empty (message was on stdout at
+base). Counts: 228 tests (207 Rust + 21 Go), harness 529/529
+unchanged.
+
+Verification (VM): recorded with the v2.1.6 commit; this
+section is the in-repo record. Phone v2.1.6 NOT VERIFIED:
+expect banner v2.1.6, Rust 207 passed, Go 21 passed, harness
+529/529 `rss`, total under ~10 minutes; Ctrl-C during a stage
+should stop it (exit 130) instead of orphaning it. Bionic
+getrlimit/pthread behavior still only confirmable on the
+phone.

@@ -132,13 +132,19 @@ v2.1.4's phone run timed out at the 1200s stage bound with
 174/204 Rust tests done and `audit212_f1_for_name_reuse`
 pinpointed: the RSS leak runner deadlocked on that test's
 200k-line stdout (pipe read only after exit). v2.1.5 fixes
-that (file capture + bounded waits everywhere) and is NOT
-VERIFIED until `test.sh` runs green on the phone
-(226 tests + 529-program harness; leak enforcement should print
-`rss`; expect a heartbeat line every 30s per stage and a total
-under ~10 minutes). Note programs with user functions run `main` on
-a 64 MiB-stack pthread — if that misbehaves on bionic, recursion
-past the inline budget stops with `grass: recursion too deep`
+that (file capture + bounded waits everywhere); phone v2.1.5
+was verified green 2026-12-18 (Rust 205, Go 21, harness
+529/529 `rss`, ~3 minutes). v2.1.6 (test.sh interrupt handling,
+recursion fallback bounded by the actual host stack, linear
+deep-type repeated use) is NOT VERIFIED until `test.sh` runs
+green on the phone (228 tests + 529-program harness; leak
+enforcement should print `rss`; expect a heartbeat line every
+30s per stage and a total under ~10 minutes; Ctrl-C during a
+stage should stop it and exit 130, not orphan it). Note
+programs with user functions run `main` on a dedicated-stack
+pthread — if that misbehaves on bionic,
+recursion past the inline budget (derived from the host stack
+limit) stops with `grass: recursion too deep` on stderr
 instead of crashing, and the phone run is where that gets
 confirmed.
 

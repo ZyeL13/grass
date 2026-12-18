@@ -465,18 +465,21 @@ impl<'a> Checker<'a> {
         Ty::Var(self.vars.len() - 1)
     }
 
-    /// Follow a type's variable bindings to what it actually is,
-    /// recursing into arrays: a variable bound to `Array(Var)` whose
-    /// element later binds to `Int` resolves to `Array(Int)`. An
-    /// unbound variable stays a variable.
-    fn resolve(&self, ty: &Ty) -> Ty {
-        match ty {
-            Ty::Var(i) => match self.vars.get(*i).and_then(|b| b.as_ref()) {
-                Some(t) => self.resolve(t),
-                None => Ty::Var(*i),
-            },
-            Ty::Array(elem) => Ty::Array(Rc::new(self.resolve(elem))),
-            Ty::Map(elem) => Ty::Map(Rc::new(self.resolve(elem))),
+    /// The head of a type after following variable bindings, as
+    /// an owned shallow copy: `Array(elem)`/`Map(elem)` keep the
+    /// original element `Rc` (O(1) clone), scalars and unbound
+    /// variables copy as-is. Every caller only ever inspected
+    /// the head (container kind, element type, variable id);
+    /// the element itself may still be a bound variable, which
+    /// unify/ir_ty/describe already follow. The previous full
+    /// resolve rebuilt the whole nested type per call, so
+    /// repeated *use* of a deep-typed variable (`yi := x[0]`
+    /// 5000 times on a 5000-deep chain) compiled quadratically
+    /// (audit v2.1.5 residual: ~13-20s release).
+    fn head(&self, ty: &Ty) -> Ty {
+        match self.resolve_ref(ty) {
+            Ty::Array(elem) => Ty::Array(elem.clone()),
+            Ty::Map(elem) => Ty::Map(elem.clone()),
             t => t.clone(),
         }
     }
@@ -557,8 +560,8 @@ impl<'a> Checker<'a> {
             Conflict,
             // Children to unify: references into the caller's
             // trees when both sides are concrete containers, or
-            // owned clones when a bound variable supplied the
-            // container (one O(depth) clone, then concrete).
+            // owned shallow clones (O(1), Rc element) when a
+            // bound variable supplied the container.
             RecurseRef,
             RecurseOwned(Ty, Ty),
         }
@@ -586,7 +589,10 @@ impl<'a> Checker<'a> {
                     }
                     Act::Bind(*i, t.clone())
                 }
-                (x, y) if x == y => Act::Done,
+                // Scalars only here (containers matched above);
+                // never derived PartialEq on Ty, which would
+                // deep-compare nested types on a kind mismatch.
+                (Ty::Int, Ty::Int) | (Ty::Str, Ty::Str) | (Ty::Bool, Ty::Bool) => Act::Done,
                 _ => Act::Conflict,
             }
         };
@@ -636,6 +642,11 @@ impl<'a> Checker<'a> {
     /// parameter the body pinned to `Array(Var)` instantiates to
     /// `Array(fresh)` when the element variable is quantified.
     fn substitute(&self, ty: &Ty, map: &HashMap<usize, Ty>) -> Ty {
+        // Nothing quantified: the type itself, O(1) shallow
+        // clone, however deep it nests.
+        if map.is_empty() {
+            return ty.clone();
+        }
         match self.resolve_ref(ty) {
             Ty::Var(v) => map.get(v).cloned().unwrap_or(Ty::Var(*v)),
             Ty::Array(elem) => Ty::Array(Rc::new(self.substitute(elem, map))),
@@ -682,7 +693,7 @@ impl<'a> Checker<'a> {
             .clone();
         let mut quantified: Vec<usize> = Vec::new();
         for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
-            collect_unbound_vars(&self.resolve(ty), &mut quantified);
+            collect_unbound_vars(&self.vars, ty, &mut quantified);
         }
         let mut eq_vars: Vec<(usize, String, usize, usize)> = self
             .eq_vars_by_fn
@@ -699,7 +710,7 @@ impl<'a> Checker<'a> {
         // resolved to one of this function's quantified variables,
         // so the constraint becomes this function's too.
         for (ty, eq_line, eq_column, op) in &self.eq_checks {
-            if let Ty::Var(v) = self.resolve(ty) {
+            if let Ty::Var(v) = self.head(ty) {
                 if quantified.contains(&v) && !eq_vars.iter().any(|(e, _, _, _)| *e == v) {
                     eq_vars.push((v, op.clone(), *eq_line, *eq_column));
                 }
@@ -822,7 +833,7 @@ impl<'a> Checker<'a> {
                                 rd
                             ),
                         )?;
-                        match self.resolve(&lt) {
+                        match self.head(&lt) {
                             Ty::Str => {
                                 return Err(self.err(
                                     *line,
@@ -959,7 +970,7 @@ impl<'a> Checker<'a> {
                         td, ed
                     ),
                 )?;
-                let result_ty = self.resolve(&then_ty);
+                let result_ty = self.head(&then_ty);
                 Ok((
                     HirExpr::If {
                         cond: Box::new(cond_hir),
@@ -1107,7 +1118,7 @@ impl<'a> Checker<'a> {
                 // (`fn get(c, k) => c[k]`) it pins to array+number,
                 // the pre-map behaviour — write `m["a"]`, `has` or
                 // `del` to pin a map. Documented limitation.
-                let (elem_ty, is_map) = match self.resolve(&array_ty) {
+                let (elem_ty, is_map) = match self.head(&array_ty) {
                     Ty::Array(elem) => {
                         let id = self.describe(&index_ty);
                         self.unify_or(
@@ -1132,7 +1143,7 @@ impl<'a> Checker<'a> {
                     }
                     Ty::Var(v) => {
                         let elem = self.fresh_var();
-                        if matches!(self.resolve(&index_ty), Ty::Str) {
+                        if matches!(self.head(&index_ty), Ty::Str) {
                             self.vars[v] = Some(Ty::Map(Rc::new(elem.clone())));
                             (elem, true)
                         } else {
@@ -1209,14 +1220,14 @@ impl<'a> Checker<'a> {
                     HirExpr::Push {
                         array: Box::new(hir_array),
                         value: Box::new(hir_value),
-                        ty: self.ir_ty(&self.resolve(&result_ty)),
+                        ty: self.ir_ty(&self.head(&result_ty)),
                     },
                     result_ty,
                 ))
             }
             Expr::Len { value, line, column } => {
                 let (hir_value, ty) = self.check_expr(value)?;
-                let is_string = match self.resolve(&ty) {
+                let is_string = match self.head(&ty) {
                     Ty::Array(_) | Ty::Map(_) => false,
                     Ty::Str => true,
                     Ty::Var(v) => {
@@ -1490,9 +1501,9 @@ impl<'a> Checker<'a> {
                 let (hir_value, value_ty) = self.check_expr(value)?;
                 // Wording follows the container kind when it is
                 // known (or pinned by a string key).
-                let is_map = matches!(self.resolve(&declared), Ty::Map(_))
-                    || (matches!(self.resolve(&declared), Ty::Var(_))
-                        && matches!(self.resolve(&index_ty), Ty::Str));
+                let is_map = matches!(self.head(&declared), Ty::Map(_))
+                    || (matches!(self.head(&declared), Ty::Var(_))
+                        && matches!(self.head(&index_ty), Ty::Str));
                 let (part, literal) = if is_map {
                     ("entry", "{...}")
                 } else {
@@ -1518,7 +1529,7 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
-                let elem_ty = match self.resolve(&declared) {
+                let elem_ty = match self.head(&declared) {
                     Ty::Array(elem) => {
                         let id = self.describe(&index_ty);
                         self.unify_or(
@@ -1698,7 +1709,7 @@ impl<'a> Checker<'a> {
                 // insertion order. Unproven: pins to array, like
                 // `len` — a map must be proven by its literal or by
                 // a key operation before it can be walked.
-                let (elem, is_map) = match self.resolve(&array_ty) {
+                let (elem, is_map) = match self.head(&array_ty) {
                     Ty::Array(elem) => ((*elem).clone(), false),
                     Ty::Map(_) => (Ty::Str, true),
                     Ty::Var(v) => {
@@ -1743,7 +1754,7 @@ impl<'a> Checker<'a> {
                         entry.2 = false;
                     }
                 }
-                let elem_ty = self.ir_ty(&self.resolve(&elem));
+                let elem_ty = self.ir_ty(&self.head(&elem));
                 Ok(HirStmt::For {
                     var: var.clone(),
                     array: array_hir,
@@ -1794,7 +1805,7 @@ impl<'a> Checker<'a> {
             Stmt::Print { expr, .. } => {
                 let (hir_value, ty) = self.check_expr(expr)?;
                 let (line, column) = expr_span(expr);
-                match self.resolve(&ty) {
+                match self.head(&ty) {
                     Ty::Unknown | Ty::Var(_) => {
                         return Err(self.err(
                             line,
@@ -1802,7 +1813,7 @@ impl<'a> Checker<'a> {
                             "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, an array or a map instead)",
                         ));
                     }
-                    Ty::Array(elem) => match self.resolve(&elem) {
+                    Ty::Array(elem) => match self.head(&elem) {
                         Ty::Unknown | Ty::Var(_) => {
                             return Err(self.err(
                                 line,
@@ -1824,7 +1835,7 @@ impl<'a> Checker<'a> {
                     // quoted and escaped, string values raw (as in
                     // arrays). Nested values are refused the same
                     // way nested arrays are.
-                    Ty::Map(elem) => match self.resolve(&elem) {
+                    Ty::Map(elem) => match self.head(&elem) {
                         Ty::Unknown | Ty::Var(_) => {
                             return Err(self.err(
                                 line,
@@ -1991,18 +2002,21 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
     }
 }
 
-/// Collect the unbound variables in a resolved type, for
-/// generalization. (The type is resolved first, so every `Var`
-/// found here is unbound.)
-fn collect_unbound_vars(ty: &Ty, out: &mut Vec<usize>) {
+/// Collect the unbound variables in a type, for generalization,
+/// following variable bindings by reference (no resolved clone:
+/// a deep signature type must not be rebuilt to walk it).
+fn collect_unbound_vars(vars: &[Option<Ty>], ty: &Ty, out: &mut Vec<usize>) {
     match ty {
-        Ty::Var(v) => {
-            if !out.contains(v) {
-                out.push(*v);
+        Ty::Var(v) => match vars.get(*v).and_then(|b| b.as_ref()) {
+            Some(t) => collect_unbound_vars(vars, t, out),
+            None => {
+                if !out.contains(v) {
+                    out.push(*v);
+                }
             }
-        }
-        Ty::Array(elem) => collect_unbound_vars(elem, out),
-        Ty::Map(elem) => collect_unbound_vars(elem, out),
+        },
+        Ty::Array(elem) => collect_unbound_vars(vars, elem, out),
+        Ty::Map(elem) => collect_unbound_vars(vars, elem, out),
         _ => {}
     }
 }
@@ -2214,7 +2228,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
     // Equality constraints whose type was only pinned down later
     // (a call site instantiating a polymorphic comparison).
     for (ty, line, column, op) in &checker.eq_checks {
-        match checker.resolve(ty) {
+        match checker.head(ty) {
             Ty::Str => {
                 return Err(vec![Diagnostic::new(
                     file,

@@ -219,8 +219,21 @@ menyembunyikannya; reproduksi x86 pakai
 Python, linker `cc`), regression test
 `rss_capped_large_stdout_no_deadlock`. Detail: BUILD-REPORT §37.
 
-**Yang belum:** re-audit independen atas v2.1.5; verifikasi HP
-v2.1.5; optimasi elisi
+**v2.1.6 — fix 3 MEDIUM re-audit v2.1.5:** test.sh Ctrl-C/TERM
+nggak menghentikan stage (trap cleanup-only; lock hilang,
+stage setsid orphan) → trap kill process group + tunggu mati
+sebelum lock dilepas, exit 130/143, verbose stage ikut
+bounded, env invalid loud, Rust ignored fail-gated. Recursion
+fallback segfault kalau pthread_create gagal + stack host
+kecil (budget asumsi 8 MiB) → inline budget dari
+RLIMIT_STACK aktual (setengah limit, cap
+7,5 MiB), pesan ke stderr, pthread_join dicek. Repeated use
+tipe dalam kuadratik (full-clone resolve per statement) →
+head-only resolution O(1); 5000-chain + 5000 use ~13-20 dtk
+→ ~1,6 dtk. Detail: BUILD-REPORT §38.
+
+**Yang belum:** re-audit independen atas v2.1.6; verifikasi HP
+v2.1.6; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); nilai map heterogen (keputusan sebelum JSON).
 

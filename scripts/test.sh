@@ -34,6 +34,17 @@
 #   clear message (GRASS_TEST_NO_LOCK=1 bypasses; remove
 #   .grass-test.lock.d by hand after a kill -9).
 #
+# Interrupt handling (v2.1.6, audit v2.1.5 residual): Ctrl-C /
+# SIGTERM kills the running stage's process group, waits for it
+# to die, only then removes the lock, and exits 130/143. Before
+# this the trap was cleanup-only: the script kept running, the
+# lock vanished immediately, and the setsid stage orphaned —
+# recreating the double-run thrash on exactly the path a user
+# takes when a run looks hung. Verbose stages are bounded by
+# the same timeout/interrupt machinery; invalid GRASS_TEST_*
+# values fail loudly instead of silently defaulting; ignored
+# Rust tests fail the gate like Go skips do.
+#
 # Prerequisites: `cargo`, `go` and `python3` on PATH (python3 runs
 # the proof harness; on Termux: pkg install python). The release `grassc` is
 # built here, before the Go tests: several of them exercise the real
@@ -53,58 +64,115 @@ for arg in "$@"; do
     esac
 done
 
+# Invalid tuning values fail loudly (v2.1.6): silently
+# defaulting a typo'd timeout/thread count hides exactly the
+# misconfiguration the user was trying to change.
+positive_int() {
+    case "$2" in
+        ''|*[!0-9]*|0)
+            echo "FAIL: $1='$2' is not a positive integer" >&2
+            exit 2
+            ;;
+    esac
+}
+stage_timeout="${GRASS_TEST_STAGE_TIMEOUT:-1200}"
+heartbeat="${GRASS_TEST_HEARTBEAT:-30}"
+test_threads="${GRASS_TEST_THREADS:-2}"
+positive_int GRASS_TEST_STAGE_TIMEOUT "$stage_timeout"
+positive_int GRASS_TEST_HEARTBEAT "$heartbeat"
+positive_int GRASS_TEST_THREADS "$test_threads"
+
+lock_dir=".grass-test.lock.d"
+tmp_out=""
+stage_pid=""
+stage_name="startup"
+lock_owned=""
+cleanup() {
+    [ -n "$tmp_out" ] && rm -f "$tmp_out"
+    # Only ever remove a lock this run created.
+    [ -n "$lock_owned" ] && rm -rf "$lock_dir"
+    lock_owned=""
+}
+# Kill the running stage's whole process group (TERM, 2s grace,
+# KILL) and reap it. The lock is only removed by cleanup after
+# this returns, so a second test.sh can never start while the
+# interrupted stage is still dying.
+kill_stage() {
+    [ -n "$stage_pid" ] || return 0
+    kill -TERM -"$stage_pid" 2>/dev/null || kill -TERM "$stage_pid" 2>/dev/null || true
+    waited=0
+    while kill -0 "$stage_pid" 2>/dev/null && [ "$waited" -lt 2 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill -KILL -"$stage_pid" 2>/dev/null || kill -KILL "$stage_pid" 2>/dev/null || true
+    wait "$stage_pid" 2>/dev/null || true
+    stage_pid=""
+}
+on_signal() {
+    trap - INT TERM
+    echo "FAIL: interrupted ($1) during $stage_name; stopping the stage" >&2
+    kill_stage
+    cleanup
+    exit "$2"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap cleanup EXIT
+
 # Refuse a second concurrent run: two suites at once on a phone
 # halve each other's speed and double memory pressure, which is
 # indistinguishable from a hang in quiet mode.
-lock_dir=".grass-test.lock.d"
 if [ -z "${GRASS_TEST_NO_LOCK:-}" ]; then
     if ! mkdir "$lock_dir" 2>/dev/null; then
         echo "FAIL: another test.sh appears to be running (lock $lock_dir, pid $(cat "$lock_dir/pid" 2>/dev/null || echo unknown))." >&2
         echo "Wait for it, or if it is stale (kill -9), remove it: rm -rf $lock_dir" >&2
+        # Not our lock: cleanup only removes locks we created.
         exit 1
     fi
+    lock_owned=1
     echo $$ > "$lock_dir/pid"
-    trap 'rm -rf "$lock_dir"' EXIT INT TERM
 fi
-
-stage_timeout="${GRASS_TEST_STAGE_TIMEOUT:-1200}"
-heartbeat="${GRASS_TEST_HEARTBEAT:-30}"
-case "$heartbeat" in ''|*[!0-9]*|0) heartbeat=30 ;; esac
-case "$stage_timeout" in ''|*[!0-9]*|0) stage_timeout=1200 ;; esac
 tmp_out="$(mktemp "${TMPDIR:-/tmp}/grass-test-stage.XXXXXX")"
-if [ -z "${GRASS_TEST_NO_LOCK:-}" ]; then
-    trap 'rm -f "$tmp_out"; rm -rf "$lock_dir"' EXIT INT TERM
-else
-    trap 'rm -f "$tmp_out"' EXIT INT TERM
-fi
 
-# run_stage <name> <command...>: run a stage capturing output to
-# $tmp_out, with heartbeat + timeout. Sets stage_code. The stage
-# runs in its own session when setsid exists so a timeout kill
-# reaches cargo's children (test binary, cc), not just cargo.
+# run_stage <name> <quiet|verbose> <command...>: run a stage
+# with heartbeat (quiet) + timeout + interrupt handling. Quiet
+# captures output to $tmp_out; verbose streams it live. Both
+# are bounded: a timeout kills the stage group, dumps partial
+# output (quiet), and exits 124. Sets stage_code. The stage
+# runs in its own session when setsid exists so kills reach
+# cargo's children (test binary, cc), not just cargo. Without
+# setsid only the stage leader is killed (grandchildren may
+# orphan; setsid is present on Linux and Termux coreutils).
 stage_code=0
 run_stage() {
-    stage_name="$1"; shift
+    stage_name="$1"; stage_mode="$2"; shift 2
     : > "$tmp_out"
-    if command -v setsid >/dev/null 2>&1; then
-        setsid "$@" > "$tmp_out" 2>&1 &
+    if [ "$stage_mode" = verbose ]; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "$@" &
+        else
+            "$@" &
+        fi
     else
-        "$@" > "$tmp_out" 2>&1 &
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "$@" > "$tmp_out" 2>&1 &
+        else
+            "$@" > "$tmp_out" 2>&1 &
+        fi
     fi
     stage_pid=$!
     elapsed=0
     while kill -0 "$stage_pid" 2>/dev/null; do
-        sleep 5
-        elapsed=$((elapsed + 5))
+        sleep 1
+        elapsed=$((elapsed + 1))
         if [ "$elapsed" -ge "$stage_timeout" ]; then
             echo "FAIL: stage '$stage_name' timed out after ${stage_timeout}s; killing it. Partial output:" >&2
-            kill -TERM -"$stage_pid" 2>/dev/null || kill -TERM "$stage_pid" 2>/dev/null || true
-            sleep 2
-            kill -KILL -"$stage_pid" 2>/dev/null || kill -KILL "$stage_pid" 2>/dev/null || true
-            cat "$tmp_out"
+            kill_stage
+            [ "$stage_mode" = quiet ] && cat "$tmp_out"
             exit 124
         fi
-        if [ $((elapsed % heartbeat)) -eq 0 ]; then
+        if [ "$stage_mode" = quiet ] && [ $((elapsed % heartbeat)) -eq 0 ]; then
             echo "  ... $stage_name still running (${elapsed}s elapsed, timeout ${stage_timeout}s)"
         fi
     done
@@ -112,29 +180,48 @@ run_stage() {
     wait "$stage_pid"
     stage_code=$?
     set -e
+    stage_pid=""
 }
 
 echo "== Rust tests (grassc) =="
 if [ -n "$verbose" ]; then
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo test --release --manifest-path compiler/Cargo.toml -- --test-threads="${GRASS_TEST_THREADS:-2}"
+    run_stage "Rust tests" verbose env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+        cargo test --release --manifest-path compiler/Cargo.toml \
+        -- --test-threads="$test_threads"
+    if [ "$stage_code" -ne 0 ]; then
+        echo "FAIL: Rust tests failed (exit $stage_code); output above" >&2
+        exit "$stage_code"
+    fi
 else
-    run_stage "Rust tests" env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+    run_stage "Rust tests" quiet env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo test --release --quiet --manifest-path compiler/Cargo.toml \
-        -- --test-threads="${GRASS_TEST_THREADS:-2}"
+        -- --test-threads="$test_threads"
     if [ "$stage_code" -ne 0 ]; then
         cat "$tmp_out"
         echo "FAIL: Rust tests failed (exit $stage_code); output above" >&2
         exit "$stage_code"
     fi
-    # Success: warnings (if any) + the harness summary lines only.
+    # Ignored tests fail the gate, like Go skips (v2.1.6): a
+    # green run must mean every test actually ran.
+    if grep -Eq 'test result:.* [1-9][0-9]* ignored' "$tmp_out"; then
+        cat "$tmp_out"
+        echo "FAIL: Rust tests were ignored (see above); not all tests ran" >&2
+        exit 1
+    fi
+    # Success: warnings (if any) + the summary lines only.
     grep -E '^(warning|test result:)' "$tmp_out" || true
 fi
 
 echo "== Building release grassc (the Go tests exercise it) =="
 if [ -n "$verbose" ]; then
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release --manifest-path compiler/Cargo.toml
+    run_stage "release build" verbose env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+        cargo build --release --manifest-path compiler/Cargo.toml
+    if [ "$stage_code" -ne 0 ]; then
+        echo "FAIL: release build failed (exit $stage_code); output above" >&2
+        exit "$stage_code"
+    fi
 else
-    run_stage "release build" env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+    run_stage "release build" quiet env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo build --release --quiet --manifest-path compiler/Cargo.toml
     if [ "$stage_code" -ne 0 ]; then
         cat "$tmp_out"
@@ -175,7 +262,7 @@ if [ -z "${GRASS_GRASSC:-}" ]; then
 fi
 # -v is always captured so SKIP lines stay detectable; quiet mode
 # only hides the passing lines from display, never from the check.
-run_stage "Go tests" sh -c 'cd cmd/grass && go vet ./... && go test -count=1 -v ./...'
+run_stage "Go tests" quiet sh -c 'cd cmd/grass && go vet ./... && go test -count=1 -v ./...'
 if [ "$stage_code" -ne 0 ]; then
     cat "$tmp_out"
     echo "FAIL: Go tests failed (exit $stage_code); output above" >&2
@@ -204,9 +291,14 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 if [ -n "$verbose" ]; then
-    python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
+    run_stage "proof harness" verbose python3 harness/enumerate.py \
+        --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
+    if [ "$stage_code" -ne 0 ]; then
+        echo "FAIL: proof harness failed (exit $stage_code); output above" >&2
+        exit "$stage_code"
+    fi
 else
-    run_stage "proof harness" python3 harness/enumerate.py \
+    run_stage "proof harness" quiet python3 harness/enumerate.py \
         --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
     cat "$tmp_out"
     if [ "$stage_code" -ne 0 ]; then

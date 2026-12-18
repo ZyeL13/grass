@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.5";
+const VERSION: &str = "2.1.6";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1.5, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1.6, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -1440,6 +1440,54 @@ mod tests {
         let result = run_binary(&out);
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    /// Like `compile_and_run`, but captures stdout and stderr
+    /// separately (file-captured, bounded): runtime diagnostics
+    /// belong on stderr (v2.1.6), and the tests assert which
+    /// stream each message used.
+    fn compile_and_run_capture(name: &str, src: &str) -> (String, String, i32) {
+        let dir = test_dir(name);
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let result = run_capture(Command::new(&out), &dir, 120);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    /// Run a command capturing stdout+stderr to files with a
+    /// hard deadline; returns (stdout, stderr, exit code), with
+    /// -1 for death by signal.
+    fn run_capture(mut cmd: Command, dir: &Path, timeout_secs: u64) -> (String, String, i32) {
+        let out_file = dir.join("capture.stdout");
+        let err_file = dir.join("capture.stderr");
+        let stdout = std::fs::File::create(&out_file).expect("create stdout capture");
+        let stderr = std::fs::File::create(&err_file).expect("create stderr capture");
+        let mut child = cmd
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .expect("run capture command");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait().expect("wait capture command") {
+                Some(status) => break status,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("capture command timed out after {timeout_secs}s (killed)");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        (
+            std::fs::read_to_string(&out_file).unwrap_or_default(),
+            std::fs::read_to_string(&err_file).unwrap_or_default(),
+            status.code().unwrap_or(-1),
+        )
     }
 
     fn compile_error(name: &str, src: &str) -> Vec<Diagnostic> {
@@ -3812,22 +3860,25 @@ mod tests {
             "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(100000)) }\n",
         );
         assert_eq!((stdout.as_str(), code), ("100000\n", 0));
-        let (stdout, code) = compile_and_run(
+        // The diagnostic goes to stderr (v2.1.6); stdout stays
+        // clean for program output.
+        let (stdout, stderr, code) = compile_and_run_capture(
             "audit213-rec-overflow",
             "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(1000000)) }\n",
         );
-        assert_eq!(code, 1, "stdout: {stdout:?}");
+        assert_eq!(code, 1, "stdout: {stdout:?} stderr: {stderr:?}");
+        assert_eq!(stdout, "");
         assert!(
-            stdout.contains("recursion too deep"),
-            "clean recursion diagnostic expected, got {stdout:?}"
+            stderr.contains("recursion too deep"),
+            "clean recursion diagnostic on stderr expected, got {stderr:?}"
         );
         // Mutual recursion is guarded by the same budget.
-        let (stdout, code) = compile_and_run(
+        let (stdout, stderr, code) = compile_and_run_capture(
             "audit213-rec-mutual",
             "fn even(n) { if n == 0 { return true } return odd(n - 1) }\nfn odd(n) { if n == 0 { return false } return even(n - 1) }\nfn main() { print(even(1000000)) }\n",
         );
-        assert_eq!(code, 1, "stdout: {stdout:?}");
-        assert!(stdout.contains("recursion too deep"), "got {stdout:?}");
+        assert_eq!(code, 1, "stdout: {stdout:?} stderr: {stderr:?}");
+        assert!(stderr.contains("recursion too deep"), "got {stderr:?}");
     }
 
     // ---- phone test hang (v2.1.4): bounded, loud failures ----
@@ -3866,6 +3917,88 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(stdout.len(), 200_000 * 2 + 7);
         assert!(stdout.ends_with("200000\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- audit v2.1.5 PASS-WITH-WARNINGS residuals (v2.1.6):
+    // tests written first, proven failing at 37e9efb ----
+
+    #[test]
+    fn audit215_deep_type_repeated_use_compiles_fast() {
+        // Repeated *use* of a deep-typed variable was still
+        // quadratic at 37e9efb: a 5000-deep statement chain plus
+        // 5000 uses `yi := x4999[0]` took ~13-20s release,
+        // because index checking full-clone `resolve()`d the
+        // container type (O(depth) allocation) per statement.
+        // Head-only resolution makes each use O(1); the whole
+        // program must compile and run exactly, fast.
+        let mut src = String::from("fn main() {\n x := [1]\n x0 := [x]\n");
+        for i in 1..5000 {
+            src.push_str(&format!(" x{i} := [x{}]\n", i - 1));
+        }
+        for i in 0..5000 {
+            src.push_str(&format!(" y{i} := x4999[0]\n"));
+        }
+        src.push_str(" print(len(y4999))\n}\n");
+        let start = std::time::Instant::now();
+        let (stdout, code) = compile_and_run("audit215-deepuse", &src);
+        let elapsed = start.elapsed();
+        assert_eq!((stdout.as_str(), code), ("1\n", 0));
+        assert!(
+            elapsed.as_secs() < 10,
+            "deep-type repeated use compile+run took {elapsed:?} (quadratic regression?)"
+        );
+    }
+
+    #[test]
+    fn audit215_recursion_fallback_small_stack_guarded() {
+        // At 37e9efb, pthread_create failure (forced here with a
+        // 64 MiB address-space cap) plus a small host main stack
+        // segfaulted (exit 139, no message): the inline fallback
+        // budget assumed an 8 MiB main stack. The fallback must
+        // bound itself by the actual host stack (or a smaller
+        // dedicated thread must succeed): deep recursion stops
+        // cleanly with exit 1 + stderr diagnostic, shallow
+        // recursion still runs exactly, never a signal.
+        let dir = test_dir("audit215-rec-fallback");
+        let input = write_source(
+            &dir,
+            "prog.grass",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(1000000)) }\n",
+        );
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        for stack_kb in [512, 1024] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!(
+                    "ulimit -v 65536; ulimit -s {stack_kb}; exec \"$0\""
+                ))
+                .arg(&out);
+            let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+            assert_eq!(
+                code, 1,
+                "ulimit -s {stack_kb}: stdout {stdout:?} stderr {stderr:?}"
+            );
+            assert!(
+                stderr.contains("recursion too deep"),
+                "ulimit -s {stack_kb}: clean diagnostic expected, got {stderr:?}"
+            );
+        }
+        // Shallow recursion under the same caps runs exactly.
+        let input = write_source(
+            &dir,
+            "shallow.grass",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(100)) }\n",
+        );
+        let out = dir.join("shallow");
+        compile_file(&input, &out, false).expect("shallow program must compile");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("ulimit -v 65536; ulimit -s 512; exec \"$0\"")
+            .arg(&out);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!((stdout.as_str(), code), ("100\n", 0), "stderr: {stderr:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

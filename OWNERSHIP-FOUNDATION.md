@@ -10,8 +10,12 @@ target v2.1.1) REJECTED on F1/RC-1/F2/RC-3, fixed in v2.1.2
 warnings fix round; its first phone test run sat 23+ minutes
 with no output, v2.1.4 (BUILD-REPORT §36) bounds test.sh
 against silent hangs, and its phone run pinpointed an RSS
-pipe deadlock fixed in v2.1.5 (BUILD-REPORT §37) — re-audit
-pending, phone v2.1.5 NOT VERIFIED
+pipe deadlock fixed in v2.1.5 (BUILD-REPORT §37), phone
+v2.1.5 verified green 2026-12-18, its re-audit PASSED WITH
+WARNINGS (test.sh interrupt path, recursion fallback on small
+host stacks, quadratic deep-type repeated use), and v2.1.6
+(BUILD-REPORT §38) fixes those three — re-audit and phone
+v2.1.6 verification pending
 (phone v2.1.1 verified 2026-12-18, harness 500/500 RSS; phone
 v2.1.2 toolchain verified, suite not run). Sections 1–5
 are the historical v1.0.6 audit verbatim: their semantics
@@ -722,3 +726,23 @@ Evidence: tests-first (`audit213_*` proven failing at
 bound; recursion died by signal), harness 529/529,
 leak-allowed 0, contended gate runs green. Detail:
 BUILD-REPORT §35. Re-audit and phone verification pending.
+
+## 10. v2.1.5 re-audit warnings fix round (v2.1.6, 2026-12-19)
+
+The v2.1.5 re-audit (target `37e9efb`, phone verified green)
+PASSED WITH WARNINGS. The three MEDIUM residuals sit outside
+the ownership invariant but inside totality (I-19): test.sh
+Ctrl-C/TERM did not stop the stage (cleanup-only trap, lock
+removed, setsid stage orphaned); the recursion inline
+fallback assumed an 8 MiB host stack and segfaulted when
+pthread_create failed on a smaller one; repeated use of a
+deep-typed variable compiled quadratically via full-clone
+type resolution. v2.1.6 fixes all three by mechanism:
+interrupt kills and reaps the stage group before the lock is
+released (exit 130/143); the inline budget derives from
+getrlimit(RLIMIT_STACK), with the diagnostic on stderr and
+pthread_join checked; type checking resolves only type heads
+(O(1) shallow copy, element shared by `Rc`). Tests-first
+(`audit215_*` proven failing at `37e9efb`), harness 529/529
+unchanged. Detail: BUILD-REPORT §38. Re-audit and phone
+verification pending; JSON remains parked behind that audit.

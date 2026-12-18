@@ -319,12 +319,12 @@ impl Emitter {
     /// (large frames) trip it sooner and small frames may
     /// recurse deeper. The budget leaves headroom under a
     /// the thread stack for libc calls made at the deepest
-    /// point. `main` runs on a dedicated 64 MiB-stack thread
-    /// (see the wrapper below) with a 56 MiB budget, so the
-    /// limit does not depend on the host main-thread stack
-    /// (8 MiB typical, smaller on some Android setups); if the
-    /// thread cannot be created the program runs inline with
-    /// the conservative 7.5 MiB default budget.
+    /// point. `main` runs on a dedicated-stack thread (see
+    /// the wrapper below) so the limit
+    /// does not depend on the host main-thread stack (8 MiB
+    /// typical, smaller on some Android setups); if no thread
+    /// can be created the program runs inline with a budget
+    /// derived from the actual host stack limit.
     fn emit_stack_guard(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -1403,7 +1403,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             .declare_data("grass.stack_budget", Linkage::Local, true, false)
             .map_err(|e| format!("declare stack budget: {}", e))?;
         let mut data_desc = DataDescription::new();
-        // Inline fallback budget (no dedicated thread): 7.5 MiB.
+        // Initial budget value; the wrapper always overwrites
+        // it (dedicated-thread budget, or inline budget from
+        // the host stack limit) before grass.main runs.
         data_desc.define(
             (15i64 * 1024 * 1024 / 2)
                 .to_le_bytes()
@@ -1619,10 +1621,43 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             &[pointer_ty, types::I64],
             &[types::I32],
         )?;
+        let attr_destroy = declare_libc(
+            &mut module,
+            "pthread_attr_destroy",
+            &[pointer_ty],
+            &[types::I32],
+        )?;
+        // Inline-fallback budget comes from the actual host
+        // stack limit (v2.1.6), not an assumed 8 MiB.
+        let getrlimit = declare_libc(
+            &mut module,
+            "getrlimit",
+            &[types::I32, pointer_ty],
+            &[types::I32],
+        )?;
+        // Runtime diagnostics go to stderr (v2.1.6).
+        let fputs = declare_libc(
+            &mut module,
+            "fputs",
+            &[pointer_ty, pointer_ty],
+            &[types::I32],
+        )?;
+        let stderr_id = module
+            .declare_data("stderr", Linkage::Import, true, false)
+            .map_err(|e| format!("declare stderr: {}", e))?;
         (
             Some(wrapper_id),
             Some(thread_id),
-            Some((create, join, attr_init, attr_setstacksize)),
+            Some((
+                create,
+                join,
+                attr_init,
+                attr_setstacksize,
+                attr_destroy,
+                getrlimit,
+                fputs,
+                stderr_id,
+            )),
         )
     } else {
         (None, None, None)
@@ -1652,9 +1687,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         string_set.insert("grass: key not found: \"%s\"\n".to_string());
     }
     if has_calls {
+        // fputs to stderr: the message carries its own newline.
         string_set.insert(
-            "grass: recursion too deep (stack budget exceeded; split the recursion or use a loop)"
+            "grass: recursion too deep (stack budget exceeded; split the recursion or use a loop)\n"
                 .to_string(),
+        );
+        string_set.insert(
+            "grass: could not wait for the main thread (pthread_join failed)\n".to_string(),
         );
     }
     let mut string_names: Vec<String> = string_set.into_iter().collect();
@@ -1725,24 +1764,33 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
     }
 
-    // Define grass.stack_overflow(): message + exit 1. Called
-    // from a function entry whose frame is past the stack budget;
-    // never returns (exit), the return_ is for the verifier.
-    if let (Some(stack_overflow_id), Some(exit_id)) = (stack_overflow_id, exit_id) {
+    // Define grass.stack_overflow(): message to stderr + exit 1
+    // (v2.1.6: diagnostics do not pollute program stdout).
+    // Called from a function entry whose frame is past the stack
+    // budget; never returns (exit), the return_ is for the
+    // verifier.
+    if let (Some(stack_overflow_id), Some(exit_id), Some((_, _, _, _, _, _, fputs_id, stderr_id))) =
+        (stack_overflow_id, exit_id, pthread_ids)
+    {
         ctx.func.signature = oom_sig.clone();
         let mut func_ctx = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-            let puts_ref = module.declare_func_in_func(puts_id, builder.func);
+            let fputs_ref = module.declare_func_in_func(fputs_id, builder.func);
             let exit_ref = module.declare_func_in_func(exit_id, builder.func);
             let entry = builder.create_block();
             builder.switch_to_block(entry);
             builder.seal_block(entry);
             let data_id = defined
-                ["grass: recursion too deep (stack budget exceeded; split the recursion or use a loop)"];
+                ["grass: recursion too deep (stack budget exceeded; split the recursion or use a loop)\n"];
             let local = module.declare_data_in_func(data_id, builder.func);
             let msg_ptr = builder.ins().symbol_value(pointer_ty, local);
-            builder.ins().call(puts_ref, &[msg_ptr]);
+            let stderr_local = module.declare_data_in_func(stderr_id, builder.func);
+            let stderr_addr = builder.ins().symbol_value(pointer_ty, stderr_local);
+            let stderr_ptr = builder
+                .ins()
+                .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            builder.ins().call(fputs_ref, &[msg_ptr, stderr_ptr]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
             builder.ins().return_(&[]);
@@ -2585,14 +2633,33 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
 
     // Define grass.main_thread(arg) -> (void*)(long)grass.main()
     // and the exported main wrapper: run Grass main on a thread
-    // with a 64 MiB stack so recursion depth is bounded by the
-    // guard budget (56 MiB), not the host main-thread stack.
-    // Any pthread failure falls back to running inline under the
-    // conservative default budget. Exit code is preserved.
+    // with a dedicated stack so recursion depth is bounded by
+    // the guard budget, not the host main-thread stack.
+    // One 64 MiB attempt (56 MiB budget): smaller dedicated
+    // stacks were tried and rejected — under the leak gate's
+    // 48 MiB address-space cap a 16 MiB thread stack succeeds
+    // but starves the heap arena, so every malloc mmaps and
+    // 2M-iteration leak shapes crawl (4 suite timeouts). If
+    // the pthread attempt fails, main runs inline with a
+    // budget derived from the actual host stack limit
+    // (getrlimit RLIMIT_STACK: half the limit, capped at
+    // 7.5 MiB, floored at 32 KiB) instead of the assumed-8-MiB
+    // budget that segfaulted on small host stacks (audit
+    // v2.1.5 residual). Exit code is preserved; a failed
+    // pthread_join is a loud stderr error, never ignored.
     if let (
         Some(wrapper_id),
         Some(thread_id),
-        Some((create_id, join_id, attr_init_id, attr_ss_id)),
+        Some((
+            create_id,
+            join_id,
+            attr_init_id,
+            attr_ss_id,
+            attr_destroy_id,
+            getrlimit_id,
+            fputs_id,
+            stderr_id,
+        )),
     ) = (main_wrapper_id, main_thread_id, pthread_ids)
     {
         let mut thread_sig = Signature::new(call_conv);
@@ -2630,6 +2697,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let join_ref = module.declare_func_in_func(join_id, builder.func);
             let attr_init_ref = module.declare_func_in_func(attr_init_id, builder.func);
             let attr_ss_ref = module.declare_func_in_func(attr_ss_id, builder.func);
+            let attr_destroy_ref = module.declare_func_in_func(attr_destroy_id, builder.func);
+            let getrlimit_ref = module.declare_func_in_func(getrlimit_id, builder.func);
+            let fputs_ref = module.declare_func_in_func(fputs_id, builder.func);
+            let exit_ref = module
+                .declare_func_in_func(exit_id.expect("exit declared when has_calls"), builder.func);
             let budget_local = module.declare_data_in_func(
                 stack_budget_id.expect("stack budget declared"),
                 builder.func,
@@ -2658,59 +2730,134 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 8,
                 4,
             ));
+            // struct rlimit { rlim_t cur, max; } — 16 bytes.
+            let rlimit_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                16,
+                4,
+            ));
             let attr_ptr = builder.ins().stack_addr(pointer_ty, attr_slot, 0);
             let tid_ptr = builder.ins().stack_addr(pointer_ty, tid_slot, 0);
             let retval_ptr = builder.ins().stack_addr(pointer_ty, retval_slot, 0);
             let inline_block = builder.create_block();
-            let spawn_block = builder.create_block();
+            let inline_destroy_block = builder.create_block();
+            let join_block = builder.create_block();
             let call = builder.ins().call(attr_init_ref, &[attr_ptr]);
             let rc = builder.inst_results(call)[0];
             let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-            builder.ins().brif(bad, inline_block, &[], spawn_block, &[]);
-            builder.switch_to_block(spawn_block);
-            builder.seal_block(spawn_block);
-            let stack_size = builder.ins().iconst(types::I64, 64 * 1024 * 1024);
-            let call = builder.ins().call(attr_ss_ref, &[attr_ptr, stack_size]);
-            let rc = builder.inst_results(call)[0];
-            let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-            let create_block = builder.create_block();
+            let first_attempt = builder.create_block();
             builder
                 .ins()
-                .brif(bad, inline_block, &[], create_block, &[]);
-            builder.switch_to_block(create_block);
-            builder.seal_block(create_block);
-            // Budget for the dedicated stack: 56 MiB of 64 MiB.
-            let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);
-            let budget = builder.ins().iconst(types::I64, 56 * 1024 * 1024);
-            builder
-                .ins()
-                .store(MemFlagsData::new(), budget, budget_ptr, 0);
-            let thread_fn = builder.ins().func_addr(pointer_ty, thread_ref);
-            let null = builder.ins().iconst(types::I64, 0);
-            let call = builder
-                .ins()
-                .call(create_ref, &[tid_ptr, attr_ptr, thread_fn, null]);
-            let rc = builder.inst_results(call)[0];
-            let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-            let join_block = builder.create_block();
-            builder.ins().brif(bad, inline_block, &[], join_block, &[]);
+                .brif(bad, inline_block, &[], first_attempt, &[]);
+            // Dedicated-stack attempt. The budget is
+            // stored before pthread_create so the new thread can
+            // never observe a stale larger budget; failure
+            // falls through to the inline path, which
+            // overwrites the budget from the host stack limit.
+            let mut attempt_block = first_attempt;
+            for (i, (stack_mib, budget_mib)) in [(64i64, 56i64)].iter().enumerate() {
+                builder.switch_to_block(attempt_block);
+                builder.seal_block(attempt_block);
+                let next_block = if i == 0 {
+                    inline_destroy_block
+                } else {
+                    builder.create_block()
+                };
+                let stack_size = builder.ins().iconst(types::I64, stack_mib * 1024 * 1024);
+                let call = builder.ins().call(attr_ss_ref, &[attr_ptr, stack_size]);
+                let rc = builder.inst_results(call)[0];
+                let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+                let create_block = builder.create_block();
+                builder.ins().brif(bad, next_block, &[], create_block, &[]);
+                builder.switch_to_block(create_block);
+                builder.seal_block(create_block);
+                let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);
+                let budget = builder.ins().iconst(types::I64, budget_mib * 1024 * 1024);
+                builder
+                    .ins()
+                    .store(MemFlagsData::new(), budget, budget_ptr, 0);
+                let thread_fn = builder.ins().func_addr(pointer_ty, thread_ref);
+                let null = builder.ins().iconst(types::I64, 0);
+                let call = builder
+                    .ins()
+                    .call(create_ref, &[tid_ptr, attr_ptr, thread_fn, null]);
+                let rc = builder.inst_results(call)[0];
+                let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+                builder.ins().brif(bad, next_block, &[], join_block, &[]);
+                attempt_block = next_block;
+            }
             builder.switch_to_block(join_block);
             builder.seal_block(join_block);
+            builder.ins().call(attr_destroy_ref, &[attr_ptr]);
             let tid = builder
                 .ins()
                 .stack_load(types::I64, types::I64, tid_slot, 0);
-            builder.ins().call(join_ref, &[tid, retval_ptr]);
+            let call = builder.ins().call(join_ref, &[tid, retval_ptr]);
+            let rc = builder.inst_results(call)[0];
+            let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+            let join_fail_block = builder.create_block();
+            let join_ok_block = builder.create_block();
+            builder
+                .ins()
+                .brif(bad, join_fail_block, &[], join_ok_block, &[]);
+            builder.switch_to_block(join_fail_block);
+            builder.seal_block(join_fail_block);
+            // The thread's result is unknowable; say so loudly
+            // on stderr and exit 1 rather than inventing a code.
+            let data_id =
+                defined["grass: could not wait for the main thread (pthread_join failed)\n"];
+            let local = module.declare_data_in_func(data_id, builder.func);
+            let msg_ptr = builder.ins().symbol_value(pointer_ty, local);
+            let stderr_local = module.declare_data_in_func(stderr_id, builder.func);
+            let stderr_addr = builder.ins().symbol_value(pointer_ty, stderr_local);
+            let stderr_ptr = builder
+                .ins()
+                .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            builder.ins().call(fputs_ref, &[msg_ptr, stderr_ptr]);
+            let one = builder.ins().iconst(types::I32, 1);
+            builder.ins().call(exit_ref, &[one]);
+            builder.ins().jump(join_ok_block, &[]);
+            builder.switch_to_block(join_ok_block);
+            builder.seal_block(join_ok_block);
             let retval = builder
                 .ins()
                 .stack_load(types::I64, types::I64, retval_slot, 0);
             let code = builder.ins().ireduce(types::I32, retval);
             builder.ins().return_(&[code]);
+            builder.switch_to_block(inline_destroy_block);
+            builder.seal_block(inline_destroy_block);
+            builder.ins().call(attr_destroy_ref, &[attr_ptr]);
+            builder.ins().jump(inline_block, &[]);
             builder.switch_to_block(inline_block);
             builder.seal_block(inline_block);
-            // Inline fallback: restore the conservative budget
-            // (the spawn path may have raised it before failing).
+            // Inline fallback: budget from the actual host stack
+            // limit. RLIMIT_STACK is 3 on Linux and Android/
+            // bionic (Grass's targets). Half the limit leaves
+            // the other half for the frames already above
+            // grass.main plus libc calls at the deepest point;
+            // capped at the old 7.5 MiB, floored at 32 KiB so
+            // shallow programs still run. RLIM_INFINITY (-1) or
+            // a getrlimit failure keeps the 7.5 MiB cap: an
+            // unbounded stack cannot be outrun by 7.5 MiB of
+            // guarded recursion, and getrlimit does not fail on
+            // Linux/bionic for a valid resource.
+            let rlimit_ptr = builder.ins().stack_addr(pointer_ty, rlimit_slot, 0);
+            let resource = builder.ins().iconst(types::I32, 3);
+            let call = builder.ins().call(getrlimit_ref, &[resource, rlimit_ptr]);
+            let rc = builder.inst_results(call)[0];
+            let cur = builder
+                .ins()
+                .stack_load(types::I64, types::I64, rlimit_slot, 0);
+            let half = builder.ins().ushr_imm_u(cur, 1);
+            let cap = builder.ins().iconst(types::I64, 15 * 1024 * 1024 / 2);
+            let over_cap = builder.ins().icmp(IntCC::UnsignedGreaterThan, half, cap);
+            let capped = builder.ins().select(over_cap, cap, half);
+            let floor = builder.ins().iconst(types::I64, 32 * 1024);
+            let under_floor = builder.ins().icmp(IntCC::UnsignedLessThan, capped, floor);
+            let floored = builder.ins().select(under_floor, floor, capped);
+            let failed = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+            let budget = builder.ins().select(failed, cap, floored);
             let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);
-            let budget = builder.ins().iconst(types::I64, 15 * 1024 * 1024 / 2);
             builder
                 .ins()
                 .store(MemFlagsData::new(), budget, budget_ptr, 0);
