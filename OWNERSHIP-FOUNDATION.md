@@ -7,7 +7,9 @@ records the tagging deviation from stage (b)(1)). Maps added
 v2.1.0 (§7); the first independent audit of RC+maps (v2.1 audit,
 target v2.1.1) REJECTED on F1/RC-1/F2/RC-3, fixed in v2.1.2
 (§8); its re-audit PASSED WITH WARNINGS and v2.1.3 (§9) is the
-warnings fix round — re-audit pending, phone v2.1.3 NOT VERIFIED
+warnings fix round; its first phone test run sat 23+ minutes
+with no output and v2.1.4 (BUILD-REPORT §36) bounds test.sh
+against silent hangs — re-audit pending, phone v2.1.4 NOT VERIFIED
 (phone v2.1.1 verified 2026-12-18, harness 500/500 RSS; phone
 v2.1.2 toolchain verified, suite not run). Sections 1–5
 are the historical v1.0.6 audit verbatim: their semantics

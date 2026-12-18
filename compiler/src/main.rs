@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.3";
+const VERSION: &str = "2.1.4";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1.3, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.1.4, maps + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -544,11 +544,47 @@ mod tests {
     }
 
     fn run_binary(path: &Path) -> (String, i32) {
-        let out = Command::new(path).output().expect("run built program");
-        (
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            out.status.code().unwrap_or(-1),
-        )
+        run_binary_timeout(path, 120)
+    }
+
+    /// Run a compiled program with a hard timeout (v2.1.4).
+    /// Before this, `Command::output()` waited forever: one hung
+    /// program hung the whole suite silently (quiet test.sh
+    /// captures stage output, so nothing showed which test was
+    /// stuck — the 2026-12-18 phone run sat 23+ minutes with no
+    /// output). A timeout now kills the program and panics with
+    /// its name and partial stdout, so the failure is loud and
+    /// bounded. Stdout goes to a file so partial output survives
+    /// the kill without pipe-buffer deadlocks.
+    fn run_binary_timeout(path: &Path, timeout_secs: u64) -> (String, i32) {
+        let out_file = path.with_extension("stdout");
+        let stdout = std::fs::File::create(&out_file).expect("create stdout capture");
+        let mut child = Command::new(path)
+            .stdout(stdout)
+            .spawn()
+            .expect("run built program");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait().expect("wait built program") {
+                Some(status) => break status,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let partial = std::fs::read_to_string(&out_file).unwrap_or_default();
+                        panic!(
+                            "compiled program {} timed out after {timeout_secs}s \
+                             (killed); partial stdout: {partial:?}",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        let stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_file);
+        (stdout, status.code().unwrap_or(-1))
     }
 
     const HELLO: &str = "fn main() {\n    print(\"Hello, Grass\")\n}\n";
@@ -3730,5 +3766,20 @@ mod tests {
         );
         assert_eq!(code, 1, "stdout: {stdout:?}");
         assert!(stdout.contains("recursion too deep"), "got {stdout:?}");
+    }
+
+    // ---- phone test hang (v2.1.4): bounded, loud failures ----
+
+    #[test]
+    #[should_panic(expected = "timed out after 2s")]
+    fn run_binary_timeout_kills_hung_program() {
+        // An infinite loop must become a named test failure in
+        // bounded time, not a silent suite hang (2026-12-18
+        // phone run: 23+ minutes, no output, CPU idle in top).
+        let dir = test_dir("hang-timeout");
+        let input = write_source(&dir, "prog.grass", "fn main() { while true { } }\n");
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let _ = run_binary_timeout(&out, 2);
     }
 }

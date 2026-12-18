@@ -1,6 +1,6 @@
 [package]
 name = "grassc"
-version = "2.1.3"
+version = "2.1.4"
 edition = "2021"
 # Lowest Rust this crate is written for. The phone (Termux) and this VM
 # both run rustc 1.100.1, so we pin to that: if a future toolchain is
@@ -30,3 +30,10 @@ cranelift-native = "0.138"
 # slightly slower build. Do NOT raise codegen-units on Termux.
 opt-level = 2
 codegen-units = 1
+# NOTE (v2.1.4): overflow-checks deliberately NOT enabled here.
+# test.sh runs the Rust suite in release for phone speed; the
+# debug overflow panic caught the F2 shape-word overflow, but
+# that word is now bounded 0..=3 by construction. Enabling
+# overflow-checks would invalidate every cached release
+# dependency and force a full Cranelift rebuild on the phone.
+# `cargo test` (debug) still runs the suite with checks.

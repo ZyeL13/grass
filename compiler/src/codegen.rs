@@ -2638,21 +2638,25 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.switch_to_block(entry);
             builder.seal_block(entry);
             // pthread_attr_t is opaque; 256 bytes covers glibc
-            // (56) and bionic with room to spare.
+            // (56) and bionic with room to spare. align_shift 4
+            // (16 bytes): pthread_attr_t/pthread_t require at
+            // least pointer alignment; do not rely on the frame
+            // layout happening to provide it (v2.1.4 hardening
+            // while diagnosing the phone test hang).
             let attr_slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 256,
-                0,
+                4,
             ));
             let tid_slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 8,
-                0,
+                4,
             ));
             let retval_slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 8,
-                0,
+                4,
             ));
             let attr_ptr = builder.ins().stack_addr(pointer_ty, attr_slot, 0);
             let tid_ptr = builder.ins().stack_addr(pointer_ty, tid_slot, 0);

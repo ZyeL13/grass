@@ -1852,3 +1852,70 @@ Not done: independent re-audit (next), phone v2.1.3 NOT
 VERIFIED (pthread stack + guard on bionic unconfirmed),
 runtime-built extreme-depth release recursion, heterogeneous
 values, hash table, JSON/HTTP.
+
+## 36. Phone test hang fix (v2.1.4, 2026-12-18)
+
+Evidence: first v2.1.3 phone run — build PASS, then
+`./scripts/test.sh` sat 23+ minutes at `== Rust tests (grassc) ==`
+with no output. `top`: CPU 800% idle, two grassc test binaries
+sleeping 0% CPU (two test.sh runs concurrent), accumulated CPU
+time 56:39 and 4:30, swap 1.5 GB used, no child prog/cc
+processes visible. VM suite passed (203 Rust ~27-31 s debug).
+
+Diagnosis (code + evidence, bionic not directly observable
+from the VM): no single proven deadlock. The mechanisms that
+together make a silent multi-ten-minute stall, and that v2.1.4
+removes/bounds:
+
+- Quiet capture (`$(cargo test --quiet ...)`) showed nothing
+  until the stage ended: progress and hang were
+  indistinguishable.
+- Debug suite on the phone: a second (debug) Cranelift build
+  plus ~104 tests each compiling + linking a program through
+  cc, on 8 default test threads, times two concurrent runs,
+  under memory/swap pressure. Accumulated CPU time proves the
+  binaries had burned substantial CPU before going idle
+  (waiting on memory/IO/children), not a clean deadlock at
+  start.
+- `run_binary` in the Rust suite used `Command::output()` with
+  no timeout: one hung compiled program would hang the suite
+  forever, silently.
+- The v2.1.3 recursion guard itself (pthread 64 MiB stack,
+  frame-address budget) was NOT proven faulty: no hung prog
+  process was visible. Hardened anyway: pthread attr/tid/
+  retval stack slots now request 16-byte alignment instead of
+  relying on frame layout.
+
+Fix:
+
+- test.sh Rust stage runs `cargo test --release` (reuses the
+  release dependency cache build-termux.sh already built;
+  VM suite run 31 s debug -> ~14-24 s release) with
+  `--test-threads=2` (GRASS_TEST_THREADS). Trade-off stated:
+  release tests lose debug overflow panics; the F2 shape word
+  is bounded 0..=3 by construction and debug `cargo test`
+  remains available. Enabling release overflow-checks was
+  tried and rejected: it invalidates every cached release
+  dependency and forces a full Cranelift rebuild on the phone.
+- Every quiet stage: heartbeat every 30 s
+  (GRASS_TEST_HEARTBEAT), stage timeout 1200 s
+  (GRASS_TEST_STAGE_TIMEOUT) killing the stage's process group
+  (setsid when available) and dumping partial output, exit 124.
+  Proven on VM with a 10 s timeout: heartbeat printed, partial
+  test output dumped, exit 124.
+- Lock directory `.grass-test.lock.d` refuses a second
+  concurrent test.sh with pid + stale-lock instructions
+  (GRASS_TEST_NO_LOCK=1 bypasses). Proven on VM (exit 1).
+- Suite `run_binary` timeout 120 s: kills the program, panics
+  naming it with partial stdout. New test
+  `run_binary_timeout_kills_hung_program` (infinite loop,
+  2 s bound) — at v2.1.3 the same shape hangs forever by
+  construction (`Command::output()` has no deadline).
+- Counts: 225 tests (204 Rust + 21 Go), harness 529/529
+  unchanged.
+
+Verification (VM): see commit body. Phone v2.1.4 NOT VERIFIED:
+expect banner v2.1.4, heartbeat lines during long stages,
+Rust 204 passed, Go 21 passed, harness 529/529 `rss`, total
+under ~10 minutes. Bionic pthread behavior still only
+confirmable on the phone.

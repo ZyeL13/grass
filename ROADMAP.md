@@ -199,7 +199,17 @@ harness gate load-flaky (deep-70 iterasi dipotong, timeout leak
 GitHub title-only; bukti di BUILD-REPORT + commit lokal).
 Detail: BUILD-REPORT §35, OWNERSHIP-FOUNDATION §9.
 
-**Yang belum:** re-audit independen atas v2.1.3; optimasi elisi
+**v2.1.4 — phone test hang fix:** run test.sh pertama v2.1.3
+di HP diam 23+ menit tanpa output (suite debug, 8 test thread,
+dua run bersamaan, quiet capture menyembunyikan progres;
+`run_binary` tanpa timeout). Fix: test Rust `--release`
+(cache deps build-termux), test-threads 2, heartbeat 30 dtk +
+stage timeout 1200 dtk dengan partial dump, lock anti
+double-run, timeout 120 dtk per program hasil compile di
+suite, alignment slot pthread. Detail: BUILD-REPORT §36.
+
+**Yang belum:** re-audit independen atas v2.1.4; verifikasi HP
+v2.1.4; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); nilai map heterogen (keputusan sebelum JSON).
 

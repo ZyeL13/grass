@@ -20,3 +20,6 @@ hello
 
 # Python proof harness bytecode
 harness/__pycache__/
+
+# test.sh concurrency lock (v2.1.4)
+.grass-test.lock.d/
