@@ -1604,3 +1604,27 @@ Leak-bite proof: temporary release-no-op injection (not committed)
 made `audit10_sec3_borrowing_leaks_flat` fail in RSS mode with
 "RSS grew 282028 KB, allowance 24576 KB"; injection reverted.
 Phone v2.0.1 NOT VERIFIED until zyel re-runs `test.sh` on Termux.
+
+## 31. v2.0.2 — Harness accepts arch-dependent trap signal (18 Dec 2026)
+
+Phone evidence (itel S23, Termux ARM64, v2.0.1): build all stages
+PASS, banner `Grass v2.0.1 | Termux ARM64`, Rust 187/187, Go PASS,
+harness 333/334 with `leak enforcement: rss`. Only failure:
+`ctl_mod_zero` — expected exit=136 stdout='', actual exit=132
+stdout=''. 136 = 128+SIGFPE is the x86_64 hardware `idiv` trap for
+`%`; on ARM64 Cranelift traps both `/` and `%` with SIGILL
+(132 = 128+4). Compiler behaviour is correct on both arches; the
+oracle/harness expectation was arch-specific. This also verifies
+the v2.0.1 RSS leak fallback on the phone (leak 18/18).
+
+Fix: `harness/enumerate.py` `exit_matches` accepts either signal
+exit (132 or 136) when the oracle expects a div/mod trap; stdout
+must still match exactly. Oracle docstring and harness README now
+state the signal is arch-dependent. No Rust test assumed 136
+(grep clean; Go signal test already accepts any 128+signal).
+Counts unchanged: 208 tests (187 Rust + 21 Go) + 334-program
+harness. Version 2.0.2 everywhere.
+
+VM verification: `scripts/test.sh` green, 0 skips, harness 334/334.
+Phone retest expectation: harness 334/334 (ctl_mod_zero exit 132
+accepted). Phone v2.0.2 NOT VERIFIED until zyel re-runs `test.sh`.

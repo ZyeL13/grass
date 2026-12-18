@@ -16,7 +16,9 @@ is touched by this directory.
   through one alias are visible through all others. `push` returns
   a grown copy with shared elements. i64 wrapping arithmetic,
   truncating division, C-sign remainder, div/mod-by-zero traps
-  (exit 132/136), index OOB prints
+  (signal exit 132/136, arch-dependent: x86_64 % is SIGFPE/136,
+  ARM64 traps SIGILL/132 for both; the harness accepts either),
+  index OOB prints
   `grass: index <i> out of bounds (array length <n>)` to stdout and
   exits 1, arrays print one level (`[1, 2]`). Step limit (default
   5,000,000) exits 124. Supports fn defs (`=>` and block, `return`,

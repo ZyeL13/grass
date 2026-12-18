@@ -1,4 +1,4 @@
-# Grass v2.0.1 — Memory safe. Developer sane. Touch grass.
+# Grass v2.0.2 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 

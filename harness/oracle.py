@@ -17,8 +17,10 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     Division truncates toward zero; % takes the sign of the dividend
     (C semantics, as in the compiled programs).
   * Division / remainder by zero traps: the program exits nonzero
-    with no extra output (132 = 128 + SIGILL for /, 136 = 128 +
-    SIGFPE for %, mirroring the compiled traps).
+    with no extra output. The trap signal is arch-dependent:
+    x86_64 gives 132 (128 + SIGILL) for / and 136 (128 + SIGFPE)
+    for %; ARM64 gives 132 for both. The oracle emits the x86_64
+    codes; harness/enumerate.py accepts either signal exit.
   * Index out of bounds prints, to stdout,
         grass: index <i> out of bounds (array length <n>)
     and exits 1. This applies to reads and index-assignments.
@@ -631,7 +633,8 @@ class Oracle:
             if op == "*":
                 return wrap(a * b)
             if b == 0:
-                raise Trap(132 if op == "/" else 136)  # div/mod trap
+                # div/mod trap; x86_64 codes, harness accepts 132|136
+                raise Trap(132 if op == "/" else 136)
             if op == "/":
                 if a == I64_MIN and b == -1:
                     return I64_MIN  # wraps, like overflow

@@ -472,6 +472,21 @@ def leak_cap_mode(grassc, cap_kb):
     return "va" if (code == 0 and out == "7\n") else "rss"
 
 
+# Division/remainder-by-zero trap: the signal is arch-dependent.
+# x86_64: / traps SIGILL (132 = 128+4, Cranelift explicit trap),
+# % traps SIGFPE (136 = 128+8, hardware idiv). ARM64 (Termux):
+# both trap SIGILL (132, Cranelift brk). The oracle emits the
+# x86_64 codes; accept either signal exit for a trap expectation.
+# Stdout must still match exactly (empty for the controls).
+TRAP_EXITS = frozenset((132, 136))
+
+
+def exit_matches(expected, actual):
+    if expected in TRAP_EXITS:
+        return actual in TRAP_EXITS
+    return actual == expected
+
+
 def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
     result = {"name": prog.name, "kind": prog.kind, "source": prog.source}
     try:
@@ -510,7 +525,7 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
             cap = leak_cap_kb if prog.kind == "leak" else None
             out, code, err = run_capped([str(exe)], RUN_TIMEOUT, cap_kb=cap)
     result["actual"] = {"stdout": out, "exit": code, "stderr": err}
-    if out == exp_out and code == exp_code:
+    if out == exp_out and exit_matches(exp_code, code):
         result["status"] = "pass"
     elif prog.kind == "leak":
         result["status"] = "leak-fail"
