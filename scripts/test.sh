@@ -43,7 +43,26 @@
 # takes when a run looks hung. Verbose stages are bounded by
 # the same timeout/interrupt machinery; invalid GRASS_TEST_*
 # values fail loudly instead of silently defaulting; ignored
-# Rust tests fail the gate like Go skips do.
+# Rust tests fail the gate like Go skips do. A second
+# Ctrl-C/SIGTERM during the kill grace forces SIGKILL
+# immediately instead of stranding the lock or orphaning the
+# stage (audit221).
+#
+# Env bounds (audit221): GRASS_TEST_STAGE_TIMEOUT and
+# GRASS_TEST_HEARTBEAT are 1..86400 (24h), GRASS_TEST_THREADS
+# is 1..64, canonical decimal only (no leading zeros: "00"
+# used to pass validation, divide by zero mid-stage, drop the
+# lock and orphan the stage; huge values overflowed shell
+# arithmetic). Rejected with exit 2 before any stage runs or
+# the lock is taken. The Rust stage always captures output
+# (heartbeat still prints; verbose prints the full capture at
+# stage end instead of streaming live) so the ignored-test
+# and SKIP gates apply identically in quiet and verbose.
+# cargo test runs with --show-output: a passing test's SKIP
+# line (libtest prints it at line start under a
+# "---- <test> stdout ----" header) reaches the capture and
+# fails the gate visibly instead of hiding behind "N passed"
+# (A1: a platform skip must never read as a green gate).
 #
 # Prerequisites: `cargo`, `go` and `python3` on PATH (python3 runs
 # the proof harness; on Termux: pkg install python). The release `grassc` is
@@ -67,20 +86,31 @@ done
 # Invalid tuning values fail loudly (v2.1.6): silently
 # defaulting a typo'd timeout/thread count hides exactly the
 # misconfiguration the user was trying to change.
+# positive_int <name> <value> <max>: canonical decimal in
+# 1..<max> only. "0*" rejects zero and every leading-zero
+# form ("00", "08" — the latter is also an octal trap in
+# $((...))). The digit-length check runs before any numeric
+# comparison so a huge value is rejected by length, never by
+# overflowing shell arithmetic or test(1) (audit221). This
+# runs before the lock is taken and before any stage starts.
 positive_int() {
     case "$2" in
-        ''|*[!0-9]*|0)
-            echo "FAIL: $1='$2' is not a positive integer" >&2
+        ''|*[!0-9]*|0*)
+            echo "FAIL: $1='$2' is not an integer in 1..$3 (no leading zeros)" >&2
             exit 2
             ;;
     esac
+    if [ "${#2}" -gt "${#3}" ] || [ "$2" -gt "$3" ]; then
+        echo "FAIL: $1='$2' is not an integer in 1..$3 (no leading zeros)" >&2
+        exit 2
+    fi
 }
 stage_timeout="${GRASS_TEST_STAGE_TIMEOUT:-1200}"
 heartbeat="${GRASS_TEST_HEARTBEAT:-30}"
 test_threads="${GRASS_TEST_THREADS:-2}"
-positive_int GRASS_TEST_STAGE_TIMEOUT "$stage_timeout"
-positive_int GRASS_TEST_HEARTBEAT "$heartbeat"
-positive_int GRASS_TEST_THREADS "$test_threads"
+positive_int GRASS_TEST_STAGE_TIMEOUT "$stage_timeout" 86400
+positive_int GRASS_TEST_HEARTBEAT "$heartbeat" 86400
+positive_int GRASS_TEST_THREADS "$test_threads" 64
 
 lock_dir=".grass-test.lock.d"
 tmp_out=""
@@ -93,24 +123,41 @@ cleanup() {
     [ -n "$lock_owned" ] && rm -rf "$lock_dir"
     lock_owned=""
 }
-# Kill the running stage's whole process group (TERM, 2s grace,
-# KILL) and reap it. The lock is only removed by cleanup after
-# this returns, so a second test.sh can never start while the
-# interrupted stage is still dying.
+# Kill the running stage's whole process group (TERM, grace,
+# KILL) and reap it. kill_stage [grace_seconds] (default 2;
+# 0 = KILL immediately). The lock is only removed by cleanup
+# after this returns, so a second test.sh can never start
+# while the interrupted stage is still dying.
 kill_stage() {
     [ -n "$stage_pid" ] || return 0
-    kill -TERM -"$stage_pid" 2>/dev/null || kill -TERM "$stage_pid" 2>/dev/null || true
-    waited=0
-    while kill -0 "$stage_pid" 2>/dev/null && [ "$waited" -lt 2 ]; do
-        sleep 1
-        waited=$((waited + 1))
-    done
+    grace="${1:-2}"
+    if [ "$grace" -gt 0 ]; then
+        kill -TERM -"$stage_pid" 2>/dev/null || kill -TERM "$stage_pid" 2>/dev/null || true
+        waited=0
+        while kill -0 "$stage_pid" 2>/dev/null && [ "$waited" -lt "$grace" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
     kill -KILL -"$stage_pid" 2>/dev/null || kill -KILL "$stage_pid" 2>/dev/null || true
     wait "$stage_pid" 2>/dev/null || true
     stage_pid=""
 }
+# Traps stay installed while interrupting (audit221): a second
+# signal during the kill grace re-enters here and forces KILL
+# + reap + cleanup + exit immediately, instead of the default
+# disposition killing the script mid-grace with the lock
+# stranded and the stage orphaned. The lock is still only
+# removed after the stage is dead and reaped.
+interrupting=""
 on_signal() {
-    trap - INT TERM
+    if [ -n "$interrupting" ]; then
+        echo "FAIL: second interrupt ($1); killing the stage now" >&2
+        kill_stage 0
+        cleanup
+        exit "$2"
+    fi
+    interrupting=1
     echo "FAIL: interrupted ($1) during $stage_name; stopping the stage" >&2
     kill_stage
     cleanup
@@ -184,30 +231,45 @@ run_stage() {
 }
 
 echo "== Rust tests (grassc) =="
+# Always captured, quiet and verbose alike (audit221), so the
+# ignored/SKIP gates below cannot diverge by mode; verbose
+# prints the full capture at stage end (heartbeat covers the
+# wait), quiet prints summaries only. --show-output makes a
+# passing test's stdout/stderr reach the capture, so a SKIP
+# line is gate-visible instead of hidden behind "N passed".
 if [ -n "$verbose" ]; then
-    run_stage "Rust tests" verbose env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+    run_stage "Rust tests" quiet env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo test --release --manifest-path compiler/Cargo.toml \
-        -- --test-threads="$test_threads"
-    if [ "$stage_code" -ne 0 ]; then
-        echo "FAIL: Rust tests failed (exit $stage_code); output above" >&2
-        exit "$stage_code"
-    fi
+        -- --test-threads="$test_threads" --show-output
 else
     run_stage "Rust tests" quiet env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo test --release --quiet --manifest-path compiler/Cargo.toml \
-        -- --test-threads="$test_threads"
-    if [ "$stage_code" -ne 0 ]; then
-        cat "$tmp_out"
-        echo "FAIL: Rust tests failed (exit $stage_code); output above" >&2
-        exit "$stage_code"
-    fi
-    # Ignored tests fail the gate, like Go skips (v2.1.6): a
-    # green run must mean every test actually ran.
-    if grep -Eq 'test result:.* [1-9][0-9]* ignored' "$tmp_out"; then
-        cat "$tmp_out"
-        echo "FAIL: Rust tests were ignored (see above); not all tests ran" >&2
-        exit 1
-    fi
+        -- --test-threads="$test_threads" --show-output
+fi
+if [ "$stage_code" -ne 0 ]; then
+    cat "$tmp_out"
+    echo "FAIL: Rust tests failed (exit $stage_code); output above" >&2
+    exit "$stage_code"
+fi
+# Ignored tests fail the gate, like Go skips (v2.1.6): a
+# green run must mean every test actually ran.
+if grep -Eq 'test result:.* [1-9][0-9]* ignored' "$tmp_out"; then
+    cat "$tmp_out"
+    echo "FAIL: Rust tests were ignored (see above); not all tests ran" >&2
+    exit 1
+fi
+# A SKIP line from a passing Rust test fails the gate (A1),
+# like Go's --- SKIP: libtest --show-output prints it at line
+# start under "---- <test> stdout ----". Full output is shown
+# so the line (and its reason) is visible in both modes.
+if grep -Eq '^SKIP([[:space:]:]|$)' "$tmp_out"; then
+    cat "$tmp_out"
+    echo "FAIL: Rust tests skipped (SKIP line above); not all tests ran" >&2
+    exit 1
+fi
+if [ -n "$verbose" ]; then
+    cat "$tmp_out"
+else
     # Success: warnings (if any) + the summary lines only.
     grep -E '^(warning|test result:)' "$tmp_out" || true
 fi
@@ -281,7 +343,7 @@ else
 fi
 
 echo "== Proof harness (oracle + enumeration + corpus + leak) =="
-# Acceptance gate: 529 programs checked against an
+# Acceptance gate: 567 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
 # A missing python3 fails loudly, like a skip (audit M1) — the

@@ -128,6 +128,19 @@ impl IrType {
     }
 }
 
+/// One container level in a compressed deep type (see `Ty::Nest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NestKind {
+    Array,
+    Map,
+}
+
+/// Minimum container depth at which `generalize` compresses a
+/// signature type into `Ty::Nest`. Below this, rebuilding the
+/// chain per call in `substitute` is cheaper than the bookkeeping;
+/// above it, per-call rebuilding is the quadratic this fixes.
+const NEST_THRESHOLD: usize = 16;
+
 /// A type in the checker: a concrete type, an array of a checker
 /// type, a unification variable, or Unknown (a type nothing
 /// constrained — compatible with everything, and it never binds a
@@ -142,12 +155,39 @@ enum Ty {
     // compile time goes polynomial (audit v2.1.2 residual).
     Array(Rc<Ty>),
     Map(Rc<Ty>),
+    /// A compressed run of container levels: `kinds[offset..]`
+    /// wrapped around `leaf`, outermost first. Invariant:
+    /// `offset < kinds.len()`. Created only by `generalize`
+    /// (depth >= NEST_THRESHOLD, sequence interned so identical
+    /// signatures share one `Rc`), and by peeling/shortening an
+    /// existing Nest, which shares the same `Rc` and just moves
+    /// the offset — so clone, peel, and substitute are all O(1)
+    /// however deep the nesting. Without this, instantiating a
+    /// polymorphic function whose signature nests thousands of
+    /// levels (fn wrap(x) building [x] 5000 deep) rebuilt the
+    /// whole nested tree at every call: 5000 calls compiled
+    /// quadratically (~12.9s release, audit v2.2.1 residual).
+    /// `leaf` is the non-container tail at creation (a variable
+    /// or a scalar); it may later resolve to a container through
+    /// a variable binding, and every consumer below handles that
+    /// by resolving the leaf like any other type.
+    Nest(Rc<[NestKind]>, usize, Rc<Ty>),
     Json,
     // Never constructed today; kept so unify/ir_ty semantics for
     // an unconstrained type stay explicit if a producer appears.
     #[allow(dead_code)]
     Unknown,
     Var(usize),
+}
+
+/// The type inside one `Ty::Nest` level, O(1): bump the offset,
+/// or hand back the leaf when one level remains.
+fn peel_nest(kinds: Rc<[NestKind]>, offset: usize, leaf: Rc<Ty>) -> Ty {
+    if kinds.len() - offset <= 1 {
+        (*leaf).clone()
+    } else {
+        Ty::Nest(kinds, offset + 1, leaf)
+    }
 }
 
 /// A binary operation on already-typed values.
@@ -455,6 +495,11 @@ struct Checker<'a> {
     for_vars: Vec<String>,
     /// Return type of the block function being checked (v0.9).
     current_ret: Option<Ty>,
+    /// Interned `Ty::Nest` constructor sequences, so two
+    /// signatures with the same deep shape share one `Rc` and
+    /// Nest-vs-Nest unification can take the pointer-equality
+    /// fast path instead of comparing thousands of levels.
+    nest_intern: HashMap<Rc<[NestKind]>, Rc<[NestKind]>>,
 }
 
 impl<'a> Checker<'a> {
@@ -470,6 +515,7 @@ impl<'a> Checker<'a> {
             loop_depth: 0,
             for_vars: Vec::new(),
             current_ret: None,
+            nest_intern: HashMap::new(),
         }
     }
 
@@ -498,6 +544,17 @@ impl<'a> Checker<'a> {
         match self.resolve_ref(ty) {
             Ty::Array(elem) => Ty::Array(elem.clone()),
             Ty::Map(elem) => Ty::Map(elem.clone()),
+            // Present a Nest as its outermost container, so every
+            // caller matching Array/Map (indexing, printing,
+            // equality rejection, len, for) sees the same shape
+            // as the uncompressed chain. Peeling is O(1).
+            Ty::Nest(kinds, offset, leaf) => {
+                let inner = Rc::new(peel_nest(kinds.clone(), *offset, leaf.clone()));
+                match kinds[*offset] {
+                    NestKind::Array => Ty::Array(inner),
+                    NestKind::Map => Ty::Map(inner),
+                }
+            }
             t => t.clone(),
         }
     }
@@ -543,6 +600,20 @@ impl<'a> Checker<'a> {
             Ty::Map(elem) if depth < 3 => IrType::Map(Box::new(self.ir_ty_at(elem, depth + 1))),
             Ty::Array(_) => IrType::Array(Box::new(IrType::Unknown)),
             Ty::Map(_) => IrType::Map(Box::new(IrType::Unknown)),
+            // Same capped shape as the uncompressed chain, so
+            // diagnostics describe a Nest identically.
+            Ty::Nest(kinds, offset, leaf) => {
+                let inner = if depth < 3 {
+                    let peeled = peel_nest(kinds.clone(), *offset, leaf.clone());
+                    self.ir_ty_at(&peeled, depth + 1)
+                } else {
+                    IrType::Unknown
+                };
+                match kinds[*offset] {
+                    NestKind::Array => IrType::Array(Box::new(inner)),
+                    NestKind::Map => IrType::Map(Box::new(inner)),
+                }
+            }
             Ty::Json => IrType::Json,
             Ty::Unknown | Ty::Var(_) => IrType::Unknown,
         }
@@ -556,11 +627,18 @@ impl<'a> Checker<'a> {
     /// occurs check: binding `var` to a type containing itself
     /// would need an infinite type.
     fn occurs(&self, var: usize, ty: &Ty) -> bool {
-        match self.resolve_ref(ty) {
-            Ty::Var(v) => *v == var,
-            Ty::Array(elem) => self.occurs(var, elem),
-            Ty::Map(elem) => self.occurs(var, elem),
-            _ => false,
+        // Iterative walk: a plain chain can nest thousands of
+        // levels, and a Nest's levels hold no variables at all —
+        // only its leaf can contain `var`.
+        let mut cur = ty.clone();
+        loop {
+            let next = match self.resolve_ref(&cur) {
+                Ty::Var(v) => return *v == var,
+                Ty::Array(elem) | Ty::Map(elem) => (**elem).clone(),
+                Ty::Nest(_, _, leaf) => (**leaf).clone(),
+                _ => return false,
+            };
+            cur = next;
         }
     }
 
@@ -569,70 +647,129 @@ impl<'a> Checker<'a> {
     /// unknown value carries no information, so it must not erase
     /// information a later unification would provide.
     fn try_unify(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyFail> {
-        // Walk by reference (head bindings only); the one clone
-        // left is the binding itself. Resolving both sides into
-        // fresh trees first was O(depth) allocation per level and
-        // made chained type depth polynomial.
-        enum Act {
-            Done,
-            Bind(usize, Ty),
-            Conflict,
-            // Children to unify: references into the caller's
-            // trees when both sides are concrete containers, or
-            // owned shallow clones (O(1), Rc element) when a
-            // bound variable supplied the container.
-            RecurseRef,
-            RecurseOwned(Ty, Ty),
+        // Iterative descent with owned shallow clones (every clone
+        // here is O(1): an Rc bump, never a tree rebuild).
+        // Resolving both sides into fresh trees first was O(depth)
+        // allocation per level and made chained type depth
+        // polynomial; recursing per level also spent stack in
+        // proportion to depth.
+        //
+        // A Nest is a run of container levels, so Nest-vs-Nest
+        // compares the two constructor sequences at once (O(1)
+        // when interning made them the same Rc at the same
+        // offset, a slice compare otherwise) and then unifies
+        // what is left: the leaves when the runs are equally
+        // long, or the longer run's remainder against the other
+        // leaf. That remainder case is what keeps depth-mismatch
+        // semantics exact — Nest[A,A] of Int against Nest[A] of
+        // Var binds the variable to Nest[A] of Int, and against
+        // Nest[A] of Int conflicts, exactly as the uncompressed
+        // chains would. Nest against a plain Array/Map peels one
+        // level from each side per step.
+        enum Head {
+            Unknown,
+            Var(usize),
+            Scalar(Ty),
+            Container(NestKind, Ty),
+            Nest(Rc<[NestKind]>, usize, Rc<Ty>),
         }
-        let act = {
-            let ra = self.resolve_ref(a);
-            let rb = self.resolve_ref(b);
-            match (ra, rb) {
-                (Ty::Unknown, _) | (_, Ty::Unknown) => Act::Done,
+        fn head_of(checker: &Checker, ty: &Ty) -> Head {
+            match checker.resolve_ref(ty) {
+                Ty::Unknown => Head::Unknown,
+                Ty::Var(i) => Head::Var(*i),
+                Ty::Array(elem) => Head::Container(NestKind::Array, (**elem).clone()),
+                Ty::Map(elem) => Head::Container(NestKind::Map, (**elem).clone()),
+                Ty::Nest(kinds, offset, leaf) => Head::Nest(kinds.clone(), *offset, leaf.clone()),
+                t => Head::Scalar(t.clone()),
+            }
+        }
+        fn head_ty(head: Head) -> Ty {
+            match head {
+                Head::Unknown => Ty::Unknown,
+                Head::Var(i) => Ty::Var(i),
+                Head::Scalar(t) => t,
+                Head::Container(NestKind::Array, rest) => Ty::Array(Rc::new(rest)),
+                Head::Container(NestKind::Map, rest) => Ty::Map(Rc::new(rest)),
+                Head::Nest(kinds, offset, leaf) => Ty::Nest(kinds, offset, leaf),
+            }
+        }
+        let mut cur_a = a.clone();
+        let mut cur_b = b.clone();
+        loop {
+            match (head_of(self, &cur_a), head_of(self, &cur_b)) {
+                (Head::Unknown, _) | (_, Head::Unknown) => return Ok(()),
                 // Same variable (possibly reached through a
                 // var-to-var binding): already unified. Without
                 // this, occurs() sees the variable inside itself.
-                (Ty::Var(i), Ty::Var(j)) if i == j => Act::Done,
-                (Ty::Array(x), Ty::Array(y)) | (Ty::Map(x), Ty::Map(y)) => {
-                    if matches!(a, Ty::Array(_) | Ty::Map(_))
-                        && matches!(b, Ty::Array(_) | Ty::Map(_))
-                    {
-                        Act::RecurseRef
-                    } else {
-                        Act::RecurseOwned((**x).clone(), (**y).clone())
-                    }
-                }
-                (Ty::Var(i), t) | (t, Ty::Var(i)) => {
-                    if self.occurs(*i, t) {
+                (Head::Var(i), Head::Var(j)) if i == j => return Ok(()),
+                (Head::Var(i), other) | (other, Head::Var(i)) => {
+                    let t = head_ty(other);
+                    if self.occurs(i, &t) {
                         return Err(UnifyFail::Infinite);
                     }
-                    Act::Bind(*i, t.clone())
+                    self.vars[i] = Some(t);
+                    return Ok(());
                 }
-                // Scalars only here (containers matched above);
-                // never derived PartialEq on Ty, which would
-                // deep-compare nested types on a kind mismatch.
-                (Ty::Int, Ty::Int)
-                | (Ty::Str, Ty::Str)
-                | (Ty::Bool, Ty::Bool)
-                | (Ty::Json, Ty::Json) => Act::Done,
-                _ => Act::Conflict,
-            }
-        };
-        match act {
-            Act::Done => Ok(()),
-            Act::Conflict => Err(UnifyFail::Conflict),
-            Act::Bind(i, t) => {
-                self.vars[i] = Some(t);
-                Ok(())
-            }
-            Act::RecurseOwned(x, y) => self.try_unify(&x, &y),
-            Act::RecurseRef => {
-                let (x, y) = match (a, b) {
-                    (Ty::Array(x), Ty::Array(y)) => (x, y),
-                    (Ty::Map(x), Ty::Map(y)) => (x, y),
-                    _ => unreachable!("recurse decided above"),
-                };
-                self.try_unify(x, y)
+                (Head::Container(ka, rest_a), Head::Container(kb, rest_b)) => {
+                    if ka != kb {
+                        return Err(UnifyFail::Conflict);
+                    }
+                    cur_a = rest_a;
+                    cur_b = rest_b;
+                }
+                (Head::Nest(kinds_a, off_a, leaf_a), Head::Nest(kinds_b, off_b, leaf_b)) => {
+                    let len_a = kinds_a.len() - off_a;
+                    let len_b = kinds_b.len() - off_b;
+                    if Rc::ptr_eq(&kinds_a, &kinds_b) && off_a == off_b {
+                        // Interned identical shape: leaves only.
+                        cur_a = (*leaf_a).clone();
+                        cur_b = (*leaf_b).clone();
+                        continue;
+                    }
+                    let common = len_a.min(len_b);
+                    if kinds_a[off_a..off_a + common] != kinds_b[off_b..off_b + common] {
+                        return Err(UnifyFail::Conflict);
+                    }
+                    if len_a == len_b {
+                        cur_a = (*leaf_a).clone();
+                        cur_b = (*leaf_b).clone();
+                    } else if len_a > len_b {
+                        cur_a = Ty::Nest(kinds_a, off_a + common, leaf_a);
+                        cur_b = (*leaf_b).clone();
+                    } else {
+                        cur_a = (*leaf_a).clone();
+                        cur_b = Ty::Nest(kinds_b, off_b + common, leaf_b);
+                    }
+                }
+                (Head::Nest(kinds, offset, leaf), Head::Container(kind, rest)) => {
+                    if kinds[offset] != kind {
+                        return Err(UnifyFail::Conflict);
+                    }
+                    cur_a = peel_nest(kinds, offset, leaf);
+                    cur_b = rest;
+                }
+                (Head::Container(kind, rest), Head::Nest(kinds, offset, leaf)) => {
+                    if kinds[offset] != kind {
+                        return Err(UnifyFail::Conflict);
+                    }
+                    cur_a = rest;
+                    cur_b = peel_nest(kinds, offset, leaf);
+                }
+                (Head::Scalar(x), Head::Scalar(y)) => {
+                    // Never derived PartialEq on Ty, which would
+                    // deep-compare nested types on a kind mismatch;
+                    // scalars carry no payload, so matching the
+                    // pair is the whole comparison.
+                    return match (x, y) {
+                        (Ty::Int, Ty::Int)
+                        | (Ty::Str, Ty::Str)
+                        | (Ty::Bool, Ty::Bool)
+                        | (Ty::Json, Ty::Json) => Ok(()),
+                        _ => Err(UnifyFail::Conflict),
+                    };
+                }
+                // Container (plain or Nest) against a scalar.
+                _ => return Err(UnifyFail::Conflict),
             }
         }
     }
@@ -673,6 +810,12 @@ impl<'a> Checker<'a> {
             Ty::Var(v) => map.get(v).cloned().unwrap_or(Ty::Var(*v)),
             Ty::Array(elem) => Ty::Array(Rc::new(self.substitute(elem, map))),
             Ty::Map(elem) => Ty::Map(Rc::new(self.substitute(elem, map))),
+            // The whole point of the compression: substituting
+            // into a deep signature touches only the leaf, O(1),
+            // however many levels the Nest spans.
+            Ty::Nest(kinds, offset, leaf) => {
+                Ty::Nest(kinds.clone(), *offset, Rc::new(self.substitute(leaf, map)))
+            }
             t => t.clone(),
         }
     }
@@ -707,12 +850,79 @@ impl<'a> Checker<'a> {
     /// Generalize a function after its mutually-recursive group has
     /// been checked: the variables in its signature that nothing
     /// pinned down become quantified, to be freshened at each call.
+    /// Compress a signature type that nests at least
+    /// NEST_THRESHOLD container levels into one `Ty::Nest`, so
+    /// instantiating it at every call is O(1) instead of
+    /// rebuilding the nested tree (the polymorphic
+    /// deep-signature quadratic). The walk follows variable
+    /// bindings and flattens plain Array/Map levels and any
+    /// existing Nest runs into one constructor sequence ending
+    /// at the non-container leaf; bound variables along the way
+    /// are stable (a bound variable never rebinds), so the
+    /// flattened form denotes exactly the same type. Shallower
+    /// types are returned untouched, keeping every existing
+    /// shallow-polymorphism path byte-for-byte the same.
+    /// Sequences are interned: identical deep shapes from
+    /// different functions share one `Rc`.
+    fn normalize_deep(&mut self, ty: &Ty) -> Ty {
+        enum Step {
+            Level(NestKind, Ty),
+            Run(Rc<[NestKind]>, usize, Ty),
+            Leaf(Ty),
+        }
+        let mut kinds: Vec<NestKind> = Vec::new();
+        let mut cur = ty.clone();
+        let leaf = loop {
+            let step = match self.resolve_ref(&cur) {
+                Ty::Array(elem) => Step::Level(NestKind::Array, (**elem).clone()),
+                Ty::Map(elem) => Step::Level(NestKind::Map, (**elem).clone()),
+                Ty::Nest(kinds, offset, leaf) => {
+                    Step::Run(kinds.clone(), *offset, (**leaf).clone())
+                }
+                t => Step::Leaf(t.clone()),
+            };
+            match step {
+                Step::Level(kind, next) => {
+                    kinds.push(kind);
+                    cur = next;
+                }
+                Step::Run(run, offset, next) => {
+                    kinds.extend_from_slice(&run[offset..]);
+                    cur = next;
+                }
+                Step::Leaf(leaf) => break leaf,
+            }
+        };
+        if kinds.len() < NEST_THRESHOLD {
+            return ty.clone();
+        }
+        let kinds: Rc<[NestKind]> = match self.nest_intern.get(kinds.as_slice()) {
+            Some(existing) => existing.clone(),
+            None => {
+                let rc: Rc<[NestKind]> = Rc::from(kinds.into_boxed_slice());
+                self.nest_intern.insert(rc.clone(), rc.clone());
+                rc
+            }
+        };
+        Ty::Nest(kinds, 0, Rc::new(leaf))
+    }
+
     fn generalize(&mut self, name: &str) {
-        let sig = self
+        let mut sig = self
             .sigs
             .get(name)
             .expect("signatures exist for every function")
             .clone();
+        // Compress deep signature types before collecting
+        // quantified variables: the leaf variable is the same
+        // either way, and every later instantiation is O(1).
+        // The vars table itself is untouched, so other
+        // signatures in the group that still reference these
+        // variables resolve exactly as before.
+        let params: Vec<Ty> = sig.params.iter().map(|p| self.normalize_deep(p)).collect();
+        sig.params = params;
+        let ret = sig.ret.clone();
+        sig.ret = self.normalize_deep(&ret);
         let mut quantified: Vec<usize> = Vec::new();
         for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
             collect_unbound_vars(&self.vars, ty, &mut quantified);
@@ -738,13 +948,15 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let sig = self
+        let target = self
             .sigs
             .get_mut(name)
             .expect("signatures exist for every function");
-        sig.quantified = quantified;
-        sig.eq_vars = eq_vars;
-        sig.generalized = true;
+        target.params = sig.params;
+        target.ret = sig.ret;
+        target.quantified = quantified;
+        target.eq_vars = eq_vars;
+        target.generalized = true;
     }
 
     /// Check an expression, returning its HIR form and its type.
@@ -2115,6 +2327,8 @@ fn collect_unbound_vars(vars: &[Option<Ty>], ty: &Ty, out: &mut Vec<usize>) {
         },
         Ty::Array(elem) => collect_unbound_vars(vars, elem, out),
         Ty::Map(elem) => collect_unbound_vars(vars, elem, out),
+        // Only the leaf can hold a variable.
+        Ty::Nest(_, _, leaf) => collect_unbound_vars(vars, leaf, out),
         _ => {}
     }
 }

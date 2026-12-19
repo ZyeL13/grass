@@ -1,4 +1,4 @@
-# Grass v2.2.0 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.1 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -20,8 +20,9 @@ shapes and a HIGH remained one boundary deeper. The foundation audit
 (`OWNERSHIP-FOUNDATION.md`) concluded the invariant could not be
 maintained through local annotations, so v2.0.0 counts references
 instead: every array block is `[refcount][length][shape][elems...]`
-(shape is a bounded two-bit word: array/map kind + whether the
-children are counted references — exact at any nesting depth),
+(shape is a bounded word: 0..=3 for arrays/maps — kind +
+whether the children are counted references, exact at any
+nesting depth — and 4/5 for JSON branch/leaf nodes),
 retain/release are inserted at syntactic sites, kind proofs are
 per-binding (a `for` variable never poisons a later same-name
 declaration), and values whose type is not proven (polymorphic
@@ -133,7 +134,13 @@ byte N: ...`, exit 1); nesting is limited to 128 (clean error, no
 stack overflow on adversarial input); duplicate object keys are
 last-wins keeping the first position; `\u` escapes including
 surrogate pairs decode to UTF-8; a `\u0000` is rejected (Grass
-strings cannot hold NUL). Stringify is compact, preserves object
+strings cannot hold NUL); invalid UTF-8 in a string (overlong,
+truncated, surrogate-encoded, above U+10FFFF) is a clean parse
+error, so external input cannot smuggle invalid bytes through.
+Object parse, `json_get`/`json_has`, and result-string
+interning are hash-indexed (~linear average case, per-process
+randomized seed; v2.2.1 — before, a 100k-key object took
+21.8s to parse). Stringify is compact, preserves object
 insertion order, and escapes correctly. Wrong-kind access, a
 missing key, and an out-of-range index are clean runtime errors
 with exit 1, never a crash. JSON values are reference-counted
@@ -209,7 +216,7 @@ only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump;
 v2.2.0 adds the JSON value type the same way. What
-exists is tested (233 automated tests + the 567-program proof
+exists is tested (239 automated tests + the 567-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
 HTTP arc — parked behind the independent audit of v2.2.0
@@ -234,18 +241,36 @@ the stage, the recursion fallback segfaulting on small host
 stacks, and quadratic repeated use of deep types. v2.1.6
 fixes those three: interrupt kills the stage group and exits
 130/143 with the lock held until the stage dies, dedicated
-thread attempts shrink 64/16/4 MiB with an inline budget
+thread makes one 64 MiB attempt with an inline budget
 derived from the actual host stack limit, and type checking
 resolves only type heads. Phone v2.1.6 NOT VERIFIED — its gate went red 206/207 on a
 test-portability defect: the recursion-fallback test's
 `ulimit -v` prevents `exec` itself under bionic/Scudo, the same
-trap as v2.0.0; v2.2.0 probes first and skips loudly where the
-cap breaks exec, so the phone gate can go green. The v2.1.6
+trap as v2.0.0; v2.2.0 probes first and skips where the cap
+breaks exec, so the phone gate can go green (the skip turned
+out silent in both test.sh modes — see v2.2.1 below). The v2.1.6
 re-audit passed with warnings; its remaining MEDIUMs (test.sh
 env validation, verbose-mode gate parity, the fallback floor
 below ~48 KiB host stack, big-frame guard order, polymorphic
-deep-signature quadratic) stay deferred by the owner's choice —
-JSON first — and are listed in BUILD-REPORT §39).
+deep-signature quadratic) stayed deferred by the owner's
+choice — JSON first — and are listed in BUILD-REPORT §39.
+Phone v2.2.0 verified green 2026-12-19 (Rust 212, Go 21,
+harness 567/567 RSS; JSON runs on bionic) and its re-audit
+passed with warnings: that phone green was skip-void (the
+fallback test's probe-skip was silent in both test.sh modes,
+counted as passed), JSON object parse/intern/get were
+undocumented quadratics, and invalid UTF-8 passed the C
+parser. v2.2.1 fixes all of it plus the five deferred
+MEDIUMs: the fallback is forced portably with
+`GRASS_NO_DEDICATED_STACK=1` (assertions run on the phone,
+no skip; test.sh also fails the gate on any SKIP line or
+ignored test in either mode, and rejects `00`/overflow env
+values before any stage runs), JSON is hash-indexed and
+UTF-8-validating, the inline budget has no floor and the
+guard runs before slot zeroing (big frames and a huge
+`main` trip cleanly), and deep polymorphic signatures
+instantiate in O(1). Phone v2.2.1 NOT VERIFIED until
+test.sh runs green on the phone. Detail: BUILD-REPORT §40).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -347,8 +372,13 @@ Small frames recurse roughly 500,000 deep; functions with many
 locals trip the budget sooner. If the 64 MiB thread cannot be
 created the program runs inline
 under a budget derived from the actual host stack limit
-(half of RLIMIT_STACK, capped at 7.5 MiB), so a small host
-stack trips the guard cleanly instead of segfaulting. Division or
+(a quarter of RLIMIT_STACK, capped at 7.5 MiB), so a small host
+stack trips the guard cleanly instead of segfaulting —
+verified down to a 32 KiB host stack; below that the process
+may not start at all, which no in-program guard can report.
+`GRASS_NO_DEDICATED_STACK=1` forces the inline path (used by
+the test suite so the fallback assertions run on every
+platform, including Termux). Division or
 remainder by zero traps at runtime: the process dies by signal
 (SIGILL, exit 132, on ARM64 for both `/` and `%`; on x86_64 `/`
 is SIGILL/132 and `%` is SIGFPE/136), with no Grass-level message
@@ -361,8 +391,10 @@ arrays and maps are freed exactly when their last reference goes
 away, nested elements/values and map key copies included; the only
 ways memory is not reclaimed are process exit, a runtime trap
 (div-by-zero, out-of-bounds, missing key), out-of-memory itself,
-and the interned loop-key table (one copy per distinct iterated
-key, bounded by the program's string literals today). Type errors point at the exact line *and*
+and the intern tables (one copy per distinct iterated map
+key and per distinct string returned by `json_stringify` /
+`json_as_string`, bounded by distinct strings the program
+produces). JSON object hash indexes are freed with their node. Type errors point at the exact line *and*
 column; the message always names the variable or operator involved.
 
 ## Architecture
@@ -474,7 +506,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.0
+## What is deliberately NOT in v2.2.1
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -570,7 +602,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-233 automated tests (212 Rust + 21 Go) plus the 567-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+239 automated tests (218 Rust + 21 Go) plus the 567-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -638,7 +670,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.0; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.1; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

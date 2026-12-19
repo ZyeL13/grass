@@ -226,7 +226,7 @@ sebelum lock dilepas, exit 130/143, verbose stage ikut
 bounded, env invalid loud, Rust ignored fail-gated. Recursion
 fallback segfault kalau pthread_create gagal + stack host
 kecil (budget asumsi 8 MiB) → inline budget dari
-RLIMIT_STACK aktual (setengah limit, cap
+RLIMIT_STACK aktual (seperempat limit sejak v2.2.1, cap
 7,5 MiB), pesan ke stderr, pthread_join dicek. Repeated use
 tipe dalam kuadratik (full-clone resolve per statement) →
 head-only resolution O(1); 5000-chain + 5000 use ~13-20 dtk
@@ -237,13 +237,26 @@ head-only resolution O(1); 5000-chain + 5000 use ~13-20 dtk
 as_string/as_bool/is_null/stringify), angka integer i64 saja
 (fraksi/eksponen = parse error bersih), nesting limit 128,
 RC tree shape 4/5, runtime C embedded yang di-link hanya kalau
-dipakai. Sekalian fix portabilitas test recursion-fallback
-(probe-and-loud-skip di bionic) supaya gate HP bisa hijau;
-MEDIUM v2.1.6 lain tetap deferred (BUILD-REPORT §39).
-Detail: BUILD-REPORT §39.
+dipakai. Sekalian fix portabilitas test recursion-fallback supaya
+gate HP bisa hijau; MEDIUM v2.1.6 lain deferred saat itu
+(BUILD-REPORT §39). HP v2.2.0 hijau 2026-12-19 tapi
+green-but-skip-void (skip fallback senyap, kehitung passed);
+re-audit PASS WITH WARNINGS.
 
-**Yang belum:** re-audit independen atas v2.2.0; verifikasi HP
-v2.2.0; optimasi elisi
+**v2.2.1 — fix semua warnings:** A1 fallback dipaksa
+portabel (`GRASS_NO_DEDICATED_STACK=1`, tanpa skip; test.sh
+gagal kalau ada SKIP/ignored di mode apa pun, env `00`/
+overflow ditolak sebelum stage jalan), J1 JSON hash-index
+(parse/get/intern ~linear, seed acak per proses), F3 invalid
+UTF-8 ditolak parser, 5 MEDIUM deferred beres (env
+validation, verbose gate parity, fallback floor hilang +
+budget seperempat RLIMIT_STACK, guard sebelum zeroing +
+pre-call frame check, signature polimorfik dalam
+terkompresi `Ty::Nest` instantiate O(1)). Detail:
+BUILD-REPORT §40.
+
+**Yang belum:** re-audit independen atas v2.2.1; verifikasi HP
+v2.2.1; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; HTTP.
 

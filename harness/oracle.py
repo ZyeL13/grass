@@ -51,7 +51,8 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     by json_stringify/json_kind/json_get/json_at/json_len/json_has/
     json_as_int/json_as_string/json_as_bool/json_is_null. Numbers
     are 64-bit integers only (fraction/exponent/overflow are clean
-    parse errors with byte position), nesting limit 128, duplicate
+    parse errors with byte position), invalid UTF-8 in strings is
+    likewise rejected, nesting limit 128, duplicate
     object keys last-wins keeping first position, print(json) is
     the compact stringify form. Wrong-kind/missing-key/out-of-range
     print a grass: json ... message to stdout and exit 1.
@@ -700,6 +701,11 @@ class JsonParser:
             if ord(c) < 0x20:
                 self.pos -= 1
                 self.fail("control character in string")
+            if 0xD800 <= ord(c) <= 0xDFFF:
+                # A lone surrogate char is not valid UTF-8 text;
+                # mirror the C runtime's rejection (F3). Other
+                # invalid UTF-8 cannot occur in a Python str.
+                self.fail("invalid UTF-8 in string", self.pos - 1)
             if c != "\\":
                 out.append(c)
                 continue

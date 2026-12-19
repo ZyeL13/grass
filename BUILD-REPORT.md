@@ -2128,3 +2128,92 @@ expect banner v2.2.0, Rust 212 passed (recursion-fallback
 test passing or loud-skipping on bionic), Go 21 passed,
 harness 567/567 `rss`. Bionic `cc` compiling the embedded
 JSON runtime is confirmable only on the phone.
+
+## 40. Warnings fix round (v2.2.1, 2026-12-19)
+
+Context: v2.2.0 re-audit (target `61883b3`) PASS WITH
+WARNINGS, no HIGH; phone v2.2.0 green (Rust 212, Go 21,
+harness 567/567 RSS) but green-but-skip-void. Owner chose
+"fix semua warnings dulu, baru HTTP": A1 + J1 + F3 + the
+five deferred v2.1.6 MEDIUMs + cheap LOWs.
+
+A1 (silent skip-void): `GRASS_NO_DEDICATED_STACK` (any value
+except "" or "0") forces the inline fallback in the
+generated wrapper, portably — no `ulimit -v`, which prevents
+exec on bionic. The fallback tests use it and run their
+assertions on every platform; the probe-skip is deleted.
+test.sh runs cargo with `--show-output` and fails the gate
+on any `^SKIP` line or ignored test in quiet AND verbose
+(Rust stage always captured; verbose prints the full
+capture at stage end). "218 passed" can no longer hide a
+skip. Fallback-on-bionic is verified by the next phone run
+executing those assertions, not by a skip.
+
+J1 (JSON quadratics): seeded hash indexes (per-process
+urandom seed, FNV-1a + splitmix64 avalanche, open
+addressing, grow at 0.7 load). Objects with >=16 entries
+carry an index in the payload word (freed with the node by
+the release helper and by parse-error cleanup); smaller
+objects stay linear. Parse duplicate detection,
+`json_get`/`json_has`, and result-string interning are
+~linear average case: 100k-key parse + 20k last-key gets
+0.08-0.13s C harness (was 21.8s parse alone). Insertion
+order and duplicate last-wins/first-position unchanged.
+
+F3 (invalid UTF-8): the C parser validates string bytes as
+strict RFC 3629 UTF-8 (overlong, truncated, encoded
+surrogates, >U+10FFFF all rejected: `invalid UTF-8 in
+string` at the sequence-start byte, exit 1). Oracle mirrors
+(lone surrogate chars rejected, same message).
+
+Deferred five: (1) test.sh env validation rejects
+leading-zero (`00`, `08`) and overflow values by digit
+length before any stage runs or the lock is taken (bounds:
+timeout/heartbeat 1..86400, threads 1..64, exit 2 naming
+the variable); double-Ctrl-C during kill grace forces
+SIGKILL + reap instead of stranding the lock. (2) Verbose
+ignored/SKIP gate parity via the unified captured Rust
+stage. (3) Fallback floor removed; inline budget is a
+quarter of RLIMIT_STACK capped at 7.5 MiB — half still
+segfaulted at a 32 KiB host stack under dash exec
+(measured), quarter is clean at 32/28/24 KiB; below that
+the process may not start, stated in README. (4) Big-frame
+guard order: guard before slot zeroing, caller pre-checks
+the callee's estimated frame (slots*8 + 1024 slack), and
+wrapper/thread record the guard base and pre-check main's
+frame, so 40,000-local callee and 60,000-local main under
+inline fallback + `ulimit -s 512` exit 1 with the stderr
+diagnostic instead of segfaulting; normal dedicated-stack
+runs unchanged. (5) Polymorphic deep signatures compress
+to `Ty::Nest` (interned constructor sequence + leaf) at
+generalization (depth >= 16); instantiate/substitute/peel
+are O(1), unify compares sequences then leaves with exact
+depth-mismatch semantics. 5000-deep x 5000 calls compile
+~1.5s release (was ~12.9s).
+
+LOWs: leak-test ulimit chains `;` -> `&&` (no vacuous
+pass), stale 529 comment -> 567, README shrink-thread
+claim corrected (one 64 MiB attempt), shape-word and
+intern-table paragraphs updated for JSON, nesting-limit
+wording left as the oracle mirrors it.
+
+Tests first / fail-at-base: six `audit221_*` Rust tests
+written first, all proven FAILED at `61883b3` (0 passed,
+6 failed, debug run 142.96s): json linear (quadratic
+timeout bound), invalid UTF-8 (accepted), polymorphic
+deep signature (quadratic bound), forced-inline fallback
+(env ignored, thread path), big-frame guard (env ignored,
+printed 7), test.sh env/gate parity (division by zero
+mid-stage). The old `audit215_*` fallback test was
+converted to env forcing (no probe/skip).
+
+Counts: 239 tests (218 Rust + 21 Go), harness 567/567
+(462 enum + 12 negative + 56 corpus + 37 leak),
+leak-allowed 0, VA and forced RSS. Verification (VM):
+`./scripts/test.sh` green quiet exit 0 (Rust 218/0/0, Go
+21, harness 567/567 VA); forced-RSS harness 567/567;
+clippy `--all-targets -D warnings`, `cargo fmt --check`,
+`go vet`, `gofmt` clean; 14 examples exit 0, sieve exact
+(primes/15/328), `grassc 2.2.1`. Phone v2.2.1 NOT
+VERIFIED: expect banner v2.2.1, Rust 218, Go 21, harness
+567/567 `rss`, fallback assertions executing (no SKIP).

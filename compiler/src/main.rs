@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.0";
+const VERSION: &str = "2.2.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.0, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.1, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -2464,7 +2464,7 @@ mod tests {
         let input = write_source(&dir, "probe.grass", "fn main() { a := [7]; print(a[0]) }");
         let out = dir.join("probe");
         compile_file(&input, &out, false).expect("cap probe must compile");
-        let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
+        let script = format!("ulimit -v {cap_kb} && exec {}", out.display());
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script);
         let (probe_stdout, probe_code) =
@@ -2578,7 +2578,7 @@ mod tests {
         compile_file(&input, &out, false).expect("program must compile");
         let result = match cap_mode(cap_kb) {
             CapMode::Va => {
-                let script = format!("ulimit -v {cap_kb}; exec {}", out.display());
+                let script = format!("ulimit -v {cap_kb} && exec {}", out.display());
                 let mut cmd = Command::new("sh");
                 cmd.arg("-c").arg(script);
                 run_bounded_capture(
@@ -3952,45 +3952,23 @@ mod tests {
 
     #[test]
     fn audit215_recursion_fallback_small_stack_guarded() {
-        // At 37e9efb, pthread_create failure (forced here with a
-        // 64 MiB address-space cap) plus a small host main stack
-        // segfaulted (exit 139, no message): the inline fallback
-        // budget assumed an 8 MiB main stack. The fallback must
-        // bound itself by the actual host stack (or a smaller
-        // dedicated thread must succeed): deep recursion stops
-        // cleanly with exit 1 + stderr diagnostic, shallow
-        // recursion still runs exactly, never a signal.
+        // At 37e9efb, pthread_create failure plus a small host
+        // main stack segfaulted (exit 139, no message): the
+        // inline fallback budget assumed an 8 MiB main stack.
+        // The fallback bounds itself by the actual host stack:
+        // deep recursion stops cleanly with exit 1 + stderr
+        // diagnostic, shallow recursion still runs exactly,
+        // never a signal.
+        //
+        // Forcing (v2.2.1, audit A1): GRASS_NO_DEDICATED_STACK=1
+        // makes the wrapper run inline portably. The v2.2.0
+        // version forced pthread failure with `ulimit -v 65536`,
+        // which prevents exec itself on Termux/bionic, so the
+        // test probe-skipped there — and the skip was silent in
+        // both test.sh modes, counted as passed (phone gate
+        // green-but-skip-void, fallback-on-bionic UNVERIFIED).
+        // No probe, no skip now: the assertions run everywhere.
         let dir = test_dir("audit215-rec-fallback");
-        // Portability probe (v2.2.0): on Termux/bionic the
-        // 64 MiB address-space cap itself makes execve fail with
-        // ENOMEM (Scudo VA reservations), so the program never
-        // starts and the assertions below prove nothing — the
-        // v2.1.6 phone gate went red 206/207 on exactly this.
-        // Probe with a trivial program under the same caps: if
-        // it cannot even exec, skip LOUDLY (the fallback is then
-        // unverified on this platform, stated, not hidden). The
-        // `&&` chain also closes the vacuous-pass path: a failed
-        // ulimit no longer execs uncapped.
-        let probe_input = write_source(&dir, "probe.grass", "fn main() { print(7) }\n");
-        let probe_out = dir.join("probe");
-        compile_file(&probe_input, &probe_out, false).expect("probe must compile");
-        let mut probe_cmd = Command::new("sh");
-        probe_cmd
-            .arg("-c")
-            .arg("ulimit -v 65536 && ulimit -s 512 && exec \"$0\"")
-            .arg(&probe_out);
-        let (probe_stdout, probe_stderr, probe_code) = run_capture(probe_cmd, &dir, 60);
-        if probe_code != 0 || probe_stdout != "7\n" {
-            eprintln!(
-                "SKIP audit215_recursion_fallback_small_stack_guarded: \
-                 ulimit -v 65536 prevents exec on this platform \
-                 (probe exit {probe_code}, stdout {probe_stdout:?}, \
-                 stderr {probe_stderr:?}); recursion fallback is \
-                 UNVERIFIED here"
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
         let input = write_source(
             &dir,
             "prog.grass",
@@ -4000,10 +3978,9 @@ mod tests {
         compile_file(&input, &out, false).expect("program must compile");
         for stack_kb in [512, 1024] {
             let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg(format!(
-                    "ulimit -v 65536 && ulimit -s {stack_kb} && exec \"$0\""
-                ))
+            cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+                .arg("-c")
+                .arg(format!("ulimit -s {stack_kb} && exec \"$0\""))
                 .arg(&out);
             let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
             assert_eq!(
@@ -4015,7 +3992,7 @@ mod tests {
                 "ulimit -s {stack_kb}: clean diagnostic expected, got {stderr:?}"
             );
         }
-        // Shallow recursion under the same caps runs exactly.
+        // Shallow recursion under the same forcing runs exactly.
         let input = write_source(
             &dir,
             "shallow.grass",
@@ -4024,8 +4001,9 @@ mod tests {
         let out = dir.join("shallow");
         compile_file(&input, &out, false).expect("shallow program must compile");
         let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg("ulimit -v 65536 && ulimit -s 512 && exec \"$0\"")
+        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\"")
             .arg(&out);
         let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
         assert_eq!((stdout.as_str(), code), ("100\n", 0), "stderr: {stderr:?}");
@@ -4152,5 +4130,332 @@ mod tests {
                 "{name}: {diags:?}"
             );
         }
+    }
+
+    // ---- audit v2.2.0 PASS-WITH-WARNINGS residuals (v2.2.1):
+    // tests written first, proven failing at 61883b3 ----
+
+    #[test]
+    fn audit221_json_object_parse_get_linear() {
+        // J1: duplicate-key scan per parsed key made a 100k-key
+        // object parse in 21.8s at 61883b3 (100k array: 0.013s),
+        // and json_get linear-scanned per call. Parse + repeated
+        // last-key get must be ~linear: exact output, fast.
+        let mut json = String::from("{");
+        for i in 0..100_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\\\"k{i}\\\":{i}"));
+        }
+        json.push('}');
+        let src = format!(
+            "fn main() {{\n v := json_parse(\"{json}\")\n print(json_len(v))\n \
+             i := 0\n s := 0\n while i < 20000 {{\n  \
+             s = s + json_as_int(json_get(v, \"k99999\"))\n  i = i + 1\n }}\n \
+             print(s)\n print(json_has(v, \"k0\"))\n print(json_has(v, \"nope\"))\n}}\n"
+        );
+        let start = std::time::Instant::now();
+        let (stdout, code) = compile_and_run("audit221-json-linear", &src);
+        let elapsed = start.elapsed();
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("100000\n1999980000\ntrue\nfalse\n", 0)
+        );
+        assert!(
+            elapsed.as_secs() < 10,
+            "100k-key JSON parse+get took {elapsed:?} (quadratic regression?)"
+        );
+    }
+
+    #[test]
+    fn audit221_json_invalid_utf8_rejected() {
+        // F3: the C parser accepted invalid UTF-8 verbatim.
+        // Unreachable from Grass source today, inherited by any
+        // external-input path (HTTP). C-level probe, like the
+        // auditor's: each invalid sequence is a clean parse
+        // error, never accepted bytes.
+        let dir = test_dir("audit221-json-utf8");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/json_runtime.c");
+        for (name, bytes) in [
+            ("ff", "0xff"),
+            ("overlong", "0xc0,0x80"),
+            ("truncated", "0xe2,0x82"),
+            ("surrogate", "0xed,0xa0,0x80"),
+            ("too-large", "0xf4,0x90,0x80,0x80"),
+        ] {
+            let c_src = format!(
+                "#include \"{}\"\nint main(void) {{\n \
+                 char s[] = {{'\"', {}, '\"', 0}};\n \
+                 grass_json_parse(s);\n puts(\"accepted\");\n return 0;\n}}\n",
+                runtime.display(),
+                bytes
+            );
+            let c_path = write_source(&dir, &format!("{name}.c"), &c_src);
+            let out = dir.join(name);
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+            let mut cmd = Command::new(&cc);
+            cmd.arg(&c_path).arg("-o").arg(&out);
+            let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+            assert_eq!(code, 0, "{name}: cc failed: {stdout} {stderr}");
+            let (stdout, stderr, code) = run_capture(Command::new(&out), &dir, 60);
+            assert_eq!(code, 1, "{name}: stdout {stdout:?} stderr {stderr:?}");
+            assert!(
+                stdout.contains("invalid UTF-8"),
+                "{name}: clean UTF-8 error expected, got {stdout:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit221_polymorphic_deep_signature_compiles_fast() {
+        // Deferred M3 sibling: fn wrap(x) building a deep type
+        // from its parameter, called thousands of times,
+        // compiled quadratically at 61883b3 (5000-deep x 5000
+        // calls ~12.9s release) because substitute() rebuilt
+        // the nested type per call. Compile-only timing (the
+        // run allocates depth x calls heap nodes, which is
+        // not what this measures): 10000-deep x 5000 calls
+        // must compile fast. Correctness of the compressed
+        // signature at two element types is asserted below.
+        let mut src = String::from("fn wrap(x) {\n a0 := [x]\n");
+        for i in 1..10000 {
+            src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        }
+        src.push_str(" return a9999\n}\nfn main() {\n");
+        for i in 0..5000 {
+            src.push_str(&format!(" y{i} := wrap(1)\n"));
+        }
+        src.push_str(" print(len(y4999))\n}\n");
+        let dir = test_dir("audit221-poly-deep");
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        let start = std::time::Instant::now();
+        compile_file(&input, &out, false).expect("program must compile");
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            elapsed.as_secs() < 20,
+            "polymorphic deep-signature compile took {elapsed:?} (quadratic regression?)"
+        );
+        // Compressed signature still polymorphic + exact.
+        let mut src = String::from("fn wrap(x) {\n a0 := [x]\n");
+        for i in 1..20 {
+            src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        }
+        src.push_str(
+            " return a19\n}\nfn main() {\n a := wrap(1)\n b := wrap(\"s\")\n \
+             print(len(a))\n print(len(b))\n}\n",
+        );
+        let (stdout, code) = compile_and_run("audit221-poly-small", &src);
+        assert_eq!((stdout.as_str(), code), ("1\n1\n", 0));
+    }
+
+    #[test]
+    fn audit221_recursion_fallback_forced_inline_no_skip() {
+        // A1 + fallback floor: GRASS_NO_DEDICATED_STACK=1 forces
+        // the inline fallback portably (no ulimit -v, which
+        // prevents exec on bionic and made the old test skip
+        // silently, counted as passed). The assertions run on
+        // every platform, including the phone. Deep recursion
+        // under a small host stack stops cleanly (exit 1 +
+        // stderr), never a signal, down to a 32 KiB stack;
+        // shallow recursion still runs exactly.
+        let dir = test_dir("audit221-rec-forced");
+        let input = write_source(
+            &dir,
+            "prog.grass",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(100000)) }\n",
+        );
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        for stack_kb in [512, 64, 32] {
+            let mut cmd = Command::new("sh");
+            cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+                .arg("-c")
+                .arg(format!("ulimit -s {stack_kb} && exec \"$0\""))
+                .arg(&out);
+            let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+            assert_eq!(
+                code, 1,
+                "ulimit -s {stack_kb}: stdout {stdout:?} stderr {stderr:?}"
+            );
+            assert!(
+                stderr.contains("recursion too deep"),
+                "ulimit -s {stack_kb}: clean diagnostic expected, got {stderr:?}"
+            );
+        }
+        let input = write_source(
+            &dir,
+            "shallow.grass",
+            "fn f(n) { if n == 0 { return 0 } return f(n - 1) + 1 }\nfn main() { print(f(100)) }\n",
+        );
+        let out = dir.join("shallow");
+        compile_file(&input, &out, false).expect("shallow program must compile");
+        let mut cmd = Command::new("sh");
+        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\"")
+            .arg(&out);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!((stdout.as_str(), code), ("100\n", 0), "stderr: {stderr:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit221_big_frame_guard_before_zeroing() {
+        // Deferred big-frame: slot zeroing preceded the stack
+        // guard, so a 40,000-local callee under the inline
+        // fallback segfaulted before the guard could trip.
+        // Guard first: clean exit 1 + stderr. A 60,000-local
+        // main is guarded too. Normal dedicated-stack runs of
+        // the same programs still work exactly.
+        let dir = test_dir("audit221-big-frame");
+        let mut src = String::from("fn big(n) {\n");
+        for i in 0..40_000 {
+            src.push_str(&format!(" x{i} := n\n"));
+        }
+        src.push_str(" return x39999\n}\nfn main() { print(big(7)) }\n");
+        let input = write_source(&dir, "big.grass", &src);
+        let out = dir.join("big");
+        compile_file(&input, &out, false).expect("big program must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!((stdout.as_str(), code), ("7\n", 0));
+        let mut cmd = Command::new("sh");
+        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\"")
+            .arg(&out);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!(code, 1, "stdout {stdout:?} stderr {stderr:?}");
+        assert!(
+            stderr.contains("recursion too deep"),
+            "clean diagnostic expected, got {stderr:?}"
+        );
+        let mut src = String::from("fn f(n) => n + 1\nfn main() {\n");
+        for i in 0..60_000 {
+            src.push_str(&format!(" x{i} := f({i})\n"));
+        }
+        src.push_str(" print(x59999)\n}\n");
+        let input = write_source(&dir, "bigmain.grass", &src);
+        let out = dir.join("bigmain");
+        compile_file(&input, &out, false).expect("big main must compile");
+        let mut cmd = Command::new("sh");
+        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\"")
+            .arg(&out);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!(code, 1, "stdout {stdout:?} stderr {stderr:?}");
+        assert!(
+            stderr.contains("recursion too deep"),
+            "clean diagnostic expected, got {stderr:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit221_test_sh_env_and_gate_parity() {
+        // Deferred test.sh MEDIUMs + A1 gate side, with stub
+        // cargo/go/python3: (a) GRASS_TEST_HEARTBEAT=00 and a
+        // huge stage timeout are rejected BEFORE any stage runs
+        // (at 61883b3, 00 divided by zero mid-stage, removed
+        // the lock and orphaned the stage); (b) verbose mode
+        // fails on ignored Rust tests like quiet does (at
+        // 61883b3 verbose exited 0); (c) a SKIP line from a
+        // passing Rust test fails the quiet gate visibly (at
+        // 61883b3 it was captured and hidden, counted passed).
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("audit221-test-sh");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("create stub bin");
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, body).expect("write stub");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+            p
+        };
+        write_stub(
+            "cargo",
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"$STUB_MARKER\"\n\
+             if [ \"$1\" = test ]; then\n\
+             echo \"test result: ok. 1 passed; 0 failed; ${STUB_IGNORED:-0} ignored; 0 measured; 0 filtered out\"\n\
+             if [ -n \"${STUB_SKIP:-}\" ]; then echo \"SKIP fake_skip: reason\"; fi\n\
+             fi\n\
+             exit 0\n",
+        );
+        write_stub("go", "#!/bin/sh\necho '--- PASS: TestStub'\nexit 0\n");
+        write_stub(
+            "python3",
+            "#!/bin/sh\necho 'programs: 1  pass: 1'\nexit 0\n",
+        );
+        let grassc = write_stub(
+            "grassc",
+            &format!("#!/bin/sh\necho 'grassc {VERSION}'\nexit 0\n"),
+        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .to_path_buf();
+        let marker = dir.join("marker");
+        let run = |extra_env: &[(&str, &str)], args: &[&str]| {
+            let _ = std::fs::remove_file(&marker);
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut cmd = Command::new("sh");
+            cmd.arg("scripts/test.sh")
+                .args(args)
+                .current_dir(&repo)
+                .env("PATH", path)
+                .env("STUB_MARKER", &marker)
+                .env("GRASS_TEST_NO_LOCK", "1")
+                .env("GRASS_GRASSC", &grassc);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            run_capture(cmd, &dir, 60)
+        };
+        // (a) invalid env: rejected before any stage runs.
+        for (k, v) in [
+            ("GRASS_TEST_HEARTBEAT", "00"),
+            ("GRASS_TEST_STAGE_TIMEOUT", "00"),
+            ("GRASS_TEST_STAGE_TIMEOUT", "999999999999999999999"),
+            ("GRASS_TEST_THREADS", "000"),
+        ] {
+            let (stdout, stderr, code) = run(&[(k, v)], &[]);
+            assert_eq!(code, 2, "{k}={v}: stdout {stdout:?} stderr {stderr:?}");
+            assert!(
+                stderr.contains(k),
+                "{k}={v}: error must name the variable, got {stderr:?}"
+            );
+            assert!(!marker.exists(), "{k}={v}: no stage may run on invalid env");
+        }
+        // (b) verbose ignored-tests gate parity.
+        let (stdout, stderr, code) = run(&[("STUB_IGNORED", "3")], &["--verbose"]);
+        assert_ne!(
+            code, 0,
+            "verbose ignored tests must fail: stdout {stdout:?} stderr {stderr:?}"
+        );
+        assert!(
+            stdout.contains("3 ignored") || stderr.contains("ignored"),
+            "verbose failure must show the ignored count: {stdout:?} {stderr:?}"
+        );
+        // (c) quiet SKIP visibility.
+        let (stdout, stderr, code) = run(&[("STUB_SKIP", "1")], &[]);
+        assert_ne!(
+            code, 0,
+            "quiet SKIP must fail the gate: stdout {stdout:?} stderr {stderr:?}"
+        );
+        assert!(
+            stdout.contains("SKIP fake_skip") || stderr.contains("SKIP fake_skip"),
+            "SKIP line must be visible: {stdout:?} {stderr:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

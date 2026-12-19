@@ -71,6 +71,9 @@ struct Emitter {
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
     stack_overflow_ref: Option<FuncRef>,
+    /// Estimated frame size per user function (slots * 8 +
+    /// slack), for the pre-call stack check in CallStore.
+    frame_estimates: HashMap<String, i64>,
     strings: HashMap<String, DataId>,
     pointer_ty: Type,
     loops: Vec<(Block, Block)>,
@@ -310,54 +313,94 @@ impl Emitter {
     }
 
     fn create_slots(&mut self, builder: &mut FunctionBuilder, count: usize) {
-        let zero = builder.ins().iconst(types::I64, 0);
+        // Creation only, no stores: the stack guard runs before
+        // zero_slots so a frame larger than the remaining stack
+        // trips the guard instead of faulting on the first
+        // zeroing store into unmapped stack (audit221
+        // big-frame). stack_addr does not touch memory.
         for _ in 0..count {
             let stack_slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 8,
                 0,
             ));
-            builder.ins().stack_store(types::I64, zero, stack_slot, 0);
             self.slots.push(stack_slot);
         }
     }
 
-    /// Recursion guard (audit v2.1.2 residual): unbounded
-    /// recursion segfaulted with no diagnostic. `main` records
-    /// its frame address in `grass.stack_base`; every other
-    /// function entry compares its own frame address against a
-    /// stack budget below that base and stops cleanly (message +
-    /// exit 1) instead of running off the stack. A byte budget,
-    /// not a call-depth count, so functions with many locals
-    /// (large frames) trip it sooner and small frames may
-    /// recurse deeper. The budget leaves headroom under a
-    /// the thread stack for libc calls made at the deepest
-    /// point. `main` runs on a dedicated-stack thread (see
-    /// the wrapper below) so the limit
-    /// does not depend on the host main-thread stack (8 MiB
-    /// typical, smaller on some Android setups); if no thread
-    /// can be created the program runs inline with a budget
-    /// derived from the actual host stack limit.
+    fn zero_slots(&mut self, builder: &mut FunctionBuilder) {
+        let zero = builder.ins().iconst(types::I64, 0);
+        for slot in &self.slots {
+            builder.ins().stack_store(types::I64, zero, *slot, 0);
+        }
+    }
+
+    /// Lowest explicit-slot address in this frame. Slot layout
+    /// order is target-dependent (slot 0 is the frame bottom on
+    /// x86_64; do not assume it elsewhere), so take the min of
+    /// the first and last slot addresses — the explicit slots
+    /// form one contiguous region, so its extremes are the
+    /// first/last created. Spill/outgoing areas may sit a few
+    /// words below this; the budget headroom covers that.
+    fn frame_bottom(&mut self, builder: &mut FunctionBuilder) -> Value {
+        let first = builder.ins().stack_addr(self.pointer_ty, self.slots[0], 0);
+        if self.slots.len() == 1 {
+            return first;
+        }
+        let last_slot = *self.slots.last().expect("slots created");
+        let last = builder.ins().stack_addr(self.pointer_ty, last_slot, 0);
+        let first_lower = builder.ins().icmp(IntCC::SignedLessThan, first, last);
+        builder.ins().select(first_lower, first, last)
+    }
+
+    /// Recursion guard (audit v2.1.2 residual, audit221
+    /// big-frame): unbounded recursion segfaulted with no
+    /// diagnostic. The wrapper (inline fallback) or the
+    /// dedicated-stack thread function records its own frame
+    /// address in `grass.stack_base` before calling grass.main,
+    /// so main's frame counts against the budget too; every
+    /// function entry — main included — compares its frame
+    /// bottom against the stack budget below that base and
+    /// stops cleanly (message + exit 1) instead of running off
+    /// the stack. A byte budget, not a call-depth count, so
+    /// functions with many locals (large frames) trip it sooner
+    /// and small frames may recurse deeper. The budget leaves
+    /// headroom under the thread/host stack for libc calls made
+    /// at the deepest point. `main` runs on a dedicated-stack
+    /// thread (see the wrapper below) so the limit does not
+    /// depend on the host main-thread stack (8 MiB typical,
+    /// smaller on some Android setups); if no thread can be
+    /// created — or GRASS_NO_DEDICATED_STACK forces it — the
+    /// program runs inline with a budget derived from the
+    /// actual host stack limit.
+    ///
+    /// `extra` is the estimated frame size of a callee about to
+    /// be called (0 at function entry): the check trips when
+    /// used + extra exceeds the budget. The pre-call form is
+    /// what keeps the overflow transfer safe: return_call is
+    /// unavailable here (Cranelift only allows it under
+    /// CallConv::Tail, not SystemV/AAPCS), and a plain call
+    /// pushes a return address at SP-8, which faults past the
+    /// growable stack when a single frame jumps far beyond the
+    /// budget. Checking in the caller, whose frame is mapped,
+    /// means the entry guard only ever trips by the estimate's
+    /// small undercount, with ample stack left for the helper.
     fn emit_stack_guard(
         &mut self,
         builder: &mut FunctionBuilder,
         module: &mut ObjectModule,
-        is_main: bool,
+        extra: i64,
     ) {
         let Some(base_id) = self.stack_base else {
             return;
         };
         let local = module.declare_data_in_func(base_id, builder.func);
         let base_ptr = builder.ins().symbol_value(self.pointer_ty, local);
-        let sp = builder.ins().stack_addr(self.pointer_ty, self.slots[0], 0);
-        if is_main {
-            builder.ins().store(MemFlagsData::new(), sp, base_ptr, 0);
-            return;
-        }
         let base = builder
             .ins()
             .load(types::I64, MemFlagsData::new(), base_ptr, 0);
-        let used = builder.ins().isub(base, sp);
+        let bottom = self.frame_bottom(builder);
+        let used = builder.ins().isub(base, bottom);
         let budget_local = module.declare_data_in_func(
             self.stack_budget.expect("stack budget declared"),
             builder.func,
@@ -366,7 +409,10 @@ impl Emitter {
         let budget = builder
             .ins()
             .load(types::I64, MemFlagsData::new(), budget_ptr, 0);
-        let over = builder.ins().icmp(IntCC::SignedGreaterThan, used, budget);
+        let threshold = builder.ins().iadd_imm_s(budget, -extra);
+        let over = builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, used, threshold);
         let over_block = builder.create_block();
         let ok_block = builder.create_block();
         builder.ins().brif(over, over_block, &[], ok_block, &[]);
@@ -640,6 +686,14 @@ impl Emitter {
                     name,
                     args,
                 } => {
+                    // Pre-call stack check with the callee's
+                    // estimated frame (plus stack-passed args):
+                    // trips in this mapped frame instead of in a
+                    // callee whose frame may extend past the
+                    // growable stack. See emit_stack_guard.
+                    let est = self.frame_estimates.get(name).copied().unwrap_or(0)
+                        + (args.len() as i64) * 8;
+                    self.emit_stack_guard(builder, module, est);
                     let func_ref = self.funcs[name];
                     let arg_vals: Vec<Value> = args
                         .iter()
@@ -1305,6 +1359,17 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
     max
 }
 
+/// Estimated stack-frame size of a user function, for the
+/// pre-call stack check: explicit slots plus slack for the
+/// return address, saved frame pointer/registers, alignment,
+/// spill and outgoing-argument areas. Deliberately an
+/// overestimate — tripping a few hundred bytes early is
+/// harmless, underestimating a huge frame is the segfault
+/// this check exists to prevent.
+fn frame_estimate(func: &crate::ir::IrFunction) -> i64 {
+    (slot_count(func).max(1) as i64) * 8 + 1024
+}
+
 /// Lower the IR module to a Cranelift object file at `obj_path`.
 pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     let isa = host_isa()?;
@@ -1447,7 +1512,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         None
     };
     // Recursion guard: grass.stack_overflow() prints and exits;
-    // grass.stack_base holds main's frame address.
+    // grass.stack_base holds the wrapper/thread frame address
+    // recorded before grass.main runs (main's frame included).
     let stack_overflow_id = if has_calls {
         Some(
             module
@@ -1747,6 +1813,18 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         (None, None, None)
     };
+    // GRASS_NO_DEDICATED_STACK forces the inline fallback
+    // (see the wrapper definition for the exact semantics).
+    let getenv_id = if has_calls {
+        Some(declare_libc(
+            &mut module,
+            "getenv",
+            &[pointer_ty],
+            &[pointer_ty],
+        )?)
+    } else {
+        None
+    };
 
     if needs.fmt_int {
         string_set.insert("%lld\n".to_string());
@@ -1772,6 +1850,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         string_set.insert("grass: key not found: \"%s\"\n".to_string());
     }
     if has_calls {
+        string_set.insert("GRASS_NO_DEDICATED_STACK".to_string());
         // fputs to stderr: the message carries its own newline.
         string_set.insert(
             "grass: recursion too deep (stack budget exceeded; split the recursion or use a loop)\n"
@@ -1975,8 +2054,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().call(free_ref, &[ptr]);
             builder.ins().jump(done, &[]);
             // JSON node: leaf string payload freed; branch children
-            // released (object keys freed first), then the node.
-            // Layout: [rc][len][shape][kind][payload][children...]
+            // released (object keys freed first), branch payload
+            // freed (object hash index, or 0 for arrays), then the
+            // node. Leaf int/bool/null payloads are values, never
+            // freed. Layout: [rc][len][shape][kind][payload]
+            // [children...]
             builder.switch_to_block(json_block);
             builder.seal_block(json_block);
             let jkind = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 24);
@@ -2050,6 +2132,15 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(jbody);
             builder.switch_to_block(jfree_block);
             builder.seal_block(jfree_block);
+            // Branch payload is heap-owned (object hash index;
+            // 0 for arrays, free(NULL) is a no-op). Gate on
+            // shape: leaf int/bool/null nodes also reach here
+            // and their payload is a plain value.
+            let jpayload = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 32);
+            let jzero = builder.ins().iconst(types::I64, 0);
+            let j_is_branch = builder.ins().icmp_imm_s(IntCC::Equal, shape, 4);
+            let jto_free = builder.ins().select(j_is_branch, jpayload, jzero);
+            builder.ins().call(free_ref, &[jto_free]);
             builder.ins().call(free_ref, &[ptr]);
             builder.ins().jump(done, &[]);
             // Map: free every key copy, release counted values,
@@ -2771,6 +2862,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 stack_budget: stack_budget_id,
                 stack_overflow_ref: stack_overflow_id
                     .map(|id| module.declare_func_in_func(id, builder.func)),
+                frame_estimates: ir
+                    .functions
+                    .iter()
+                    .map(|f| (f.name.clone(), frame_estimate(f)))
+                    .collect(),
                 strings: defined.clone(),
                 pointer_ty,
                 loops: Vec::new(),
@@ -2781,7 +2877,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(entry);
             let args = builder.block_params(entry).to_vec();
             emitter.create_slots(&mut builder, slot_count(ir_func).max(1));
-            emitter.emit_stack_guard(&mut builder, &mut module, ir_func.name == "main");
+            // Guard before zeroing: zeroing a frame larger than
+            // the remaining stack faults before the guard could
+            // trip (audit221 big-frame). Main is guarded too;
+            // the base was recorded by the wrapper/thread.
+            emitter.emit_stack_guard(&mut builder, &mut module, 0);
+            emitter.zero_slots(&mut builder);
             let mut arg_i = 0;
             for p in &ir_func.params {
                 emitter.store_slot(&mut builder, p.slot, args[arg_i]);
@@ -2825,11 +2926,21 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // 2M-iteration leak shapes crawl (4 suite timeouts). If
     // the pthread attempt fails, main runs inline with a
     // budget derived from the actual host stack limit
-    // (getrlimit RLIMIT_STACK: half the limit, capped at
-    // 7.5 MiB, floored at 32 KiB) instead of the assumed-8-MiB
-    // budget that segfaulted on small host stacks (audit
-    // v2.1.5 residual). Exit code is preserved; a failed
-    // pthread_join is a loud stderr error, never ignored.
+    // (getrlimit RLIMIT_STACK: a quarter of the limit, capped at
+    // 7.5 MiB, no floor) instead of the assumed-8-MiB budget
+    // that segfaulted on small host stacks (audit v2.1.5
+    // residual; the old 32 KiB floor segfaulted the same way
+    // below a 64 KiB host stack — audit221). Setting
+    // GRASS_NO_DEDICATED_STACK to any value except "" or "0"
+    // skips the pthread attempt and forces the inline path:
+    // a portable way to exercise the fallback (ulimit -v
+    // prevents exec on bionic, so tests cannot force it that
+    // way on the phone). Whichever path runs grass.main
+    // first records its frame address in grass.stack_base
+    // and pre-checks main's estimated frame against the
+    // budget, so main itself is guarded. Exit code is
+    // preserved; a failed pthread_join is a loud stderr
+    // error, never ignored.
     if let (
         Some(wrapper_id),
         Some(thread_id),
@@ -2845,6 +2956,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         )),
     ) = (main_wrapper_id, main_thread_id, pthread_ids)
     {
+        let main_frame_est = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .map(frame_estimate)
+            .unwrap_or(0);
         let mut thread_sig = Signature::new(call_conv);
         thread_sig.params.push(AbiParam::new(pointer_ty));
         thread_sig.returns.push(AbiParam::new(pointer_ty));
@@ -2853,10 +2970,50 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let main_ref = module.declare_func_in_func(func_ids["main"], builder.func);
+            let overflow_ref = module.declare_func_in_func(
+                stack_overflow_id.expect("stack helper declared"),
+                builder.func,
+            );
+            let base_local = module
+                .declare_data_in_func(stack_base_id.expect("stack base declared"), builder.func);
+            let budget_local = module.declare_data_in_func(
+                stack_budget_id.expect("stack budget declared"),
+                builder.func,
+            );
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
             builder.seal_block(entry);
+            // Record this frame as the guard base (main's frame
+            // counts against the budget) and pre-check main's
+            // estimated frame: a main larger than the budget
+            // trips here, on the mapped thread stack, instead
+            // of faulting inside its own frame.
+            let base_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                0,
+            ));
+            let base_addr = builder.ins().stack_addr(pointer_ty, base_slot, 0);
+            let base_ptr = builder.ins().symbol_value(pointer_ty, base_local);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), base_addr, base_ptr, 0);
+            let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);
+            let budget = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), budget_ptr, 0);
+            let est = builder.ins().iconst(types::I64, main_frame_est);
+            let over = builder.ins().icmp(IntCC::SignedGreaterThan, est, budget);
+            let over_block = builder.create_block();
+            let ok_block = builder.create_block();
+            builder.ins().brif(over, over_block, &[], ok_block, &[]);
+            builder.switch_to_block(over_block);
+            builder.seal_block(over_block);
+            builder.ins().call(overflow_ref, &[]);
+            builder.ins().jump(ok_block, &[]);
+            builder.switch_to_block(ok_block);
+            builder.seal_block(ok_block);
             let call = builder.ins().call(main_ref, &[]);
             let code = builder.inst_results(call)[0];
             let code64 = builder.ins().sextend(types::I64, code);
@@ -2889,6 +3046,16 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 stack_budget_id.expect("stack budget declared"),
                 builder.func,
             );
+            let base_local = module
+                .declare_data_in_func(stack_base_id.expect("stack base declared"), builder.func);
+            let getenv_ref = module.declare_func_in_func(
+                getenv_id.expect("getenv declared when has_calls"),
+                builder.func,
+            );
+            let overflow_ref = module.declare_func_in_func(
+                stack_overflow_id.expect("stack helper declared"),
+                builder.func,
+            );
             let entry = builder.create_block();
             builder.switch_to_block(entry);
             builder.seal_block(entry);
@@ -2919,12 +3086,59 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 16,
                 4,
             ));
+            // Guard base for the inline path: this slot's
+            // address is recorded in grass.stack_base before
+            // grass.main runs inline.
+            let base_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                0,
+            ));
             let attr_ptr = builder.ins().stack_addr(pointer_ty, attr_slot, 0);
             let tid_ptr = builder.ins().stack_addr(pointer_ty, tid_slot, 0);
             let retval_ptr = builder.ins().stack_addr(pointer_ty, retval_slot, 0);
             let inline_block = builder.create_block();
             let inline_destroy_block = builder.create_block();
             let join_block = builder.create_block();
+            // GRASS_NO_DEDICATED_STACK: set to any value except
+            // "" or "0" forces the inline fallback, skipping
+            // the pthread attempt entirely (portable fallback
+            // forcing for tests; see the header comment above).
+            let env_name_id = defined["GRASS_NO_DEDICATED_STACK"];
+            let env_name_local = module.declare_data_in_func(env_name_id, builder.func);
+            let env_name_ptr = builder.ins().symbol_value(pointer_ty, env_name_local);
+            let call = builder.ins().call(getenv_ref, &[env_name_ptr]);
+            let env_value = builder.inst_results(call)[0];
+            let env_null = builder.ins().icmp_imm_s(IntCC::Equal, env_value, 0);
+            let attr_block = builder.create_block();
+            let env_check_block = builder.create_block();
+            builder
+                .ins()
+                .brif(env_null, attr_block, &[], env_check_block, &[]);
+            builder.switch_to_block(env_check_block);
+            builder.seal_block(env_check_block);
+            let byte0 = builder
+                .ins()
+                .load(types::I8, MemFlagsData::new(), env_value, 0);
+            let empty = builder.ins().icmp_imm_s(IntCC::Equal, byte0, 0);
+            let env_check2_block = builder.create_block();
+            builder
+                .ins()
+                .brif(empty, attr_block, &[], env_check2_block, &[]);
+            builder.switch_to_block(env_check2_block);
+            builder.seal_block(env_check2_block);
+            // byte0 is not NUL here, so byte1 is in bounds.
+            let byte1 = builder
+                .ins()
+                .load(types::I8, MemFlagsData::new(), env_value, 1);
+            let is_zero_digit = builder.ins().icmp_imm_s(IntCC::Equal, byte0, '0' as i64);
+            let second_nul = builder.ins().icmp_imm_s(IntCC::Equal, byte1, 0);
+            let is_off_value = builder.ins().band(is_zero_digit, second_nul);
+            builder
+                .ins()
+                .brif(is_off_value, attr_block, &[], inline_block, &[]);
+            builder.switch_to_block(attr_block);
+            builder.seal_block(attr_block);
             let call = builder.ins().call(attr_init_ref, &[attr_ptr]);
             let rc = builder.inst_results(call)[0];
             let bad = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
@@ -3015,12 +3229,19 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(inline_block);
             // Inline fallback: budget from the actual host stack
             // limit. RLIMIT_STACK is 3 on Linux and Android/
-            // bionic (Grass's targets). Half the limit leaves
-            // the other half for the frames already above
-            // grass.main plus libc calls at the deepest point;
-            // capped at the old 7.5 MiB, floored at 32 KiB so
-            // shallow programs still run. RLIM_INFINITY (-1) or
-            // a getrlimit failure keeps the 7.5 MiB cap: an
+            // bionic (Grass's targets). A quarter of the limit:
+            // the rest is headroom for libc startup + argv/env
+            // above the guard base and for the overflow helper
+            // below the trip point — at half, a 32 KiB host
+            // stack (dash exec) still segfaulted in the helper
+            // (audit221, measured);
+            // capped at the old 7.5 MiB. No floor: the old
+            // 32 KiB floor let recursion run past a smaller
+            // host stack and segfault (audit221) — a tiny host
+            // stack now yields a tiny budget and a clean
+            // recursion-too-deep exit instead. RLIM_INFINITY
+            // (-1, huge as unsigned, so the cap wins) or a
+            // getrlimit failure keeps the 7.5 MiB cap: an
             // unbounded stack cannot be outrun by 7.5 MiB of
             // guarded recursion, and getrlimit does not fail on
             // Linux/bionic for a valid resource.
@@ -3031,19 +3252,35 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let cur = builder
                 .ins()
                 .stack_load(types::I64, types::I64, rlimit_slot, 0);
-            let half = builder.ins().ushr_imm_u(cur, 1);
+            let quarter = builder.ins().ushr_imm_u(cur, 2);
             let cap = builder.ins().iconst(types::I64, 15 * 1024 * 1024 / 2);
-            let over_cap = builder.ins().icmp(IntCC::UnsignedGreaterThan, half, cap);
-            let capped = builder.ins().select(over_cap, cap, half);
-            let floor = builder.ins().iconst(types::I64, 32 * 1024);
-            let under_floor = builder.ins().icmp(IntCC::UnsignedLessThan, capped, floor);
-            let floored = builder.ins().select(under_floor, floor, capped);
+            let over_cap = builder.ins().icmp(IntCC::UnsignedGreaterThan, quarter, cap);
+            let capped = builder.ins().select(over_cap, cap, quarter);
             let failed = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-            let budget = builder.ins().select(failed, cap, floored);
+            let budget = builder.ins().select(failed, cap, capped);
             let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);
             builder
                 .ins()
                 .store(MemFlagsData::new(), budget, budget_ptr, 0);
+            // Record this frame as the guard base (main's frame
+            // counts against the budget) and pre-check main's
+            // estimated frame, as in the thread function.
+            let base_addr = builder.ins().stack_addr(pointer_ty, base_slot, 0);
+            let base_ptr = builder.ins().symbol_value(pointer_ty, base_local);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), base_addr, base_ptr, 0);
+            let est = builder.ins().iconst(types::I64, main_frame_est);
+            let over = builder.ins().icmp(IntCC::SignedGreaterThan, est, budget);
+            let over_block = builder.create_block();
+            let ok_block = builder.create_block();
+            builder.ins().brif(over, over_block, &[], ok_block, &[]);
+            builder.switch_to_block(over_block);
+            builder.seal_block(over_block);
+            builder.ins().call(overflow_ref, &[]);
+            builder.ins().jump(ok_block, &[]);
+            builder.switch_to_block(ok_block);
+            builder.seal_block(ok_block);
             let call = builder.ins().call(main_ref, &[]);
             let code = builder.inst_results(call)[0];
             builder.ins().return_(&[code]);

@@ -773,3 +773,32 @@ integers only: fractions/exponents and out-of-range integers
 are clean parse errors. Harness: 567 programs (462 enum incl.
 24 JSON + 12 negative + 56 corpus + 37 leak incl. 6 JSON),
 leak-allowed 0. Detail: BUILD-REPORT §39.
+
+## 12. Warnings fix round (v2.2.1, 2026-12-19)
+
+The v2.2.0 re-audit passed with warnings: phone gate
+green-but-skip-void (A1: the recursion-fallback test
+probe-skipped silently on bionic, counted as passed), JSON
+object parse/intern/get quadratics (J1), invalid UTF-8
+accepted by the C parser (F3), and the five deferred v2.1.6
+MEDIUMs. The owner chose fixing all of them before HTTP.
+Mechanisms: the inline fallback is forced portably with
+`GRASS_NO_DEDICATED_STACK=1` so its assertions run on the
+phone (no probe, no skip; test.sh fails the gate on any
+SKIP line or ignored test in quiet and verbose, and rejects
+`00`/overflow env values before any stage runs); JSON
+objects carry a seeded hash index in the payload word
+(freed with the node by the release helper; small objects
+stay linear), the intern table is hashed, and the parser
+rejects invalid UTF-8 cleanly; the inline budget is a
+quarter of RLIMIT_STACK with no floor (half still segfaulted
+at a 32 KiB host stack under dash exec, measured), the
+guard runs before slot zeroing, callers pre-check the
+callee's estimated frame, and the wrapper/thread pre-checks
+main's frame, so big frames trip cleanly instead of
+faulting; deep polymorphic signatures compress to
+`Ty::Nest` at generalization, making instantiation O(1).
+Tests-first (`audit221_*` proven failing at `61883b3`),
+harness 567/567 unchanged. Detail: BUILD-REPORT §40.
+Re-audit and phone verification pending; HTTP next after
+that audit.

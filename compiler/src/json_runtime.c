@@ -10,9 +10,20 @@
  *   word 2: shape (5 = leaf, 4 = branch)
  *   word 3: kind (0 null, 1 bool, 2 int, 3 string, 4 array,
  *           5 object)
- *   word 4: payload (int/bool value, or owned string copy)
+ *   word 4: payload (int/bool value, owned string copy, or for
+ *            objects a heap hash index over the keys, NULL for
+ *            small objects; arrays keep 0)
  *   word 5+: array child node pointers, or object [key][child]
  *            pairs in insertion order (keys are owned copies)
+ *
+ * Object key lookup (duplicate detection at parse time,
+ * json_get/json_has) and string interning use open-addressing
+ * hash tables with a per-process randomized seed, so externally
+ * supplied keys cannot trivially flood one bucket and degrade
+ * lookups back to quadratic. The release helper frees a branch
+ * node's payload, which releases the object index; parse-error
+ * cleanup (free_tree) frees it too. Strings in the input must
+ * be valid UTF-8; invalid sequences are a clean parse error.
  *
  * Ownership: json_parse returns a fresh tree (every node rc=1).
  * json_get/json_at retain the child before returning it, so the
@@ -35,6 +46,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 typedef int64_t word;
 
@@ -79,25 +92,177 @@ static const char *kind_name(word kind) {
     }
 }
 
-/* ---- interned result strings (never freed; see header) ---- */
-struct intern_node {
-    char *text;
-    struct intern_node *next;
+/* ---- seeded hashing ----
+ * The seed is drawn once per process from /dev/urandom (with a
+ * pointer/time/pid fallback), so keys in externally supplied
+ * JSON cannot be precomputed to collide in one bucket. */
+static uint64_t hash_seed;
+static int hash_seed_ready = 0;
+
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static void ensure_hash_seed(void) {
+    if (hash_seed_ready) return;
+    hash_seed_ready = 1;
+    uint64_t seed = 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        size_t got = fread(&seed, 1, sizeof(seed), f);
+        fclose(f);
+        if (got != sizeof(seed)) seed = 0;
+    }
+    if (!seed) {
+        seed = (uint64_t)(uintptr_t)&hash_seed;
+        seed ^= (uint64_t)time(NULL) * 0x9e3779b97f4a7c15ULL;
+        seed ^= (uint64_t)(unsigned)getpid() * 0xbf58476d1ce4e5b9ULL;
+        seed ^= (uint64_t)clock() * 0x94d049bb133111ebULL;
+    }
+    hash_seed = mix64(seed ^ 0x9e3779b97f4a7c15ULL);
+}
+
+static uint64_t hash_bytes(const char *text, size_t len) {
+    ensure_hash_seed();
+    uint64_t h = hash_seed ^ (uint64_t)len * 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)text[i];
+        h *= 1099511628211ULL; /* FNV prime */
+    }
+    return mix64(h);
+}
+
+/* ---- interned result strings (never freed; see header) ----
+ * Open addressing, power-of-two capacity, grown before the
+ * load factor passes 0.7. */
+struct intern_entry {
+    uint64_t hash;
+    char *text; /* NULL = empty slot */
+    size_t len;
 };
-static struct intern_node *intern_head = NULL;
+static struct intern_entry *intern_table = NULL;
+static size_t intern_cap = 0;
+static size_t intern_count = 0;
+
+static void intern_grow(void) {
+    size_t cap = intern_cap ? intern_cap * 2 : 64;
+    struct intern_entry *table = xmalloc(cap * sizeof(*table));
+    memset(table, 0, cap * sizeof(*table));
+    for (size_t i = 0; i < intern_cap; i++) {
+        if (!intern_table[i].text) continue;
+        size_t j = (size_t)intern_table[i].hash & (cap - 1);
+        while (table[j].text) j = (j + 1) & (cap - 1);
+        table[j] = intern_table[i];
+    }
+    free(intern_table);
+    intern_table = table;
+    intern_cap = cap;
+}
 
 static const char *intern(const char *text, size_t len) {
-    for (struct intern_node *n = intern_head; n; n = n->next) {
-        if (strlen(n->text) == len && memcmp(n->text, text, len) == 0)
-            return n->text;
+    uint64_t hash = hash_bytes(text, len);
+    if ((intern_count + 1) * 10 > intern_cap * 7) intern_grow();
+    size_t i = (size_t)hash & (intern_cap - 1);
+    while (intern_table[i].text) {
+        if (intern_table[i].hash == hash &&
+            intern_table[i].len == len &&
+            memcmp(intern_table[i].text, text, len) == 0)
+            return intern_table[i].text;
+        i = (i + 1) & (intern_cap - 1);
     }
-    struct intern_node *n = xmalloc(sizeof(*n));
-    n->text = xmalloc(len + 1);
-    memcpy(n->text, text, len);
-    n->text[len] = '\0';
-    n->next = intern_head;
-    intern_head = n;
-    return n->text;
+    char *copy = xmalloc(len + 1);
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    intern_table[i].hash = hash;
+    intern_table[i].text = copy;
+    intern_table[i].len = len;
+    intern_count++;
+    return copy;
+}
+
+/* ---- object key index ----
+ * Stored in an object node's payload word once the object has
+ * at least OBJ_INDEX_THRESHOLD entries (smaller objects scan
+ * linearly and keep payload 0). Slots hold the entry position
+ * (insertion order in the node body is untouched) plus the
+ * key hash, so rehashing never re-reads keys. Open addressing,
+ * power-of-two capacity, grown before load passes 0.7. */
+#define OBJ_INDEX_THRESHOLD 16
+
+struct obj_slot {
+    uint64_t hash;
+    word entry; /* entry position + 1; 0 = empty */
+};
+struct obj_index {
+    size_t cap;
+    size_t count;
+    struct obj_slot *slots;
+};
+
+/* pairs points at the first key word: key i is pairs[2*i]. It
+ * is the parser's growable array during parsing (passed fresh
+ * per call, since it may realloc) and &node[5] afterwards. */
+static size_t obj_index_lookup(const struct obj_index *idx,
+                               const word *pairs, const char *key,
+                               uint64_t hash) {
+    size_t i = (size_t)hash & (idx->cap - 1);
+    while (idx->slots[i].entry) {
+        size_t entry = (size_t)idx->slots[i].entry - 1;
+        if (idx->slots[i].hash == hash &&
+            strcmp((const char *)(intptr_t)pairs[2 * entry], key) == 0)
+            return entry;
+        i = (i + 1) & (idx->cap - 1);
+    }
+    return SIZE_MAX;
+}
+
+static void obj_index_insert(struct obj_index *idx, uint64_t hash,
+                             size_t entry) {
+    if ((idx->count + 1) * 10 > idx->cap * 7) {
+        size_t cap = idx->cap * 2;
+        struct obj_slot *slots = xmalloc(cap * sizeof(*slots));
+        memset(slots, 0, cap * sizeof(*slots));
+        for (size_t i = 0; i < idx->cap; i++) {
+            if (!idx->slots[i].entry) continue;
+            size_t j = (size_t)idx->slots[i].hash & (cap - 1);
+            while (slots[j].entry) j = (j + 1) & (cap - 1);
+            slots[j] = idx->slots[i];
+        }
+        free(idx->slots);
+        idx->slots = slots;
+        idx->cap = cap;
+    }
+    size_t i = (size_t)hash & (idx->cap - 1);
+    while (idx->slots[i].entry) i = (i + 1) & (idx->cap - 1);
+    idx->slots[i].hash = hash;
+    idx->slots[i].entry = (word)(entry + 1);
+    idx->count++;
+}
+
+static struct obj_index *obj_index_build(const word *pairs, size_t count) {
+    struct obj_index *idx = xmalloc(sizeof(*idx));
+    idx->cap = 32;
+    while (count * 10 > idx->cap * 7) idx->cap *= 2;
+    idx->count = 0;
+    idx->slots = xmalloc(idx->cap * sizeof(*idx->slots));
+    memset(idx->slots, 0, idx->cap * sizeof(*idx->slots));
+    for (size_t i = 0; i < count; i++) {
+        const char *key = (const char *)(intptr_t)pairs[2 * i];
+        obj_index_insert(idx, hash_bytes(key, strlen(key)), i);
+    }
+    return idx;
+}
+
+static void free_obj_index(void *ptr) {
+    struct obj_index *idx = ptr;
+    if (!idx) return;
+    free(idx->slots);
+    free(idx);
 }
 
 /* ---- node construction ---- */
@@ -125,6 +290,7 @@ static void free_tree(word *node) {
         for (word i = 0; i < len; i++)
             free_tree((word *)(intptr_t)node[5 + i]);
     } else if (kind == KIND_OBJECT) {
+        free_obj_index((void *)(intptr_t)node[4]);
         for (word i = 0; i < len; i++) {
             free((void *)(intptr_t)node[5 + 2 * i]);
             free_tree((word *)(intptr_t)node[6 + 2 * i]);
@@ -236,8 +402,47 @@ static void buf_put_utf8(struct buf *b, unsigned cp) {
     buf_push(b, tmp, (size_t)n);
 }
 
+/* Length of the valid UTF-8 sequence at s[0..avail), or 0 if
+ * invalid. Strict (RFC 3629): rejects lone continuation bytes,
+ * overlong forms (0xC0/0xC1 leads, restricted second byte after
+ * 0xE0/0xF0), UTF-8-encoded surrogates (0xED with second byte
+ * above 0x9F), code points above U+10FFFF (0xF4 with second
+ * byte above 0x8F, 0xF5-0xFF leads) and truncated sequences. */
+static size_t utf8_seq_len(const unsigned char *s, size_t avail) {
+    unsigned char c = s[0];
+    size_t n;
+    unsigned char lo = 0x80, hi = 0xBF; /* second-byte range */
+    if (c >= 0xC2 && c <= 0xDF) {
+        n = 2;
+    } else if (c == 0xE0) {
+        n = 3; lo = 0xA0;
+    } else if (c >= 0xE1 && c <= 0xEC) {
+        n = 3;
+    } else if (c == 0xED) {
+        n = 3; hi = 0x9F;
+    } else if (c >= 0xEE && c <= 0xEF) {
+        n = 3;
+    } else if (c == 0xF0) {
+        n = 4; lo = 0x90;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+        n = 4;
+    } else if (c == 0xF4) {
+        n = 4; hi = 0x8F;
+    } else {
+        return 0;
+    }
+    if (avail < n) return 0;
+    if (s[1] < lo || s[1] > hi) return 0;
+    for (size_t i = 2; i < n; i++) {
+        if (s[i] < 0x80 || s[i] > 0xBF) return 0;
+    }
+    return n;
+}
+
 /* Parse a JSON string starting at the opening quote. On success
- * returns a malloc'd NUL-terminated copy and its byte length. */
+ * returns a malloc'd NUL-terminated copy and its byte length.
+ * Raw bytes must be valid UTF-8 (valid multi-byte sequences
+ * pass through byte-exact); \u escapes are decoded as before. */
 static char *parse_string(struct parser *p, size_t *out_len) {
     p->pos++; /* opening quote */
     struct buf b = {0};
@@ -254,6 +459,19 @@ static char *parse_string(struct parser *p, size_t *out_len) {
             fail(p, "control character in string");
             free(b.data);
             return NULL;
+        }
+        if (c >= 0x80) {
+            size_t start = p->pos - 1;
+            size_t n = utf8_seq_len(p->s + start, p->len - start);
+            if (!n) {
+                p->pos = start;
+                fail(p, "invalid UTF-8 in string");
+                free(b.data);
+                return NULL;
+            }
+            buf_push(&b, (const char *)p->s + start, n);
+            p->pos = start + n;
+            continue;
         }
         if (c != '\\') {
             buf_putc(&b, (char)c);
@@ -445,6 +663,7 @@ fail:
 static word *parse_object(struct parser *p, int depth) {
     p->pos++; /* { */
     struct children pairs = {0}; /* alternating key, child */
+    struct obj_index *index = NULL; /* built at the threshold */
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == '}') {
         p->pos++;
@@ -472,12 +691,24 @@ static word *parse_object(struct parser *p, int depth) {
             goto fail;
         }
         /* Duplicate key: last value wins, first position kept
-         * (the same rule as a Grass map literal). */
+         * (the same rule as a Grass map literal). Small objects
+         * scan linearly; at the threshold an index is built and
+         * duplicate detection (and later json_get/json_has)
+         * goes through it, keeping parse ~linear. */
         size_t existing = SIZE_MAX;
-        for (size_t i = 0; i < pairs.count; i += 2) {
-            if (strcmp((const char *)(intptr_t)pairs.items[i], key) == 0) {
-                existing = i;
-                break;
+        uint64_t key_hash = 0;
+        if (index) {
+            key_hash = hash_bytes(key, key_len);
+            size_t entry = obj_index_lookup(index, pairs.items, key,
+                                            key_hash);
+            if (entry != SIZE_MAX) existing = 2 * entry;
+        } else {
+            for (size_t i = 0; i < pairs.count; i += 2) {
+                if (strcmp((const char *)(intptr_t)pairs.items[i],
+                           key) == 0) {
+                    existing = i;
+                    break;
+                }
             }
         }
         if (existing != SIZE_MAX) {
@@ -485,8 +716,14 @@ static word *parse_object(struct parser *p, int depth) {
             pairs.items[existing + 1] = (word)(intptr_t)child;
             free(key);
         } else {
+            size_t entry = pairs.count / 2;
             children_push(&pairs, (word)(intptr_t)key);
             children_push(&pairs, (word)(intptr_t)child);
+            if (index) {
+                obj_index_insert(index, key_hash, entry);
+            } else if (entry + 1 >= OBJ_INDEX_THRESHOLD) {
+                index = obj_index_build(pairs.items, entry + 1);
+            }
         }
         skip_ws(p);
         if (p->pos >= p->len) {
@@ -505,13 +742,14 @@ static word *parse_object(struct parser *p, int depth) {
         goto fail;
     }
     {
-        word *node = new_node(KIND_OBJECT, (word)(pairs.count / 2), 0,
-                              pairs.count);
+        word *node = new_node(KIND_OBJECT, (word)(pairs.count / 2),
+                              (word)(intptr_t)index, pairs.count);
         memcpy(&node[5], pairs.items, pairs.count * sizeof(word));
         free(pairs.items);
         return node;
     }
 fail:
+    free_obj_index(index);
     for (size_t i = 0; i < pairs.count; i += 2) {
         free((void *)(intptr_t)pairs.items[i]);
         free_tree((word *)(intptr_t)pairs.items[i + 1]);
@@ -667,14 +905,30 @@ const char *grass_json_kind(const word *node) {
     return kind_name(node[3]);
 }
 
+/* Entry position of key in an object node, or SIZE_MAX. Uses
+ * the payload hash index when present, else a linear scan
+ * (small objects only, by construction). */
+static size_t obj_find(const word *node, const char *key) {
+    const struct obj_index *index =
+        (const struct obj_index *)(intptr_t)node[4];
+    if (index) {
+        return obj_index_lookup(index, &node[5], key,
+                                hash_bytes(key, strlen(key)));
+    }
+    for (word i = 0; i < node[1]; i++) {
+        if (strcmp((const char *)(intptr_t)node[5 + 2 * i], key) == 0)
+            return (size_t)i;
+    }
+    return SIZE_MAX;
+}
+
 word *grass_json_get(word *node, const char *key) {
     if (node[3] != KIND_OBJECT) wrong_kind("json_get", "an object", node);
-    for (word i = 0; i < node[1]; i++) {
-        if (strcmp((const char *)(intptr_t)node[5 + 2 * i], key) == 0) {
-            word *child = (word *)(intptr_t)node[6 + 2 * i];
-            child[0]++; /* owned reference for the caller */
-            return child;
-        }
+    size_t entry = obj_find(node, key);
+    if (entry != SIZE_MAX) {
+        word *child = (word *)(intptr_t)node[6 + 2 * (word)entry];
+        child[0]++; /* owned reference for the caller */
+        return child;
     }
     printf("grass: json key not found: \"%s\"\n", key);
     exit(1);
@@ -682,11 +936,7 @@ word *grass_json_get(word *node, const char *key) {
 
 word grass_json_has(const word *node, const char *key) {
     if (node[3] != KIND_OBJECT) wrong_kind("json_has", "an object", node);
-    for (word i = 0; i < node[1]; i++) {
-        if (strcmp((const char *)(intptr_t)node[5 + 2 * i], key) == 0)
-            return 1;
-    }
-    return 0;
+    return obj_find(node, key) != SIZE_MAX ? 1 : 0;
 }
 
 word *grass_json_at(word *node, word index) {

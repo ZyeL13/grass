@@ -138,21 +138,25 @@ was verified green 2026-12-18 (Rust 205, Go 21, harness
 206/207 (screenshot 2026-12-19): the recursion-fallback test's
 `ulimit -v 65536` prevents `exec` itself under bionic/Scudo —
 a test-portability defect, the v2.0.0 trap again, not a product
-defect. v2.2.0 (JSON dynamic value + that test probing first
-and skipping loudly where the cap breaks exec) is NOT VERIFIED
-until `test.sh` runs green on the phone (233 tests +
-567-program harness; expect banner v2.2.0, Rust 212 with the
-recursion-fallback test either passing or printing its SKIP
-line in verbose output, Go 21, harness 567/567; leak
-enforcement should print `rss`; expect a heartbeat line every
-30s per stage and a total under ~10 minutes; Ctrl-C during a
-stage should stop it and exit 130, not orphan it). Note
-programs with user functions run `main` on a dedicated-stack
-pthread — if that misbehaves on bionic,
-recursion past the inline budget (derived from the host stack
-limit) stops with `grass: recursion too deep` on stderr
-instead of crashing, and the phone run is where that gets
-confirmed.
+defect. Phone v2.2.0 verified green 2026-12-19 (Rust 212,
+Go 21, harness 567/567 `rss`; JSON runs on bionic) — but
+green-but-skip-void: the recursion-fallback test probe-skipped
+silently under bionic, counted as passed, so the fallback on
+bionic stayed UNVERIFIED. v2.2.1 forces the inline fallback
+portably (`GRASS_NO_DEDICATED_STACK=1`, no `ulimit -v`, no
+skip; test.sh fails the gate on any SKIP line) and fixes the
+remaining audit warnings. Phone v2.2.1 is NOT VERIFIED until
+`test.sh` runs green on the phone (239 tests + 567-program
+harness; expect banner v2.2.1, Rust 218, Go 21, harness
+567/567; leak enforcement should print `rss`; expect a
+heartbeat line every 30s per stage and a total under
+~10 minutes; Ctrl-C during a stage should stop it and exit
+130, not orphan it). Note programs with user functions run
+`main` on a dedicated-stack pthread — if that misbehaves on
+bionic, recursion past the inline budget (derived from the
+host stack limit) stops with `grass: recursion too deep` on
+stderr instead of crashing; the forced-inline tests in the
+suite now confirm that path on the phone itself.
 
 ## What Grass does NOT need on the phone
 
