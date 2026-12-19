@@ -255,8 +255,17 @@ pre-call frame check, signature polimorfik dalam
 terkompresi `Ty::Nest` instantiate O(1)). Detail:
 BUILD-REPORT §40.
 
-**Yang belum:** re-audit independen atas v2.2.1; verifikasi HP
-v2.2.1; optimasi elisi
+**v2.2.2 — phone gate red fix:** HP v2.2.1 merah 217/218
+(tes fallback forced-inline mati sinyal tanpa output di
+stack 32 KiB bionic). Budget inline seperdelapan
+RLIMIT_STACK (headroom helper lebih besar); tes probe
+program trivial per ukuran stack — assert clean-exit di
+ukuran yang probe-nya bisa start, OUT-OF-CLAIM loud di
+yang nggak bisa (di bawah startup floor platform, di luar
+klaim, bukan skip senyap). Detail: BUILD-REPORT §41.
+
+**Yang belum:** re-audit independen atas v2.2.2; verifikasi HP
+v2.2.2; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; HTTP.
 

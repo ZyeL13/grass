@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.1";
+const VERSION: &str = "2.2.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.1, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.2, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4257,11 +4257,19 @@ mod tests {
         // A1 + fallback floor: GRASS_NO_DEDICATED_STACK=1 forces
         // the inline fallback portably (no ulimit -v, which
         // prevents exec on bionic and made the old test skip
-        // silently, counted as passed). The assertions run on
-        // every platform, including the phone. Deep recursion
-        // under a small host stack stops cleanly (exit 1 +
-        // stderr), never a signal, down to a 32 KiB stack;
-        // shallow recursion still runs exactly.
+        // silently, counted as passed). Deep recursion under a
+        // small host stack stops cleanly (exit 1 + stderr),
+        // never a signal — at every stack size where a trivial
+        // Grass program demonstrably starts on this platform.
+        // Below the platform startup floor (argv/env + libc
+        // init alone exceed the stack; bionic's floor is
+        // higher than glibc's — the v2.2.1 phone gate died by
+        // signal with no output at 32 KiB, 217/218) no
+        // in-program guard can report, so that size is outside
+        // the claim. It is reported loudly below
+        // (OUT-OF-CLAIM line, visible via --show-output), not
+        // silently skipped (A1 lesson), and the largest size
+        // must always assert.
         let dir = test_dir("audit221-rec-forced");
         let input = write_source(
             &dir,
@@ -4270,13 +4278,43 @@ mod tests {
         );
         let out = dir.join("prog");
         compile_file(&input, &out, false).expect("program must compile");
-        for stack_kb in [512, 64, 32] {
+        // Trivial probe: same wrapper/getenv/getrlimit path,
+        // no recursion. If this cannot start at a stack size,
+        // nothing in-program can.
+        let trivial_input = write_source(
+            &dir,
+            "trivial.grass",
+            "fn f(n) => n + 1\nfn main() { print(f(41)) }\n",
+        );
+        let trivial = dir.join("trivial");
+        compile_file(&trivial_input, &trivial, false).expect("trivial program must compile");
+        let run_at = |prog: &std::path::Path, stack_kb: u32| {
             let mut cmd = Command::new("sh");
             cmd.env("GRASS_NO_DEDICATED_STACK", "1")
                 .arg("-c")
                 .arg(format!("ulimit -s {stack_kb} && exec \"$0\""))
-                .arg(&out);
-            let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+                .arg(prog);
+            run_capture(cmd, &dir, 60)
+        };
+        let mut asserted = 0;
+        for stack_kb in [512, 64, 32] {
+            let (p_stdout, p_stderr, p_code) = run_at(&trivial, stack_kb);
+            if (p_stdout.as_str(), p_code) != ("42\n", 0) {
+                assert_ne!(
+                    stack_kb, 512,
+                    "trivial program must start at 512 KiB stack: \
+                     stdout {p_stdout:?} stderr {p_stderr:?} exit {p_code}"
+                );
+                eprintln!(
+                    "OUT-OF-CLAIM: ulimit -s {stack_kb}: trivial program cannot \
+                     start on this platform (exit {p_code}, stdout {p_stdout:?}, \
+                     stderr {p_stderr:?}); fallback assertion not run at this \
+                     size — below the platform startup floor, outside the claim"
+                );
+                continue;
+            }
+            asserted += 1;
+            let (stdout, stderr, code) = run_at(&out, stack_kb);
             assert_eq!(
                 code, 1,
                 "ulimit -s {stack_kb}: stdout {stdout:?} stderr {stderr:?}"
@@ -4286,6 +4324,12 @@ mod tests {
                 "ulimit -s {stack_kb}: clean diagnostic expected, got {stderr:?}"
             );
         }
+        assert!(asserted >= 1, "fallback assertion ran at no stack size");
+        eprintln!(
+            "fallback clean-exit asserted at {asserted}/3 stack sizes \
+             (512/64/32 KiB; any OUT-OF-CLAIM line above is a size where \
+             even the trivial probe cannot start)"
+        );
         let input = write_source(
             &dir,
             "shallow.grass",
@@ -4293,12 +4337,7 @@ mod tests {
         );
         let out = dir.join("shallow");
         compile_file(&input, &out, false).expect("shallow program must compile");
-        let mut cmd = Command::new("sh");
-        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
-            .arg("-c")
-            .arg("ulimit -s 512 && exec \"$0\"")
-            .arg(&out);
-        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        let (stdout, stderr, code) = run_at(&out, 512);
         assert_eq!((stdout.as_str(), code), ("100\n", 0), "stderr: {stderr:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

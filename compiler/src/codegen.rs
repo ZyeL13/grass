@@ -2926,7 +2926,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // 2M-iteration leak shapes crawl (4 suite timeouts). If
     // the pthread attempt fails, main runs inline with a
     // budget derived from the actual host stack limit
-    // (getrlimit RLIMIT_STACK: a quarter of the limit, capped at
+    // (getrlimit RLIMIT_STACK: an eighth of the limit, capped at
     // 7.5 MiB, no floor) instead of the assumed-8-MiB budget
     // that segfaulted on small host stacks (audit v2.1.5
     // residual; the old 32 KiB floor segfaulted the same way
@@ -3229,12 +3229,20 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(inline_block);
             // Inline fallback: budget from the actual host stack
             // limit. RLIMIT_STACK is 3 on Linux and Android/
-            // bionic (Grass's targets). A quarter of the limit:
+            // bionic (Grass's targets). An eighth of the limit:
             // the rest is headroom for libc startup + argv/env
             // above the guard base and for the overflow helper
             // below the trip point — at half, a 32 KiB host
             // stack (dash exec) still segfaulted in the helper
-            // (audit221, measured);
+            // (audit221, measured), and at a quarter the phone
+            // (bionic startup is heavier) died by signal with
+            // no output at 32 KiB (v2.2.1 phone gate red
+            // 217/218, measured); an eighth trips earlier and
+            // leaves the helper more room. Below the platform
+            // startup floor (argv/env + libc init alone exceed
+            // the stack) no in-program guard can report — that
+            // floor is platform- and environment-dependent and
+            // outside the claim (see README);
             // capped at the old 7.5 MiB. No floor: the old
             // 32 KiB floor let recursion run past a smaller
             // host stack and segfault (audit221) — a tiny host
@@ -3252,10 +3260,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let cur = builder
                 .ins()
                 .stack_load(types::I64, types::I64, rlimit_slot, 0);
-            let quarter = builder.ins().ushr_imm_u(cur, 2);
+            let eighth = builder.ins().ushr_imm_u(cur, 3);
             let cap = builder.ins().iconst(types::I64, 15 * 1024 * 1024 / 2);
-            let over_cap = builder.ins().icmp(IntCC::UnsignedGreaterThan, quarter, cap);
-            let capped = builder.ins().select(over_cap, cap, quarter);
+            let over_cap = builder.ins().icmp(IntCC::UnsignedGreaterThan, eighth, cap);
+            let capped = builder.ins().select(over_cap, cap, eighth);
             let failed = builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
             let budget = builder.ins().select(failed, cap, capped);
             let budget_ptr = builder.ins().symbol_value(pointer_ty, budget_local);

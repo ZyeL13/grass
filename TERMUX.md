@@ -145,9 +145,18 @@ silently under bionic, counted as passed, so the fallback on
 bionic stayed UNVERIFIED. v2.2.1 forces the inline fallback
 portably (`GRASS_NO_DEDICATED_STACK=1`, no `ulimit -v`, no
 skip; test.sh fails the gate on any SKIP line) and fixes the
-remaining audit warnings. Phone v2.2.1 is NOT VERIFIED until
-`test.sh` runs green on the phone (239 tests + 567-program
-harness; expect banner v2.2.1, Rust 218, Go 21, harness
+remaining audit warnings. Phone v2.2.1 gate went red
+217/218 (2026-12-19): the forced-inline fallback test died
+by signal with no output at `ulimit -s 32` under bionic.
+v2.2.2 budgets an eighth of RLIMIT_STACK (more headroom
+below the trip point) and the test probes a trivial program
+at each stack size: it asserts the clean exit wherever the
+probe starts, and prints a loud OUT-OF-CLAIM line where
+even the probe cannot start (below bionic's startup floor,
+outside the claim — not a silent skip). Phone v2.2.2 is
+NOT VERIFIED until `test.sh` runs green on the phone
+(239 tests + 567-program harness; expect banner v2.2.2,
+Rust 218, Go 21, harness
 567/567; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit

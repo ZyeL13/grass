@@ -1,4 +1,4 @@
-# Grass v2.2.1 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.2 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -269,8 +269,16 @@ values before any stage runs), JSON is hash-indexed and
 UTF-8-validating, the inline budget has no floor and the
 guard runs before slot zeroing (big frames and a huge
 `main` trip cleanly), and deep polymorphic signatures
-instantiate in O(1). Phone v2.2.1 NOT VERIFIED until
-test.sh runs green on the phone. Detail: BUILD-REPORT §40).
+instantiate in O(1). Phone v2.2.1 gate went red 217/218
+(2026-12-19): the forced-inline fallback test died by signal
+with no output at a 32 KiB host stack under bionic — below
+bionic's startup floor, or the overflow helper out of room
+at a quarter-limit budget. v2.2.2 budgets an eighth of
+RLIMIT_STACK and the test probes a trivial program at each
+stack size, asserting the clean exit wherever the probe
+starts and reporting OUT-OF-CLAIM loudly where it cannot.
+Phone v2.2.2 NOT VERIFIED until test.sh runs green on the
+phone. Detail: BUILD-REPORT §40-41).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -372,10 +380,18 @@ Small frames recurse roughly 500,000 deep; functions with many
 locals trip the budget sooner. If the 64 MiB thread cannot be
 created the program runs inline
 under a budget derived from the actual host stack limit
-(a quarter of RLIMIT_STACK, capped at 7.5 MiB), so a small host
-stack trips the guard cleanly instead of segfaulting —
-verified down to a 32 KiB host stack; below that the process
-may not start at all, which no in-program guard can report.
+(an eighth of RLIMIT_STACK, capped at 7.5 MiB), so a small host
+stack trips the guard cleanly instead of segfaulting — at
+every stack size where a trivial Grass program can start at
+all (verified 512/64/32 KiB on Linux; on the phone the
+32 KiB size died by signal under bionic in v2.2.1). Below
+the platform startup floor — argv/env plus libc init alone
+exceed the stack, a floor that depends on the platform
+(bionic's is higher than glibc's) and on environment size —
+the process may not start at all, which no in-program
+guard can report; that region is outside the claim, and
+the test suite probes it and says so loudly
+(OUT-OF-CLAIM) instead of skipping silently.
 `GRASS_NO_DEDICATED_STACK=1` forces the inline path (used by
 the test suite so the fallback assertions run on every
 platform, including Termux). Division or
@@ -506,7 +522,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.1
+## What is deliberately NOT in v2.2.2
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -670,7 +686,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.1; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.2; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

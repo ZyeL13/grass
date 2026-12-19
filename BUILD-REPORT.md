@@ -2217,3 +2217,55 @@ clippy `--all-targets -D warnings`, `cargo fmt --check`,
 (primes/15/328), `grassc 2.2.1`. Phone v2.2.1 NOT
 VERIFIED: expect banner v2.2.1, Rust 218, Go 21, harness
 567/567 `rss`, fallback assertions executing (no SKIP).
+
+## 41. Phone gate red fix (v2.2.2, 2026-12-19)
+
+Phone v2.2.1 gate RED 217/218 (screenshot 2026-12-19
+17:24 WIB): toolchain PASS, banner v2.2.1, Rust stage
+FAILED only `audit221_recursion_fallback_forced_inline_no_skip`
+— "ulimit -s 32: stdout \"\" stderr \"\"", exit -1 (signal)
+instead of 1. The 512 and 64 KiB sizes passed on bionic;
+32 KiB died by signal with no output. Everything before
+the guard at that size: kernel stack setup (argv/env/auxv
+already consume part of 32 KiB, environment-size
+dependent), bionic linker + libc init (TLS, property area,
+Scudo — heavier than glibc), then the wrapper frame
+(~0.5 KiB of slots incl. the 256-byte pthread_attr slot,
+allocated on every path), getenv, getrlimit. Two candidate
+mechanisms, not distinguishable from the screenshot:
+(1) below bionic's startup floor — even a trivial program
+cannot start at 32 KiB with the test runner's
+environment; (2) the guard trips but the overflow helper
+(fputs + exit) runs out of stack below the trip point at
+a quarter-limit (8 KiB) budget. On Linux/glibc the trivial
+probe starts at 24 KiB and deep recursion exits cleanly
+at 24/28/32 KiB (measured; with an 8 KiB environment
+variable added, the trivial floor rises to 32 KiB —
+the floor is environment-dependent, not a constant).
+
+Fix, both legs: (a) inline budget is now an eighth of
+RLIMIT_STACK (cap 7.5 MiB unchanged), tripping earlier
+and leaving the helper more room — Linux deep recursion
+still exits cleanly at 24/28/32 KiB, trivial probe
+unchanged; (b) the test probes a trivial Grass program
+(same wrapper/getenv/getrlimit path, no recursion) at
+each size (512/64/32 KiB) and asserts the clean exit
+wherever the probe demonstrably starts; where even the
+probe cannot start it prints a loud OUT-OF-CLAIM line
+(visible via --show-output, not a SKIP line, gate does
+not fail on it) naming size/exit/stdout/stderr, and the
+512 KiB size must always assert. No silent skip (A1
+lesson kept). Claim scope (README): clean fallback exit
+at every stack size where a trivial program can start;
+below the platform startup floor (platform- and
+environment-dependent; bionic's higher than glibc's) is
+outside the claim — no in-program guard can report a
+process that never started.
+
+Counts unchanged: 239 tests (218 Rust + 21 Go), harness
+567/567. Phone v2.2.2 NOT VERIFIED: expect banner
+v2.2.2, Rust 218, Go 21, harness 567/567 `rss`; the
+fallback test either asserts 3/3 sizes or prints
+OUT-OF-CLAIM for 32 KiB — either is green, and which one
+happens tells us whether bionic's floor or the helper
+headroom was the mechanism.

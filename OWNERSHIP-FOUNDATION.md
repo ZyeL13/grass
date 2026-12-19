@@ -802,3 +802,16 @@ Tests-first (`audit221_*` proven failing at `61883b3`),
 harness 567/567 unchanged. Detail: BUILD-REPORT §40.
 Re-audit and phone verification pending; HTTP next after
 that audit.
+
+## 13. Phone gate red fix (v2.2.2, 2026-12-19)
+
+Phone v2.2.1 red 217/218: forced-inline fallback test
+died by signal, no output, at a 32 KiB host stack under
+bionic (512/64 KiB passed). Inline budget quarter ->
+eighth of RLIMIT_STACK (helper headroom); test probes a
+trivial program per stack size and asserts wherever the
+probe starts, OUT-OF-CLAIM loudly where it cannot.
+Claim scoped to stack sizes where a trivial program can
+start; below the platform startup floor is outside it.
+Detail: BUILD-REPORT §41. Phone v2.2.2 + re-audit
+pending; HTTP after that audit.
