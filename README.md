@@ -1,4 +1,4 @@
-# Grass v2.2.4 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.5 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -260,7 +260,7 @@ passed with warnings: that phone green was skip-void (the
 fallback test's probe-skip was silent in both test.sh modes,
 counted as passed), JSON object parse/intern/get were
 undocumented quadratics, and invalid UTF-8 passed the C
-parser. v2.2.1 fixes all of it plus the five deferred
+parser. v2.2.1 addresses those warnings plus the five deferred
 MEDIUMs: the fallback is forced portably with
 `GRASS_NO_DEDICATED_STACK=1` (assertions run on the phone,
 no skip; test.sh also fails the gate on any SKIP line or
@@ -291,10 +291,26 @@ check. v2.2.3 fixes those: the index is one allocation
 (header + slots) freed whole by release, the
 wrapper/guard is unconditional, OUT-OF-CLAIM and the
 asserted-count line print in the quiet gate summary, the
-near-floor claim is scoped below, and concrete deep chains
-cache their occurs result. Phone v2.2.4 NOT VERIFIED
+near-floor claim is scoped below. Phone v2.2.3 gate went
+red 221/222 (2026-12-19 21:14 WIB screenshot):
+`audit223_plain_deep_repeated_use_fast` timed full compile
+(codegen + cc link) at 17.63s against a 10s bound on the
+phone; the same test flaked a fresh-clone VM run at 11.48s.
+v2.2.4 times lex+parse+typecheck in-process instead — the
+phase the guarded quadratics live in. Its re-audit passed
+with warnings: the v2.2.3 occurs cache was dead code
+(`try_unify` rebuilt the type head per call, minting a
+fresh element Rc, so the cache key never repeated and
+plain deep types still cost O(depth) per use), and the
+recalibrated gate's slack masked that quadratic. v2.2.5
+binds the original type (identity-stable cache key, dead
+max-var branch removed) and recalibrates the gate at
+20000-deep x 20000 calls, deep < 3x shallow + 100ms
+min-of-3 — it fails at v2.2.4 (deep 3.00s vs shallow
+174ms) and passes fixed (deep ~130ms vs shallow ~114ms).
+Phone v2.2.4 was never run; phone v2.2.5 NOT VERIFIED
 until test.sh runs green on the phone. Detail:
-BUILD-REPORT §40-42).
+BUILD-REPORT §40-44).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -545,7 +561,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.4
+## What is deliberately NOT in v2.2.5
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -709,7 +725,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.4; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.5; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

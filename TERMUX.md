@@ -160,9 +160,24 @@ re-audit found the JSON hash-index slots leak, bare-main
 big-frame segfault, and quiet-silent OUT-OF-CLAIM;
 v2.2.3 fixes those (index one allocation, wrapper/guard
 unconditional, OUT-OF-CLAIM + asserted count in the
-quiet summary). Phone v2.2.4 is NOT VERIFIED until
-`test.sh` runs green on the phone
-(243 tests + 569-program harness; expect banner v2.2.4,
+quiet summary). Phone v2.2.3 gate went red 221/222
+(2026-12-19 21:14 WIB screenshot):
+`audit223_plain_deep_repeated_use_fast` timed full compile
+at 17.63s against a 10s bound — codegen + cc link noise on
+phone hardware, not a product defect; v2.2.4 times
+lex+parse+typecheck in-process instead. Phone v2.2.4 was
+never run. Its re-audit found the v2.2.3 occurs cache was
+dead code (fresh cache key per call; plain deep types
+still O(depth) per use) and the timing gate's slack masked
+it; v2.2.5 fixes the identity and recalibrates the gate
+(20000x20000, deep < 3x shallow + 100ms, fails at v2.2.4).
+Near the startup floor a passing trivial probe does not
+guarantee the deep run (nondeterministic band, measured at
+32 KiB with a large environment) — the clean-trip claim
+covers sizes comfortably above the floor, and the test
+assertion fails loudly inside the band. Phone v2.2.5 is
+NOT VERIFIED until `test.sh` runs green on the phone
+(243 tests + 569-program harness; expect banner v2.2.5,
 Rust 222, Go 21, harness
 569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -275,8 +275,27 @@ di-scope (probe lolos dekat floor tidak menjamin deep
 run), occurs-check rantai dalam konkret di-cache.
 Detail: BUILD-REPORT §42.
 
-**Yang belum:** re-audit independen atas v2.2.3; verifikasi HP
-v2.2.3; optimasi elisi
+**v2.2.4 — timing-gate flake fix:** fresh-clone v2.2.3 merah
+221/222 (`audit223_plain_deep_repeated_use_fast` full compile
+11,48 dtk di bawah contention VM vs bound 10 dtk) dan gate HP
+v2.2.3 merah 221/222 (screenshot 2026-12-19 21:14 WIB, tes
+yang sama 17,63 dtk full compile di HP). Tes timing tipe-dalam
+sekarang ngukur lex+parse+typecheck in-process, fase tempat
+kuadratiknya hidup. HP v2.2.4 nggak pernah di-run. Detail:
+BUILD-REPORT §43.
+
+**v2.2.5 — plain-deep quadratic fix beneran:** re-audit v2.2.4
+PASS WITH WARNINGS: occurs cache v2.2.3 dead code (`try_unify`
+rebuild head tipe per call, element Rc selalu fresh, cache key
+nggak pernah sama) dan slack gate timing nutupin kuadratiknya.
+Fix: bind tipe original (identity-stable), branch max-var mati
+dihapus, gate dikalibrasi ulang 20000x20000 deep < 3x shallow
++ 100ms min-of-3 — gagal di v2.2.4 (deep 3,00 dtk vs shallow
+174ms), lolos setelah fix (deep ~130ms vs shallow ~114ms).
+Detail: BUILD-REPORT §44.
+
+**Yang belum:** re-audit independen atas v2.2.5; verifikasi HP
+v2.2.5; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; HTTP.
 

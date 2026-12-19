@@ -501,14 +501,20 @@ struct Checker<'a> {
     /// fast path instead of comparing thousands of levels.
     nest_intern: HashMap<Rc<[NestKind]>, Rc<[NestKind]>>,
     /// Occurs-check cache for plain deep types (audit v2.2.2
-    /// sibling): element-Rc pointer -> (weak ref proving the
-    /// allocation is still that same type, largest unbound
-    /// variable id the chain ends in, if any). A fresh variable
-    /// always has a larger id than anything cached, so repeated
-    /// `id(deep)` calls answer occurs in O(1) instead of walking
-    /// O(depth) per call. The Weak guards against pointer reuse
-    /// after the cached type is dropped.
-    occurs_cache: HashMap<usize, (Weak<Ty>, Option<usize>)>,
+    /// sibling; identity fixed v2.2.5): element-Rc pointer ->
+    /// weak ref proving the allocation is still that same
+    /// type. An entry means the chain under that element is
+    /// concrete (no unbound variable anywhere in it), so no
+    /// variable occurs in it and repeated `id(deep)` calls
+    /// answer occurs in O(1) instead of walking O(depth) per
+    /// call. The Weak guards against pointer reuse after the
+    /// cached type is dropped. Identity is stable because
+    /// `try_unify` passes the original type to `occurs`
+    /// (clones of a binding's type share the element Rc);
+    /// the v2.2.3 version reconstructed `Array(Rc::new(rest))`
+    /// per call, so every key was a fresh allocation and the
+    /// cache could never hit (audit v2.2.4 warning 5).
+    occurs_cache: HashMap<usize, Weak<Ty>>,
 }
 
 impl<'a> Checker<'a> {
@@ -639,27 +645,24 @@ impl<'a> Checker<'a> {
     fn occurs(&mut self, var: usize, ty: &Ty) -> bool {
         // Cache fast path for plain container chains: the
         // element Rc of the outermost level identifies the
-        // chain (the same variable's type clones share it).
-        // If the chain's terminal unbound variable (if any) has
-        // a smaller id than `var`, `var` cannot occur in it:
-        // variable ids only grow, and a binding created before
-        // `var` existed cannot mention it. This is what makes
-        // repeated `id(a4999)` calls O(1) per call instead of
-        // an O(depth) walk each (audit v2.2.2 sibling: plain
-        // deep type built in main, 5000 uses).
+        // chain (clones of the same binding's type share it,
+        // and `try_unify` hands over the original type, not a
+        // reconstruction — v2.2.5). A cached chain is concrete
+        // (no unbound variable in it when cached; bindings
+        // never change, so it stays concrete), hence `var`
+        // cannot occur in it. This is what makes repeated
+        // `id(a19999)` calls O(1) per call instead of an
+        // O(depth) walk each (audit v2.2.2 sibling: plain
+        // deep type built in main, thousands of uses).
         let cache_key = match self.resolve_ref(ty) {
             Ty::Array(elem) | Ty::Map(elem) => Some(elem.clone()),
             _ => None,
         };
         if let Some(elem) = &cache_key {
             let ptr = Rc::as_ptr(elem) as usize;
-            if let Some((weak, max_var)) = self.occurs_cache.get(&ptr) {
+            if let Some(weak) = self.occurs_cache.get(&ptr) {
                 if weak.upgrade().is_some_and(|live| Rc::ptr_eq(&live, elem)) {
-                    match max_var {
-                        None => return false,
-                        Some(m) if var > *m => return false,
-                        _ => {}
-                    }
+                    return false;
                 }
             }
         }
@@ -686,7 +689,7 @@ impl<'a> Checker<'a> {
         // is immutable, so the entry can never go stale.
         if let (Some(elem), None) = (cache_key, terminal_var) {
             let ptr = Rc::as_ptr(&elem) as usize;
-            self.occurs_cache.insert(ptr, (Rc::downgrade(&elem), None));
+            self.occurs_cache.insert(ptr, Rc::downgrade(&elem));
         }
         found
     }
@@ -732,16 +735,6 @@ impl<'a> Checker<'a> {
                 t => Head::Scalar(t.clone()),
             }
         }
-        fn head_ty(head: Head) -> Ty {
-            match head {
-                Head::Unknown => Ty::Unknown,
-                Head::Var(i) => Ty::Var(i),
-                Head::Scalar(t) => t,
-                Head::Container(NestKind::Array, rest) => Ty::Array(Rc::new(rest)),
-                Head::Container(NestKind::Map, rest) => Ty::Map(Rc::new(rest)),
-                Head::Nest(kinds, offset, leaf) => Ty::Nest(kinds, offset, leaf),
-            }
-        }
         let mut cur_a = a.clone();
         let mut cur_b = b.clone();
         loop {
@@ -751,8 +744,25 @@ impl<'a> Checker<'a> {
                 // var-to-var binding): already unified. Without
                 // this, occurs() sees the variable inside itself.
                 (Head::Var(i), Head::Var(j)) if i == j => return Ok(()),
-                (Head::Var(i), other) | (other, Head::Var(i)) => {
-                    let t = head_ty(other);
+                // Bind the variable to the *original* other
+                // type, never a reconstruction of its head:
+                // rebuilding `Array(Rc::new(rest))` here minted
+                // a fresh element Rc per call, which made the
+                // occurs cache key differ every time and the
+                // cache dead code (audit v2.2.4 warning 5).
+                // The original may itself be a bound variable;
+                // binding var-to-var is the same alias every
+                // consumer already resolves through.
+                (Head::Var(i), _) => {
+                    let t = cur_b.clone();
+                    if self.occurs(i, &t) {
+                        return Err(UnifyFail::Infinite);
+                    }
+                    self.vars[i] = Some(t);
+                    return Ok(());
+                }
+                (_, Head::Var(i)) => {
+                    let t = cur_a.clone();
                     if self.occurs(i, &t) {
                         return Err(UnifyFail::Infinite);
                     }

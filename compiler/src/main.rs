@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.4";
+const VERSION: &str = "2.2.5";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.4, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.5, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4576,38 +4576,47 @@ mod tests {
         // built in main, passed to id() thousands of times,
         // compiled O(depth) per call in the occurs check.
         // Compile-only timing, like audit221's wrap test.
-        let mut src = String::from("fn id(x) => x\nfn main() {\n a0 := [1]\n");
-        for i in 1..10000 {
-            src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        //
+        // Gate calibration (v2.2.5, audit v2.2.4 warning 5):
+        // the v2.2.4 gate (10000x10000, deep < 4x shallow + 2s)
+        // could not separate linear from quadratic — the +2s
+        // slack alone was ~6x the entire deep time at that
+        // size, so the unfixed quadratic passed. At
+        // 20000-deep x 20000 calls the quadratic signal is
+        // ~1.4s of extra typecheck over the shallow control
+        // (reviewer scaling; re-measured at f34eb5f below in
+        // BUILD-REPORT §44), so a 100ms slack is an order of
+        // magnitude under the signal while the 3x ratio term
+        // absorbs load that slows both sides. Min-of-3 on
+        // each side rejects one-sided contention spikes.
+        // Fixed deep typechecks in ~shallow time (one O(depth)
+        // occurs walk total, then cache hits), so the bound
+        // passes with the ratio headroom to spare; the
+        // unfixed quadratic fails it by ~10x the slack.
+        fn program(arg: &str) -> String {
+            let mut src = String::from("fn id(x) => x\nfn main() {\n a0 := [1]\n");
+            for i in 1..20000 {
+                src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+            }
+            for i in 0..20000 {
+                src.push_str(&format!(" y{i} := id({arg})\n"));
+            }
+            src.push_str(" print(len(y19999))\n}\n");
+            src
         }
-        for i in 0..10000 {
-            src.push_str(&format!(" y{i} := id(a9999)\n"));
-        }
-        src.push_str(" print(len(y9999))\n}\n");
         // Shallow control: same chain, same call count, but
-        // id() on the depth-1 value. Ratio assertion (v2.2.4):
-        // contention slows both sides, so the ratio survives
-        // load that flaked the old absolute full-compile bound
-        // (11.48s fresh-clone vs 10s bound; fixed ~3.8-6.5s
-        // full compile, mostly codegen+link). Typecheck-only
-        // fixed cost is sub-second on both sides; the quadratic
-        // occurs walk made deep O(depth) per call.
-        let mut shallow = String::from("fn id(x) => x\nfn main() {\n a0 := [1]\n");
-        for i in 1..10000 {
-            shallow.push_str(&format!(" a{i} := [a{}]\n", i - 1));
-        }
-        for i in 0..10000 {
-            shallow.push_str(&format!(" y{i} := id(a0)\n"));
-        }
-        shallow.push_str(" print(len(y9999))\n}\n");
-        let shallow_elapsed = typecheck_timed(&shallow);
-        let elapsed = typecheck_timed(&src);
+        // id() on the depth-1 value.
+        let shallow = program("a0");
+        let src = program("a19999");
+        let min_of_3 = |s: &str| (0..3).map(|_| typecheck_timed(s)).min().expect("3 runs");
+        let shallow_elapsed = min_of_3(&shallow);
+        let elapsed = min_of_3(&src);
         assert!(
             elapsed.as_secs() < 10,
             "plain deep-type repeated-use typecheck took {elapsed:?} (quadratic regression?)"
         );
         assert!(
-            elapsed < shallow_elapsed * 4 + std::time::Duration::from_secs(2),
+            elapsed < shallow_elapsed * 3 + std::time::Duration::from_millis(100),
             "plain deep typecheck {elapsed:?} vs shallow control {shallow_elapsed:?} (quadratic regression?)"
         );
     }

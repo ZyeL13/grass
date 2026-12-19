@@ -2340,3 +2340,57 @@ parse alone was 21.8s plus quadratic gets).
 Counts unchanged: 243 tests (222 Rust + 21 Go), harness
 569/569. Phone v2.2.4 NOT VERIFIED: expect banner v2.2.4,
 Rust 222, Go 21, harness 569/569 `rss`.
+
+## 44. Plain-deep quadratic fix + gate calibration (v2.2.5, 2026-12-19)
+
+Phone record correction: phone v2.2.3 DID run and went
+red 221/222 (screenshot 2026-12-19 21:14 WIB, transcribed
+by the v2.2.4 auditor): `audit223_plain_deep_repeated_use_fast`
+panicked at 17.63s typecheck-labeled full compile against
+the 10s bound, test.sh exit 101. §42's "Phone v2.2.3 NOT
+VERIFIED" and §43's VM-only attribution omitted this; the
+phone is the slower hardware where the bound mattered
+most. Phone v2.2.4 was never run.
+
+The v2.2.4 re-audit (target f34eb5f) PASSED WITH WARNINGS,
+no HIGH. Warnings 1-4 from v2.2.2 closed by execution
+(JSON index leak flat 8,512 KB vs 8,484 KB control, was
+82,236 KB; bare main guarded; OUT-OF-CLAIM quiet-visible
+and countable; near-floor claim scoped). Warning 5 OPEN:
+the §42 occurs cache was dead code. `try_unify` rebuilt
+the other type's head (`Array(Rc::new(rest))`) before
+`occurs`, minting a fresh element Rc per call, so the
+element-pointer cache key never repeated; the max-var
+branch was dead; reviewer scaling showed clean
+O(depth x calls) and disabling the cache changed nothing.
+The v2.2.4 gate masked it: at 10000x10000 deep/shallow
+was ~9-10x yet the bound (4x shallow + 2s) sat ~6x above
+the deep time — slack exceeded signal.
+
+Tests first: the recalibrated gate (20000-deep x 20000
+`id()` calls, shallow control same chain/call count on
+the depth-1 value, min-of-3 each side, deep < 3x shallow
++ 100ms, 10s absolute catastrophe backstop) FAILED at
+f34eb5f code: deep 3.00s vs shallow 174ms (bound 622ms).
+Fix: `try_unify` binds the variable to the original other
+type instead of a head reconstruction (var-to-var alias
+when the other side is a bound variable; all consumers
+resolve through bindings), making the occurs cache key
+identity-stable; cache simplified to concrete chains only
+(Weak-guarded element pointer, dead max-var branch and
+the comment/implementation mismatch removed). Fixed
+measurement: deep ~130ms vs shallow ~114ms — deep
+typechecks in ~shallow time. Cache-disable proof
+(scratch copy, lookup return removed): deep 5.30s vs
+shallow 310ms — the cache is load-bearing, and identity
+alone without it stays quadratic. Docs: phone v2.2.3 red
+recorded here and in README/TERMUX/ROADMAP/OWNERSHIP §14,
+README "fixes all of it" residue removed, OWNERSHIP §6/§7
+encodings marked superseded (§7 shape, §8 bounded shape),
+TERMUX near-floor band caveat added.
+
+Counts unchanged: 243 tests (222 Rust + 21 Go), harness
+569/569. Phone v2.2.5 NOT VERIFIED: expect banner v2.2.5,
+Rust 222, Go 21, harness 569/569 `rss`; a quiet screenshot
+also settles the 32 KiB fallback branch (OUT-OF-CLAIM or
+asserted-count line). HTTP after re-audit.

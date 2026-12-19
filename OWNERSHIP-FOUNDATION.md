@@ -481,6 +481,15 @@ before it is trusted to bless the new one.
 
 ## 6. Implementation design (v2.0.0, decided 2026-12-16)
 
+> Encoding note (added v2.2.5): the depth encoding in this
+> section (`[refcount][length][depth]`, tag `-1`/`>= 0` =
+> array depth) is **superseded** — §7 generalized depth to a
+> shape word for maps, and §8 bounded that shape to 0..=3
+> (kind bit + counted-children bit; JSON later took shapes
+> 4/5, §11). The invariant, store rule, and placement table
+> below stand; read "depth" as the historical v2.0.0 form of
+> the shape/tag mechanism, not the current encoding.
+
 Deviation from §3 stage (b)(1), recorded honestly: the header-flag
 declared leak is **not** sound as stated, because an unproven value
 can escape to a counted consumer more than once (`b := a[0]` then
@@ -534,6 +543,15 @@ is always empty. Use-after-move errors disappear. Grammar
 unchanged; major bump v2.0.0.
 
 ## 7. Maps extension (v2.1.0, decided 2026-12-18)
+
+> Encoding note (added v2.2.5): the exponential shape
+> encoding in this section (`2 * (child_tag + 1) + kind`) is
+> **superseded** by §8's bounded shape 0..=3 — it wrapped
+> i64 at ~62 nesting levels and leaked silently (F2). The
+> exactness argument below (kind bit + counted-children bit
+> are the load-bearing facts; release recurses through child
+> headers) is what §8 kept; the deeper bits and the
+> `shape / 2 - 1` child-tag derivation are historical.
 
 Maps were built before the independent audit of §6, by the owner's
 choice; the audit covers this section too. The design goal was to
@@ -835,8 +853,42 @@ quiet gate summary. Near the startup floor a passing
 trivial probe does not guarantee the deep run
 (nondeterministic, measured) — claim scoped to sizes
 comfortably above the floor, assertion fails loudly in
-that band. Plain deep concrete chains cache their
-occurs-check result (immutable chain, Weak-guarded
-pointer key), so repeated `id(deep)` is O(1) per call in
-the occurs check. Detail: BUILD-REPORT §42. Phone
-v2.2.3 + re-audit pending; HTTP after that audit.
+that band. Plain deep concrete chains were meant to cache
+their occurs-check result (immutable chain, Weak-guarded
+pointer key) — that cache turned out to be dead code; see
+§15. Detail: BUILD-REPORT §42. Phone v2.2.3 gate went red
+221/222 (2026-12-19 21:14 WIB screenshot:
+`audit223_plain_deep_repeated_use_fast` full compile
+17.63s vs a 10s bound on the phone); v2.2.4 moved the
+deep-type timing tests to lex+parse+typecheck in-process
+(BUILD-REPORT §43). Phone v2.2.4 was never run.
+
+## 15. Plain-deep quadratic + gate calibration (v2.2.5, 2026-12-19)
+
+The v2.2.4 re-audit passed with warnings, no HIGH: warnings
+1-4 of §14 closed by execution (JSON index leak flat at
+8,512 KB vs 8,484 KB control; bare main guarded;
+OUT-OF-CLAIM quiet-visible; near-floor claim scoped), but
+warning 5 was open — the §14 occurs cache could never hit.
+`try_unify` reconstructed the other type's head
+(`Array(Rc::new(rest))`) before calling `occurs`, minting a
+fresh element Rc per call, so the cache key (element-Rc
+pointer) differed every time and the max-var branch was
+dead too; disabling the cache changed nothing. The
+v2.2.4 timing gate (10000x10000, deep < 4x shallow + 2s)
+masked it: the slack alone was ~6x the deep time.
+
+Fix: `try_unify` binds the variable to the original other
+type (var-to-var alias when that type is itself a bound
+variable — every consumer resolves through bindings), so
+clones of a binding's type share the element Rc and the
+cache key is identity-stable; the cache now stores only
+concrete chains (Weak-guarded pointer, no max-var branch).
+Gate recalibrated at 20000-deep x 20000 calls, min-of-3,
+deep < 3x shallow + 100ms: fails at v2.2.4 (deep 3.00s vs
+shallow 174ms, bound 622ms), passes fixed (deep ~130ms vs
+shallow ~114ms); disabling the cache lookup in a scratch
+copy measured deep 5.30s vs shallow 310ms, proving the
+cache is load-bearing. Compile-time only; the ownership
+invariant is untouched. Detail: BUILD-REPORT §44. Phone
+v2.2.5 + re-audit pending; HTTP after that audit.
