@@ -53,6 +53,22 @@ pub enum TokenKind {
     /// The keyword `del` (v2.1: builtin `del(m, "k")` — remove the
     /// entry, returns true/false for whether it existed).
     Del,
+    /// JSON builtins (v2.2): keywords like `len`/`has`, so they can
+    /// never be shadowed. `json_parse(s)`, `json_stringify(v)`,
+    /// `json_kind(v)`, `json_get(v, k)`, `json_at(v, i)`,
+    /// `json_len(v)`, `json_has(v, k)`, `json_as_int(v)`,
+    /// `json_as_string(v)`, `json_as_bool(v)`, `json_is_null(v)`.
+    JsonParse,
+    JsonStringify,
+    JsonKind,
+    JsonGet,
+    JsonAt,
+    JsonLen,
+    JsonHas,
+    JsonAsInt,
+    JsonAsString,
+    JsonAsBool,
+    JsonIsNull,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -422,6 +438,17 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "return" => TokenKind::Return,
                     "has" => TokenKind::Has,
                     "del" => TokenKind::Del,
+                    "json_parse" => TokenKind::JsonParse,
+                    "json_stringify" => TokenKind::JsonStringify,
+                    "json_kind" => TokenKind::JsonKind,
+                    "json_get" => TokenKind::JsonGet,
+                    "json_at" => TokenKind::JsonAt,
+                    "json_len" => TokenKind::JsonLen,
+                    "json_has" => TokenKind::JsonHas,
+                    "json_as_int" => TokenKind::JsonAsInt,
+                    "json_as_string" => TokenKind::JsonAsString,
+                    "json_as_bool" => TokenKind::JsonAsBool,
+                    "json_is_null" => TokenKind::JsonIsNull,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

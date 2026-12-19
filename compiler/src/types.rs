@@ -11,10 +11,10 @@
 //!
 //! Types: 64-bit integers, strings, booleans, (v0.5) arrays of
 //! any of those, nested, and (v2.1) maps with string keys and a
-//! homogeneous value type, nested the same way. There is no
-//! dynamic/heterogeneous value type: a JSON object with mixed
-//! value types does not typecheck yet — that is a later decision,
-//! not something inference should invent. Functions have NO type annotations, so
+//! homogeneous value type, nested the same way, and (v2.2) one
+//! dynamic JSON value type: `json_parse` produces it, the
+//! `json_*` accessors consume it, and it never mixes implicitly
+//! with numbers/strings/arrays/maps — extraction is explicit. Functions have NO type annotations, so
 //! their parameter and return types are INFERRED by unification
 //! (Hindley-Milner style): each parameter starts as a fresh type
 //! variable; the body constrains it (`x * x` forces `x` to be a
@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{BinOp, Expr, FnBody, FnDef, Program, Stmt, UnaryOp};
+use crate::ast::{BinOp, Expr, FnBody, FnDef, JsonOp, Program, Stmt, UnaryOp};
 use crate::diag::Diagnostic;
 
 /// A value type, shared by the HIR, the IR, and codegen.
@@ -68,6 +68,11 @@ pub enum IrType {
     /// runtime a map is a heap pointer to a header block; the value
     /// type is what codegen needs to print the values.
     Map(Box<IrType>),
+    /// A dynamic JSON value (v2.2): heap node, refcounted like a
+    /// container. Its runtime kind (null/bool/int/string/array/
+    /// object) is only known at runtime; the `json_*` accessors
+    /// check it there.
+    Json,
     /// The type could not be pinned down by inference. Compatible
     /// with everything in checks; codegen never has to print one
     /// (the checker rejects printing an unknown-typed value).
@@ -99,6 +104,7 @@ impl IrType {
             }
             IrType::Array(_) => "a deeply nested array".to_string(),
             IrType::Map(_) => "a deeply nested map".to_string(),
+            IrType::Json => "a JSON value".to_string(),
             IrType::Unknown => "a value of unknown type".to_string(),
         }
     }
@@ -116,6 +122,7 @@ impl IrType {
             }
             IrType::Array(_) => "deeply nested arrays".to_string(),
             IrType::Map(_) => "deeply nested maps".to_string(),
+            IrType::Json => "JSON values".to_string(),
             IrType::Unknown => "values of unknown type".to_string(),
         }
     }
@@ -135,6 +142,7 @@ enum Ty {
     // compile time goes polynomial (audit v2.1.2 residual).
     Array(Rc<Ty>),
     Map(Rc<Ty>),
+    Json,
     // Never constructed today; kept so unify/ir_ty semantics for
     // an unconstrained type stay explicit if a producer appears.
     #[allow(dead_code)]
@@ -243,6 +251,14 @@ pub enum HirExpr {
         map: Box<HirExpr>,
         key: Box<HirExpr>,
     },
+    /// A JSON builtin (v2.2). `ty` is the result type: Json for
+    /// parse/get/at, Str for stringify/kind/as_string, Int for
+    /// len/as_int, Bool for has/as_bool/is_null.
+    JsonBuiltin {
+        op: JsonOp,
+        args: Vec<HirExpr>,
+        ty: IrType,
+    },
 }
 
 impl HirExpr {
@@ -259,7 +275,8 @@ impl HirExpr {
             | HirExpr::ArrayLit { ty, .. }
             | HirExpr::Index { ty, .. }
             | HirExpr::Push { ty, .. }
-            | HirExpr::MapLit { ty, .. } => Some(ty),
+            | HirExpr::MapLit { ty, .. }
+            | HirExpr::JsonBuiltin { ty, .. } => Some(ty),
             _ => None,
         }
     }
@@ -282,6 +299,7 @@ impl HirExpr {
             HirExpr::Push { ty, .. } => ty.clone(),
             HirExpr::MapLit { ty, .. } => ty.clone(),
             HirExpr::Has { .. } | HirExpr::Del { .. } => IrType::Bool,
+            HirExpr::JsonBuiltin { ty, .. } => ty.clone(),
         }
     }
 }
@@ -525,6 +543,7 @@ impl<'a> Checker<'a> {
             Ty::Map(elem) if depth < 3 => IrType::Map(Box::new(self.ir_ty_at(elem, depth + 1))),
             Ty::Array(_) => IrType::Array(Box::new(IrType::Unknown)),
             Ty::Map(_) => IrType::Map(Box::new(IrType::Unknown)),
+            Ty::Json => IrType::Json,
             Ty::Unknown | Ty::Var(_) => IrType::Unknown,
         }
     }
@@ -592,7 +611,10 @@ impl<'a> Checker<'a> {
                 // Scalars only here (containers matched above);
                 // never derived PartialEq on Ty, which would
                 // deep-compare nested types on a kind mismatch.
-                (Ty::Int, Ty::Int) | (Ty::Str, Ty::Str) | (Ty::Bool, Ty::Bool) => Act::Done,
+                (Ty::Int, Ty::Int)
+                | (Ty::Str, Ty::Str)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::Json, Ty::Json) => Act::Done,
                 _ => Act::Conflict,
             }
         };
@@ -632,7 +654,7 @@ impl<'a> Checker<'a> {
             Err(UnifyFail::Infinite) => Err(self.err(
                 line,
                 column,
-                "this would need an infinite type: a value cannot be an array or map of itself (reference cycles are impossible by construction; check the recursive call)",
+                "this would need an infinite type: a value cannot be an array, map or JSON value of itself (reference cycles are impossible by construction; check the recursive call)",
             )),
         }
     }
@@ -860,6 +882,16 @@ impl<'a> Checker<'a> {
                                     *column,
                                     format!(
                                         "cannot compare maps with '{}' (compare values or lengths instead)",
+                                        op_str(*op)
+                                    ),
+                                ));
+                            }
+                            Ty::Json => {
+                                return Err(self.err(
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_string/json_as_bool, or compare json_stringify output lengths)",
                                         op_str(*op)
                                     ),
                                 ));
@@ -1159,6 +1191,13 @@ impl<'a> Checker<'a> {
                             (elem, false)
                         }
                     }
+                    Ty::Json => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "cannot index a JSON value with '[...]' (use json_get(v, \"key\") for objects or json_at(v, i) for arrays)",
+                        ));
+                    }
                     Ty::Str => {
                         return Err(self.err(
                             *line,
@@ -1229,6 +1268,13 @@ impl<'a> Checker<'a> {
                 let (hir_value, ty) = self.check_expr(value)?;
                 let is_string = match self.head(&ty) {
                     Ty::Array(_) | Ty::Map(_) => false,
+                    Ty::Json => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "len(...) does not measure a JSON value (use json_len(v) for a JSON array or object)",
+                        ));
+                    }
                     Ty::Str => true,
                     Ty::Var(v) => {
                         // Not pinned down yet: `len` treats the value
@@ -1293,7 +1339,7 @@ impl<'a> Checker<'a> {
                                 vl,
                                 vc,
                                 format!(
-                                    "map values must all have the same type (found {} and {}; Grass maps are homogeneous — there is no mixed-value type yet)",
+                                    "map values must all have the same type (found {} and {}; Grass maps are homogeneous — use json_parse for mixed JSON values)",
                                     ed, ad
                                 ),
                             )?;
@@ -1353,6 +1399,50 @@ impl<'a> Checker<'a> {
                         key: Box::new(hir_key),
                     },
                     Ty::Bool,
+                ))
+            }
+            Expr::JsonBuiltin { op, args, line, column } => {
+                // (expected arg types, result type) per op. An
+                // unproven argument is pinned by unification, like
+                // has/del pin a map: `fn f(v) => json_as_int(v)`
+                // makes v a JSON value at every call.
+                let (expected, result): (&[Ty], Ty) = match op {
+                    JsonOp::Parse => (&[Ty::Str], Ty::Json),
+                    JsonOp::Stringify | JsonOp::Kind | JsonOp::AsString => {
+                        (&[Ty::Json], Ty::Str)
+                    }
+                    JsonOp::Get | JsonOp::At => {
+                        if matches!(op, JsonOp::Get) {
+                            (&[Ty::Json, Ty::Str], Ty::Json)
+                        } else {
+                            (&[Ty::Json, Ty::Int], Ty::Json)
+                        }
+                    }
+                    JsonOp::Len | JsonOp::AsInt => (&[Ty::Json], Ty::Int),
+                    JsonOp::Has => (&[Ty::Json, Ty::Str], Ty::Bool),
+                    JsonOp::AsBool | JsonOp::IsNull => (&[Ty::Json], Ty::Bool),
+                };
+                let mut hir_args = Vec::new();
+                for (arg, want) in args.iter().zip(expected.iter()) {
+                    let (hir_arg, arg_ty) = self.check_expr(arg)?;
+                    let ad = self.describe(&arg_ty);
+                    let wd = self.describe(want);
+                    self.unify_or(
+                        &arg_ty,
+                        want,
+                        *line,
+                        *column,
+                        format!("{}(...) needs {} (found {})", op.name(), wd, ad),
+                    )?;
+                    hir_args.push(hir_arg);
+                }
+                Ok((
+                    HirExpr::JsonBuiltin {
+                        op: *op,
+                        args: hir_args,
+                        ty: self.ir_ty(&result),
+                    },
+                    result,
                 ))
             }
         }
@@ -1717,6 +1807,13 @@ impl<'a> Checker<'a> {
                         self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                         (elem, false)
                     }
+                    Ty::Json => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "'for' cannot walk a JSON value (walk json_len(v) with json_at(v, i), or extract values first)",
+                        ));
+                    }
                     other => {
                         return Err(self.err(
                             *line,
@@ -1810,7 +1907,7 @@ impl<'a> Checker<'a> {
                         return Err(self.err(
                             line,
                             column,
-                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, an array or a map instead)",
+                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, an array, a map or a JSON value instead)",
                         ));
                     }
                     Ty::Array(elem) => match self.head(&elem) {
@@ -1999,6 +2096,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::MapLit { line, column, .. } => (*line, *column),
         Expr::Has { line, column, .. } => (*line, *column),
         Expr::Del { line, column, .. } => (*line, *column),
+        Expr::JsonBuiltin { line, column, .. } => (*line, *column),
     }
 }
 
@@ -2068,6 +2166,11 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
         Expr::Has { map, key, .. } | Expr::Del { map, key, .. } => {
             collect_calls(map, out);
             collect_calls(key, out);
+        }
+        Expr::JsonBuiltin { args, .. } => {
+            for arg in args {
+                collect_calls(arg, out);
+            }
         }
         _ => {}
     }
@@ -2258,6 +2361,17 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                     *column,
                     format!(
                         "cannot compare maps with '{}' (compare values or lengths instead)",
+                        op
+                    ),
+                )]);
+            }
+            Ty::Json => {
+                return Err(vec![Diagnostic::new(
+                    file,
+                    *line,
+                    *column,
+                    format!(
+                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_string/json_as_bool, or compare json_stringify output lengths)",
                         op
                     ),
                 )]);

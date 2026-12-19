@@ -2048,3 +2048,83 @@ expect banner v2.1.6, Rust 207 passed, Go 21 passed, harness
 should stop it (exit 130) instead of orphaning it. Bionic
 getrlimit/pthread behavior still only confirmable on the
 phone.
+
+## 39. JSON dynamic value (v2.2.0, 2026-12-19)
+
+Context: the v2.1.6 re-audit (target `9b94f89`) PASSED WITH
+WARNINGS, no HIGH. Phone v2.1.6 gate RED 206/207 (screenshot
+2026-12-19 02:43 WIB): the recursion-fallback test's
+`ulimit -v 65536` prevents `exec` itself under bionic/Scudo
+(`exec: Out of space`, exit 2, empty stdout) — a
+test-portability defect repeating the v2.0.0 trap, no product
+defect shown. The owner chose "Langsung JSON" (dynamic value
+design) with the v2.1.6 MEDIUMs deferred except that
+phone-gate fix. Deferred, named so they are not silently
+dropped: test.sh env validation (`00`/huge orphaning the
+stage), verbose-mode ignored-tests gate parity, the recursion
+fallback floor segfaulting below ~48 KiB host stack, the
+big-frame guard-order segfault, and polymorphic
+deep-signature quadratic compile time.
+
+API (all keywords, `len`/`push`/`has`/`del` precedent):
+`json_parse(s)`, `json_stringify(v)`, `json_kind(v)`,
+`json_get(v, "key")`, `json_at(v, i)`, `json_len(v)`,
+`json_has(v, "key")`, `json_as_int(v)`, `json_as_string(v)`,
+`json_as_bool(v)`, `json_is_null(v)`. `print(json)` is the
+compact stringify form. JSON is its own type; mixing with
+int/string/array/map, indexing it, `len()` on it, comparing
+it, or iterating it are compile errors naming the accessor to
+use. Numbers are i64 integers only: a fraction/exponent is a
+clean parse error naming the limit (no float type, no silent
+truncation), out-of-range integers likewise;
+`-9223372036854775808` parses. Full grammar: escapes incl.
+`\u` + surrogate pairs to UTF-8, `\u0000` rejected (Grass
+strings cannot hold NUL), duplicate keys last-wins keeping
+first position, nesting limit 128 (bounded recursion, clean
+error), trailing garbage rejected, errors carry the byte
+position. Wrong-kind/missing-key/out-of-range are clean
+stdout messages + exit 1, never a crash. No constructors or
+mutation API yet — parse is the only way in; stated in README.
+
+RC: node words `[refcount][length][shape][kind][payload]
+[children...]`; shape 4 = branch (array/object, counted
+children), shape 5 = leaf (string leaf owns its payload copy;
+object keys are owned copies). Release dispatches shape >= 4
+to the JSON walk; `json_get`/`json_at` retain the child
+before returning, so children outlive released parents.
+Cycles impossible (parser-built tree, no mutation). Arrays/
+maps of JSON are ordinary counted-children containers.
+Strings returned to Grass are interned (never freed; bounded
+by distinct returned strings — same stated trade-off as
+interned loop keys). Implementation honesty: parser/
+stringifier/accessors are an embedded C runtime
+(`compiler/src/json_runtime.c`, `include_str!`), written
+beside the object and compiled by the existing system `cc`
+link step only when a program uses JSON, removed afterwards;
+non-JSON programs link exactly as before. Writing the parser
+in Cranelift IR was rejected as disproportionate; `cc` is
+already a hard dependency of every build.
+
+Phone-gate fix: `audit215_recursion_fallback_small_stack_
+guarded` now probes a trivial program under the same
+`ulimit -v` cap first; where the cap prevents exec it prints
+a loud SKIP line (visible in verbose/failure output; quiet
+test.sh hides passing-test stderr — stated, not hidden) and
+returns. All ulimit chains use `&&` (closes the auditor's
+vacuous-pass LOW).
+
+Tests first / fail-at-base: the five `json_*` Rust tests and
+the JSON harness shapes cannot pass at `9b94f89` by
+construction — the builtins do not exist there (unknown
+identifier / parse failure), which is the fail-at-base
+mechanism for a feature release. Counts: 233 tests (212 Rust
++ 21 Go), harness 567/567 (462 enum incl. 24 JSON + 12
+negative + 56 corpus + 37 leak incl. 6 JSON), leak-allowed 0,
+VA and forced RSS. `examples/json.grass` added (14 examples).
+
+Verification (VM): recorded with the v2.2.0 commit; this
+section is the in-repo record. Phone v2.2.0 NOT VERIFIED:
+expect banner v2.2.0, Rust 212 passed (recursion-fallback
+test passing or loud-skipping on bionic), Go 21 passed,
+harness 567/567 `rss`. Bionic `cc` compiling the embedded
+JSON runtime is confirmable only on the phone.

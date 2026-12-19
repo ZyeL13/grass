@@ -1,0 +1,10 @@
+fn main() {
+    v := json_parse("{\"items\": [10, 20], \"label\": \"x\"}")
+    child := json_get(v, "items")
+    label := json_as_string(json_get(v, "label"))
+    v = json_parse("null")
+    e := [777]
+    print(json_as_int(json_at(child, 1)))
+    print(label)
+    print(e)
+}

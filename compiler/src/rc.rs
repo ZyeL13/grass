@@ -24,12 +24,16 @@
 //! (-1 scalar/string, >= 0 container shape); retain/release of such
 //! a value is conditional on the tag, so polymorphic values are
 //! exact too — no declared-leak corner, no boundary clones, no
-//! dialog. `--interactive` / `--strict` / `grass.policy` are
+//! dialog. JSON values (v2.2) are counted containers (shape
+//! 4/5 nodes, see ir.rs): the same store rule applies, get/at
+//! return a retained child, and parse returns a fresh tree.
+//! `--interactive` / `--strict` / `grass.policy` are
 //! accepted but inert: there is no ownership trade-off left to
 //! ask about.
 
 use std::collections::HashMap;
 
+use crate::ast::JsonOp;
 use crate::ir::{IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam, ShapeSpec};
 use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
 
@@ -115,7 +119,7 @@ impl Proof {
 
 fn ty_proof(ty: &IrType) -> Proof {
     match ty {
-        IrType::Array(_) | IrType::Map(_) => Proof::container(),
+        IrType::Array(_) | IrType::Map(_) | IrType::Json => Proof::container(),
         IrType::Int | IrType::Str | IrType::Bool => Proof::scalar(),
         IrType::Unknown => Proof::default(),
     }
@@ -136,19 +140,23 @@ fn ty_proof(ty: &IrType) -> Proof {
 fn shape_of_ty(ty: &IrType) -> i64 {
     match ty {
         IrType::Array(elem) => {
-            if matches!(**elem, IrType::Array(_) | IrType::Map(_)) {
+            if matches!(**elem, IrType::Array(_) | IrType::Map(_) | IrType::Json) {
                 2
             } else {
                 0
             }
         }
         IrType::Map(elem) => {
-            if matches!(**elem, IrType::Array(_) | IrType::Map(_)) {
+            if matches!(**elem, IrType::Array(_) | IrType::Map(_) | IrType::Json) {
                 3
             } else {
                 1
             }
         }
+        // Tag only: a JSON node's header shape is 4 (branch) or
+        // 5 (leaf); both are >= 0, i.e. counted. The exact value
+        // travels in the header, never in the tag.
+        IrType::Json => 4,
         _ => -1,
     }
 }
@@ -405,6 +413,19 @@ impl<'a> Infer<'a> {
             HirExpr::Has { map, key } | HirExpr::Del { map, key } => {
                 changed |= self.scan_expr(func, map, Proof::container());
                 changed |= self.scan_expr(func, key, Proof::scalar());
+            }
+            HirExpr::JsonBuiltin { op, args, .. } => {
+                for (i, arg) in args.iter().enumerate() {
+                    // json_parse's argument is a string; every
+                    // other op's first argument is a JSON value
+                    // (counted), second arguments are scalars.
+                    let ctx = if i == 0 && *op != JsonOp::Parse {
+                        Proof::container()
+                    } else {
+                        Proof::scalar()
+                    };
+                    changed |= self.scan_expr(func, arg, ctx);
+                }
             }
             HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
         }
@@ -1318,6 +1339,55 @@ impl<'a> Lower<'a> {
                     tag: None,
                     own: Own::Scalar,
                     kind: Kind::Scalar,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::JsonBuiltin { op, args, ty } => {
+                // Materialise arguments (the JSON argument as a
+                // counted container, scalars as scalars) and emit
+                // the call NOW into a result temp, so errors and
+                // evaluation order match the source position. A
+                // Json result is owned: parse allocates a fresh
+                // tree, get/at retain the child in the runtime,
+                // so the result survives the argument temp's
+                // release at the enclosing flush.
+                let mut arg_slots = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let e = self.eval(arg, out);
+                    let dest = if i == 0 && *op != JsonOp::Parse {
+                        Kind::Container
+                    } else {
+                        Kind::Scalar
+                    };
+                    let m = self.materialise(e, dest, out);
+                    arg_slots.push(m.temp.expect("materialised json argument"));
+                }
+                let slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot,
+                    value: IrExpr::JsonCall {
+                        op: *op,
+                        args: arg_slots,
+                        ty: ty.clone(),
+                    },
+                });
+                let kind = ty_proof(ty).kind();
+                let own = if kind == Kind::Container {
+                    Own::Owned
+                } else {
+                    Own::Scalar
+                };
+                if own == Own::Owned {
+                    self.pending.push((slot, None));
+                }
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own,
+                    kind,
                     temp: Some(slot),
                 }
             }

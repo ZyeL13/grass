@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.1.6";
+const VERSION: &str = "2.2.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.1.6, maps + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.0, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -2383,7 +2383,7 @@ mod tests {
             ),
             (
                 "fn main() { m := {\"a\": 1, \"b\": \"x\"}; print(m) }",
-                "1:32: map values must all have the same type (found a number and a string; Grass maps are homogeneous — there is no mixed-value type yet)",
+                "1:32: map values must all have the same type (found a number and a string; Grass maps are homogeneous — use json_parse for mixed JSON values)",
             ),
         ];
         for (src, expected) in cases {
@@ -3961,6 +3961,36 @@ mod tests {
         // cleanly with exit 1 + stderr diagnostic, shallow
         // recursion still runs exactly, never a signal.
         let dir = test_dir("audit215-rec-fallback");
+        // Portability probe (v2.2.0): on Termux/bionic the
+        // 64 MiB address-space cap itself makes execve fail with
+        // ENOMEM (Scudo VA reservations), so the program never
+        // starts and the assertions below prove nothing — the
+        // v2.1.6 phone gate went red 206/207 on exactly this.
+        // Probe with a trivial program under the same caps: if
+        // it cannot even exec, skip LOUDLY (the fallback is then
+        // unverified on this platform, stated, not hidden). The
+        // `&&` chain also closes the vacuous-pass path: a failed
+        // ulimit no longer execs uncapped.
+        let probe_input = write_source(&dir, "probe.grass", "fn main() { print(7) }\n");
+        let probe_out = dir.join("probe");
+        compile_file(&probe_input, &probe_out, false).expect("probe must compile");
+        let mut probe_cmd = Command::new("sh");
+        probe_cmd
+            .arg("-c")
+            .arg("ulimit -v 65536 && ulimit -s 512 && exec \"$0\"")
+            .arg(&probe_out);
+        let (probe_stdout, probe_stderr, probe_code) = run_capture(probe_cmd, &dir, 60);
+        if probe_code != 0 || probe_stdout != "7\n" {
+            eprintln!(
+                "SKIP audit215_recursion_fallback_small_stack_guarded: \
+                 ulimit -v 65536 prevents exec on this platform \
+                 (probe exit {probe_code}, stdout {probe_stdout:?}, \
+                 stderr {probe_stderr:?}); recursion fallback is \
+                 UNVERIFIED here"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         let input = write_source(
             &dir,
             "prog.grass",
@@ -3972,7 +4002,7 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(format!(
-                    "ulimit -v 65536; ulimit -s {stack_kb}; exec \"$0\""
+                    "ulimit -v 65536 && ulimit -s {stack_kb} && exec \"$0\""
                 ))
                 .arg(&out);
             let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
@@ -3995,10 +4025,132 @@ mod tests {
         compile_file(&input, &out, false).expect("shallow program must compile");
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg("ulimit -v 65536; ulimit -s 512; exec \"$0\"")
+            .arg("ulimit -v 65536 && ulimit -s 512 && exec \"$0\"")
             .arg(&out);
         let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
         assert_eq!((stdout.as_str(), code), ("100\n", 0), "stderr: {stderr:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- JSON dynamic value (v2.2.0) ----
+
+    #[test]
+    fn json_parse_access_stringify_roundtrip() {
+        let (stdout, code) = compile_and_run(
+            "json-roundtrip",
+            "fn main() {\n v := json_parse(\"{\\\"name\\\": \\\"zyel\\\", \\\"age\\\": 30, \\\"tags\\\": [\\\"a\\\", true, null], \\\"nested\\\": {\\\"x\\\": -5}}\")\n print(json_kind(v))\n print(json_as_string(json_get(v, \"name\")))\n print(json_as_int(json_get(v, \"age\")) + 1)\n print(json_len(json_get(v, \"tags\")))\n print(json_kind(json_at(json_get(v, \"tags\"), 2)))\n print(json_is_null(json_at(json_get(v, \"tags\"), 2)))\n print(json_as_bool(json_at(json_get(v, \"tags\"), 1)))\n print(json_has(v, \"nested\"))\n print(json_has(v, \"nope\"))\n print(json_stringify(v))\n print(v)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "object\nzyel\n31\n3\nnull\ntrue\ntrue\ntrue\nfalse\n{\"name\":\"zyel\",\"age\":30,\"tags\":[\"a\",true,null],\"nested\":{\"x\":-5}}\n{\"name\":\"zyel\",\"age\":30,\"tags\":[\"a\",true,null],\"nested\":{\"x\":-5}}\n"
+        );
+    }
+
+    #[test]
+    fn json_escapes_unicode_and_duplicate_keys() {
+        let (stdout, code) = compile_and_run(
+            "json-escapes",
+            "fn main() {\n print(json_as_string(json_parse(\"\\\"a\\\\u0041\\\\n\\\\\\\"b\\\\\\\"\\\\\\\\\\\\/\\\"\")))\n print(json_stringify(json_parse(\"\\\"x\\\\u00e9\\\\ud83d\\\\ude00\\\"\")))\n print(json_stringify(json_parse(\"{\\\"a\\\": 1, \\\"b\\\": 2, \\\"a\\\": 3}\")))\n print(json_as_int(json_parse(\"-9223372036854775808\")))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "aA\n\"b\"\\/\n\"x\u{e9}\u{1f600}\"\n{\"a\":3,\"b\":2}\n-9223372036854775808\n"
+        );
+    }
+
+    #[test]
+    fn json_in_containers_functions_and_aliasing() {
+        // JSON values in arrays/maps, through polymorphic and
+        // json-pinned functions, aliased and reassigned: exact
+        // stdout; leak exactness is the harness's job.
+        let (stdout, code) = compile_and_run(
+            "json-containers",
+            "fn id(x) => x\nfn age(v) => json_as_int(json_get(v, \"age\"))\nfn main() {\n v := json_parse(\"{\\\"age\\\": 41, \\\"items\\\": [1, 2]}\")\n print(age(v))\n print(json_as_int(id(json_parse(\"7\"))))\n print(id(3))\n a := [v, json_parse(\"[9]\")]\n print(a)\n m := {\"j\": v}\n print(age(m[\"j\"]))\n b := v\n v = json_parse(\"null\")\n print(age(b))\n print(json_kind(v))\n child := json_get(b, \"items\")\n b = json_parse(\"0\")\n print(json_as_int(json_at(child, 1)))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "41\n7\n3\n[{\"age\":41,\"items\":[1,2]}, [9]]\n41\n41\nnull\n2\n"
+        );
+    }
+
+    #[test]
+    fn json_runtime_errors_are_clean() {
+        for (name, src, want) in [
+            ("json-err-kind", "fn main() { print(json_as_int(json_parse(\"\\\"x\\\"\"))) }\n",
+             "grass: json_as_int needs an int (found string)\n"),
+            ("json-err-key", "fn main() { print(json_get(json_parse(\"{}\"), \"k\")) }\n",
+             "grass: json key not found: \"k\"\n"),
+            ("json-err-at", "fn main() { print(json_at(json_parse(\"[1] \"), 5)) }\n",
+             "grass: json index 5 out of bounds (array length 1)\n"),
+            ("json-err-float", "fn main() { print(json_parse(\"1.5\")) }\n",
+             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
+            ("json-err-exp", "fn main() { print(json_parse(\"1e3\")) }\n",
+             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
+            ("json-err-overflow", "fn main() { print(json_parse(\"9223372036854775808\")) }\n",
+             "grass: json parse error at byte 0: integer out of range (Grass numbers are 64-bit integers)\n"),
+            ("json-err-trailing", "fn main() { print(json_parse(\"1 2\")) }\n",
+             "grass: json parse error at byte 2: trailing characters after the JSON value\n"),
+            ("json-err-len", "fn main() { print(json_len(json_parse(\"3\"))) }\n",
+             "grass: json_len needs an array or object (found int)\n"),
+        ] {
+            let (stdout, code) = compile_and_run(name, src);
+            assert_eq!((stdout.as_str(), code), (want, 1), "{name}");
+        }
+        // Nesting past the limit is a clean error, not a crash.
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let src = format!("fn main() {{ print(json_parse(\"{deep}\")) }}\n");
+        let (stdout, code) = compile_and_run("json-err-deep", &src);
+        assert_eq!(code, 1);
+        assert!(stdout.contains("nesting too deep (limit 128)"), "{stdout}");
+    }
+
+    #[test]
+    fn json_type_mixing_is_compile_error() {
+        for (name, src, needle) in [
+            (
+                "json-mix-add",
+                "fn main() { v := json_parse(\"1\") print(v + 1) }\n",
+                "needs numbers on both sides (found a JSON value",
+            ),
+            (
+                "json-mix-eq",
+                "fn main() { v := json_parse(\"1\") print(v == v) }\n",
+                "cannot compare JSON values",
+            ),
+            (
+                "json-mix-index",
+                "fn main() { v := json_parse(\"{}\" ) print(v[\"a\"]) }\n",
+                "cannot index a JSON value",
+            ),
+            (
+                "json-mix-len",
+                "fn main() { v := json_parse(\"[]\") print(len(v)) }\n",
+                "len(...) does not measure a JSON value",
+            ),
+            (
+                "json-mix-array",
+                "fn main() { a := [1, json_parse(\"2\")] print(a) }\n",
+                "array elements must all have the same type",
+            ),
+            (
+                "json-mix-parse",
+                "fn main() { print(json_parse(1)) }\n",
+                "json_parse(...) needs a string",
+            ),
+            (
+                "json-mix-arg",
+                "fn f(v) => json_as_int(v)\nfn main() { print(f(1)) }\n",
+                "expects a JSON value",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
     }
 }

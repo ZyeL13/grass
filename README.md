@@ -1,4 +1,4 @@
-# Grass v2.1.6 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.0 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -76,9 +76,9 @@ semantics, stated plainly.
 
 Maps (v2.1.0) have string keys and one homogeneous value type per
 map, inferred like arrays: `{"ana": 10, "budi": 7}` is a map of
-numbers, `{"row": [7]}` a map of arrays. There is no mixed-value
-(heterogeneous JSON-style) type yet — that is a later decision, and
-mixing value types is a compile error that says so. The empty map
+numbers, `{"row": [7]}` a map of arrays. Mixed value types
+are a compile error that says so — heterogeneous data is the JSON
+value type below. The empty map
 `{}` takes its value type from context, like `[]`. Keys are any
 string expression, not only literals. `m["ana"]` reads (a missing
 key prints `grass: key not found: "ana"` and exits 1, like an
@@ -114,6 +114,44 @@ behaviour; HM inference has no union types) — write `has(m, "a")`
 once to pin a parameter as a map before walking it. See
 `examples/maps.grass`.
 
+JSON values (v2.2.0) are one dynamic type, created only by
+`json_parse(string)` and consumed through keyword accessors (like
+`len`/`push`/`has`/`del`, so variables named `json_parse` etc. no
+longer parse): `json_stringify(v)` -> string, `json_kind(v)` ->
+`"null"`/`"bool"`/`"int"`/`"string"`/`"array"`/`"object"`,
+`json_get(v, "key")` and `json_at(v, i)` -> JSON value,
+`json_len(v)` (array/object), `json_has(v, "key")`,
+`json_as_int(v)` / `json_as_string(v)` / `json_as_bool(v)`, and
+`json_is_null(v)`. `print(v)` prints the compact stringify form.
+Mixing a JSON value with numbers/strings/arrays/maps is a compile
+error naming the fix; extraction is always explicit. Numbers are
+**64-bit integers only** — Grass has no float type, so a fraction
+or exponent is a clean parse error naming that limit (never silent
+truncation), and an integer beyond i64 is a clean error too.
+Parse errors carry the byte position (`grass: json parse error at
+byte N: ...`, exit 1); nesting is limited to 128 (clean error, no
+stack overflow on adversarial input); duplicate object keys are
+last-wins keeping the first position; `\u` escapes including
+surrogate pairs decode to UTF-8; a `\u0000` is rejected (Grass
+strings cannot hold NUL). Stringify is compact, preserves object
+insertion order, and escapes correctly. Wrong-kind access, a
+missing key, and an out-of-range index are clean runtime errors
+with exit 1, never a crash. JSON values are reference-counted
+trees (cycles impossible: the parser builds a tree and there is
+no mutation API yet), alias and share like arrays/maps, and live
+in arrays, maps, functions and returns exactly; a child taken
+with `json_get`/`json_at` stays valid after its parent is
+reassigned. Strings returned by `json_stringify`/`json_as_string`
+are interned copies (Grass strings are never freed), so the
+intern table holds one copy per distinct returned string for the
+process lifetime — the same stated trade-off as interned loop
+keys, bounded by distinct strings the program produces.
+Implementation, stated plainly: the parser/stringifier/accessors
+are a small embedded C runtime (`compiler/src/json_runtime.c`)
+compiled by the same system `cc` link step, only for programs
+that use JSON; non-JSON programs are unchanged. See
+`examples/json.grass`.
+
 Ownership (v2.0.0, reference counting): `b := a` *shares* the
 array or map — both names stay usable, and a write through one is visible
 through the other. There are no moves and no use-after-move errors.
@@ -134,21 +172,22 @@ word in flight for polymorphic values only. See
 The invariant: **refcount equals live references** (slots +
 elements/values + temporaries + in-flight arguments/returns), freed
 exactly at zero. Evidence, honestly bounded: a proof harness
-(`harness/`) with an independent oracle interpreter checks 529
-programs — exhaustive enumeration to a stated bound (438 generated:
+(`harness/`) with an independent oracle interpreter checks 567
+programs — exhaustive enumeration to a stated bound (462 generated:
 array and map producers × placements + return-escape bodies ×
 caller forms, depth ≤3, sentinel-observed, plus for-name-reuse,
-early-return/break/continue heap, and depth-4 shapes), 8
+early-return/break/continue heap, depth-4 shapes, and 24 JSON
+shapes), 12
 compile-error-expected negatives (cycle rejection, deep-nesting
-diagnostic), the trigger corpus (52: round 4–11 shapes, map
-shapes, and the v2.1 audit F1 shapes), and 31 leak shapes flat
+diagnostic, JSON mixing), the trigger corpus (56: round 4–11 shapes, map
+shapes, the v2.1 audit F1 shapes, and JSON shapes), and 37 leak shapes flat
 under a memory cap (including nesting past depth 62). The full
 gate asserts its exact program counts and every program's stderr,
 so it cannot shrink silently; a `--limit` run is a dev loop, not
 the gate. The harness was built first and proven against
 v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
 then-334 programs); under RC, extended with map shapes in v2.1.0
-and the v2.1 audit shapes in v2.1.2, it passes 529/529 with no
+and the v2.1 audit shapes in v2.1.2, it passes 567/567 with no
 leak allowances. That is exhaustive-to-the-bound evidence, not a formal
 proof — ASan/Valgrind/enumeration are dynamic detection, and the
 claim is exactly as strong as the bound in `harness/README.md`.
@@ -168,11 +207,12 @@ fn main() {
 v1.0.0 froze the grammar; v2.0.0 kept it byte-for-byte and changed
 only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
-grammar change since the freeze (maps), hence the minor bump. What
-exists is tested (228 automated tests + the 529-program proof
+grammar change since the freeze (maps), hence the minor bump;
+v2.2.0 adds the JSON value type the same way. What
+exists is tested (233 automated tests + the 567-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
-JSON/HTTP arc — parked behind the independent audit of v2.1.6
+HTTP arc — parked behind the independent audit of v2.2.0
 (the v2.1 audit rejected RC as shipped in v2.1.1 on
 F1/RC-1/F2/RC-3; v2.1.2 fixed those and its re-audit passed
 with warnings — compile-time polynomial on statement-chained
@@ -196,7 +236,16 @@ fixes those three: interrupt kills the stage group and exits
 130/143 with the lock held until the stage dies, dedicated
 thread attempts shrink 64/16/4 MiB with an inline budget
 derived from the actual host stack limit, and type checking
-resolves only type heads. Phone v2.1.6 NOT VERIFIED).
+resolves only type heads. Phone v2.1.6 NOT VERIFIED — its gate went red 206/207 on a
+test-portability defect: the recursion-fallback test's
+`ulimit -v` prevents `exec` itself under bionic/Scudo, the same
+trap as v2.0.0; v2.2.0 probes first and skips loudly where the
+cap breaks exec, so the phone gate can go green. The v2.1.6
+re-audit passed with warnings; its remaining MEDIUMs (test.sh
+env validation, verbose-mode gate parity, the fallback floor
+below ~48 KiB host stack, big-frame guard order, polymorphic
+deep-signature quadratic) stay deferred by the owner's choice —
+JSON first — and are listed in BUILD-REPORT §39).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -227,7 +276,7 @@ dangling symlink still errors) but inert, with a one-line note —
 old invocations keep working and change nothing. See
 `examples/dialog.grass`.
 
-The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in v2.1.0) is exactly this shape:
+The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in v2.1.0, JSON builtins in v2.2.0) is exactly this shape:
 
 ```text
 program     := fn_def+
@@ -257,15 +306,17 @@ primary     := number | string | "true" | "false" | ident | call
              | array_literal | map_literal | "len" "(" expr ")"
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
+             | json_builtin "(" expr ["," expr] ")"   // json_parse etc.
              | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
 map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
 call        := ident "(" [expr ("," expr)*] ")"
 ```
 
-Values are 64-bit integers, strings, booleans, arrays of those, and
-maps from strings to one homogeneous value type (nested containers
-work; printing them does not — print the elements/values).
+Values are 64-bit integers, strings, booleans, arrays of those,
+maps from strings to one homogeneous value type, and JSON values
+(nested containers work; printing them does not — print the
+elements/values; JSON prints in stringify form).
 Anything else is a clean diagnostic, not a crash. Deliberate limits
 (each with a diagnostic, never a silent miscompile): no string,
 array, or map comparison, no string indexing, no chained comparisons
@@ -423,10 +474,10 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.1.0
+## What is deliberately NOT in v2.2.0
 
-- Heterogeneous (JSON-style) map values, package manager, modules,
-  imports
+- JSON constructors/mutation (parse is the only way in), floats,
+  package manager, modules, imports, HTTP
 - LSP / `grass test`
 - Type annotations, custom types, string/array comparison,
   string indexing, `main:` as an entry point (`fn main()` stays)
@@ -482,6 +533,7 @@ grass/
 ├── examples/blockfn.grass  the v0.9 proof program (block functions)
 ├── examples/sieve.grass  the v1.0 proof program (sieve + stats)
 ├── examples/maps.grass  the v2.1.0 proof program (maps, has/del, key iteration)
+├── examples/json.grass  the v2.2.0 proof program (JSON parse/access/stringify)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -498,11 +550,12 @@ grass/
 │       ├── rc.rs        HIR -> RC placement (retain/release, shape tags)
 │       ├── ir.rs        Grass IR (slots + RC instructions)
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
+│       ├── json_runtime.c  embedded JSON runtime (linked only when used)
 │       └── diag.rs      diagnostics (human + JSON)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 │   ├── oracle.py        independent interpreter (shared-reference semantics)
-│   ├── enumerate.py     529-program gate vs a given grassc
-│   ├── corpus/          trigger programs (52: rounds 4–11 + maps + F1)
+│   ├── enumerate.py     567-program gate vs a given grassc
+│   ├── corpus/          trigger programs (56: rounds 4–11 + maps + F1 + JSON)
 │   └── V106-RESULTS.md  harness vs v1.0.6 (catches round-11 HIGHs)
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
 └── scripts/
@@ -517,7 +570,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-228 automated tests (207 Rust + 21 Go) plus the 529-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+233 automated tests (212 Rust + 21 Go) plus the 567-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -561,7 +614,11 @@ grass/
   escape after delete/drop, missing key exit 1, map type errors
   including polymorphic equality and immutable del, map cycles as
   occurs-check type errors, map insert/update/delete freed in a
-  loop under a memory cap), audit-round
+  loop under a memory cap), JSON end to end (parse/access/
+  stringify roundtrip, escapes and surrogate pairs, duplicate
+  keys, i64 bounds, containers/functions/aliasing, clean runtime
+  and parse errors with exact messages, type-mixing compile
+  errors), audit-round
   regression shapes from rounds 6–10 re-asserted under sharing
   semantics (exact stdout, no decisions announced), silent-leak
   shapes flat under a memory cap, deterministic fuzzing (6,000 cases, compiler must never panic), property
@@ -581,7 +638,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.1.6; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.0; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

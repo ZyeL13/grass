@@ -1,0 +1,7 @@
+fn main() {
+    v := json_parse("{\"name\": \"zyel\", \"age\": 30, \"tags\": [\"a\", true, null]}")
+    print(json_kind(v))
+    print(json_as_string(json_get(v, "name")))
+    print(json_stringify(v))
+    print(v)
+}

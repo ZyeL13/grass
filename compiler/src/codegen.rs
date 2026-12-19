@@ -31,7 +31,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use crate::ir::{IrBinOp, IrExpr, IrInstr, IrModule, IrType, ShapeSpec};
+use crate::ir::{IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec};
 
 fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
@@ -64,6 +64,10 @@ struct Emitter {
     map_put_ref: Option<FuncRef>,
     intern_ref: Option<FuncRef>,
     print_key_ref: Option<FuncRef>,
+    /// JSON runtime helpers by op (v2.2), imported from the
+    /// embedded C runtime linked in when a program uses json_*.
+    json_refs: HashMap<JsonOp, FuncRef>,
+    json_stringify_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
     stack_overflow_ref: Option<FuncRef>,
@@ -266,6 +270,15 @@ impl Emitter {
             IrExpr::ShapeOf { slot } => {
                 let ptr = self.load_slot(builder, *slot);
                 builder.ins().load(types::I64, MemFlagsData::new(), ptr, 16)
+            }
+            IrExpr::JsonCall { op, args, .. } => {
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|slot| self.load_slot(builder, *slot))
+                    .collect();
+                let func_ref = self.json_refs[op];
+                let call = builder.ins().call(func_ref, &arg_vals);
+                builder.inst_results(call)[0]
             }
         }
     }
@@ -505,6 +518,15 @@ impl Emitter {
                 self.emit_putchar(builder, '}' as i64);
                 self.emit_putchar(builder, '\n' as i64);
             }
+            IrType::Json => {
+                // print(json) is the compact stringify form.
+                let call = builder.ins().call(
+                    self.json_stringify_ref.expect("json runtime declared"),
+                    &[value],
+                );
+                let text = builder.inst_results(call)[0];
+                builder.ins().call(self.puts_ref, &[text]);
+            }
             IrType::Unknown => {
                 unreachable!("typechecker must reject printing an unknown-typed value")
             }
@@ -534,6 +556,15 @@ impl Emitter {
                 let ptr = builder.ins().select(cond, true_ptr, false_ptr);
                 let fmt_ptr = self.string_ptr(builder, module, "%s");
                 builder.ins().call(self.printf_ref, &[fmt_ptr, ptr]);
+            }
+            IrType::Json => {
+                let call = builder.ins().call(
+                    self.json_stringify_ref.expect("json runtime declared"),
+                    &[value],
+                );
+                let text = builder.inst_results(call)[0];
+                let fmt_ptr = self.string_ptr(builder, module, "%s");
+                builder.ins().call(self.printf_ref, &[fmt_ptr, text]);
             }
             IrType::Array(_) | IrType::Map(_) | IrType::Unknown => {
                 unreachable!("typechecker must reject printing nested or unknown-typed containers")
@@ -930,6 +961,9 @@ struct Needs {
     intern: bool,
     /// Printing a map: the quoted/escaped key helper.
     print_key: bool,
+    /// Any json_* builtin or printing a JSON value: the embedded
+    /// C JSON runtime is written out and linked in.
+    json: bool,
 }
 
 fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
@@ -955,6 +989,11 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
         }
         IrExpr::MapGet { .. } | IrExpr::MapHas { .. } | IrExpr::MapDel { .. } => {
             needs.map = true;
+            needs.malloc = true;
+            needs.release = true;
+        }
+        IrExpr::JsonCall { .. } => {
+            needs.json = true;
             needs.malloc = true;
             needs.release = true;
         }
@@ -1038,10 +1077,25 @@ fn collect_instrs(
                                 needs.fmt_str_bare = true;
                                 needs.bool_strs = true;
                             }
-                            IrType::Array(_) | IrType::Map(_) | IrType::Unknown => {}
+                            IrType::Array(_) | IrType::Map(_) | IrType::Json | IrType::Unknown => {}
                         }
                     }
+                    IrType::Json => {
+                        needs.json = true;
+                        needs.malloc = true;
+                        needs.release = true;
+                    }
                     IrType::Str | IrType::Unknown => {}
+                }
+                // Array/map elements that are JSON values print
+                // via stringify too.
+                if let IrType::Array(elem) | IrType::Map(elem) = value.ty() {
+                    if matches!(*elem, IrType::Json) {
+                        needs.json = true;
+                        needs.malloc = true;
+                        needs.release = true;
+                        needs.fmt_str_bare = true;
+                    }
                 }
             }
             IrInstr::If {
@@ -1107,6 +1161,11 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
             | IrExpr::MapHas { map_slot, key_slot }
             | IrExpr::MapDel { map_slot, key_slot } => {
                 *max = (*max).max(map_slot + 1).max(key_slot + 1);
+            }
+            IrExpr::JsonCall { args, .. } => {
+                for slot in args {
+                    *max = (*max).max(slot + 1);
+                }
             }
             IrExpr::TagFromShape { container_slot } => *max = (*max).max(container_slot + 1),
             IrExpr::ShapeOf { slot } => *max = (*max).max(slot + 1),
@@ -1305,7 +1364,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let free_id = if needs.release || needs.map {
+    let free_id = if needs.release || needs.map || needs.json {
         Some(declare_libc(&mut module, "free", &[pointer_ty], &[])?)
     } else {
         None
@@ -1360,7 +1419,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let exit_id = if needs.bounds || needs.malloc || needs.map || has_calls {
+    let exit_id = if needs.bounds || needs.malloc || needs.map || needs.json || has_calls {
         Some(declare_libc(&mut module, "exit", &[types::I32], &[])?)
     } else {
         None
@@ -1533,6 +1592,32 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         )?)
     } else {
         None
+    };
+    // JSON runtime helpers (v2.2): imported from the embedded C
+    // runtime (json_runtime.c), written next to the object and
+    // compiled by the same cc invocation at link time, only when
+    // the program uses a json_* builtin or prints a JSON value.
+    let json_ids: HashMap<JsonOp, cranelift_module::FuncId> = if needs.json {
+        let mut ids = HashMap::new();
+        for (op, symbol, params) in [
+            (JsonOp::Parse, "grass_json_parse", vec![pointer_ty]),
+            (JsonOp::Stringify, "grass_json_stringify", vec![pointer_ty]),
+            (JsonOp::Kind, "grass_json_kind", vec![pointer_ty]),
+            (JsonOp::Get, "grass_json_get", vec![pointer_ty, pointer_ty]),
+            (JsonOp::At, "grass_json_at", vec![pointer_ty, types::I64]),
+            (JsonOp::Len, "grass_json_len", vec![pointer_ty]),
+            (JsonOp::Has, "grass_json_has", vec![pointer_ty, pointer_ty]),
+            (JsonOp::AsInt, "grass_json_as_int", vec![pointer_ty]),
+            (JsonOp::AsString, "grass_json_as_string", vec![pointer_ty]),
+            (JsonOp::AsBool, "grass_json_as_bool", vec![pointer_ty]),
+            (JsonOp::IsNull, "grass_json_is_null", vec![pointer_ty]),
+        ] {
+            let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
+            ids.insert(op, id);
+        }
+        ids
+    } else {
+        HashMap::new()
     };
     // Head of the interned-key list, zero-initialized writable data.
     let intern_head_id = if needs.intern {
@@ -1834,6 +1919,19 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(free_block);
             let shape = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 16);
             let len = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 8);
+            // JSON node (shape 4 branch / 5 leaf, v2.2): dispatch
+            // before the array/map kind-bit logic below, whose
+            // counted/kind reading only covers shapes 0..=3.
+            let is_json = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 4);
+            let json_block = builder.create_block();
+            let container_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_json, json_block, &[], container_block, &[]);
+            builder.switch_to_block(container_block);
+            builder.seal_block(container_block);
             let counted = builder
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 2);
@@ -1874,6 +1972,84 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(body);
             builder.switch_to_block(exit);
             builder.seal_block(exit);
+            builder.ins().call(free_ref, &[ptr]);
+            builder.ins().jump(done, &[]);
+            // JSON node: leaf string payload freed; branch children
+            // released (object keys freed first), then the node.
+            // Layout: [rc][len][shape][kind][payload][children...]
+            builder.switch_to_block(json_block);
+            builder.seal_block(json_block);
+            let jkind = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 24);
+            let is_string = builder.ins().icmp_imm_s(IntCC::Equal, jkind, 3);
+            let jstr_block = builder.create_block();
+            let jbranch_check = builder.create_block();
+            builder
+                .ins()
+                .brif(is_string, jstr_block, &[], jbranch_check, &[]);
+            builder.switch_to_block(jstr_block);
+            builder.seal_block(jstr_block);
+            let payload = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 32);
+            builder.ins().call(free_ref, &[payload]);
+            builder.ins().call(free_ref, &[ptr]);
+            builder.ins().jump(done, &[]);
+            builder.switch_to_block(jbranch_check);
+            builder.seal_block(jbranch_check);
+            let is_branch = builder.ins().icmp_imm_s(IntCC::Equal, shape, 4);
+            let jloop_header = builder.create_block();
+            builder.append_block_param(jloop_header, types::I64);
+            let jfree_block = builder.create_block();
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().brif(
+                is_branch,
+                jloop_header,
+                &[BlockArg::Value(zero)],
+                jfree_block,
+                &[],
+            );
+            builder.switch_to_block(jloop_header);
+            let ji = builder.block_params(jloop_header)[0];
+            let jcond = builder.ins().icmp(IntCC::SignedLessThan, ji, len);
+            let jbody = builder.create_block();
+            builder.append_block_param(jbody, types::I64);
+            builder
+                .ins()
+                .brif(jcond, jbody, &[BlockArg::Value(ji)], jfree_block, &[]);
+            builder.switch_to_block(jbody);
+            let ji = builder.block_params(jbody)[0];
+            let is_object = builder.ins().icmp_imm_s(IntCC::Equal, jkind, 5);
+            let jobject_block = builder.create_block();
+            let jarray_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_object, jobject_block, &[], jarray_block, &[]);
+            builder.switch_to_block(jobject_block);
+            builder.seal_block(jobject_block);
+            let joffset = builder.ins().imul_imm_s(ji, 16);
+            let jaddr = builder.ins().iadd(ptr, joffset);
+            let jkey = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), jaddr, 40);
+            builder.ins().call(free_ref, &[jkey]);
+            let jchild = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), jaddr, 48);
+            builder.ins().call(self_ref, &[jchild]);
+            let jnext = builder.ins().iadd_imm_s(ji, 1);
+            builder.ins().jump(jloop_header, &[BlockArg::Value(jnext)]);
+            builder.switch_to_block(jarray_block);
+            builder.seal_block(jarray_block);
+            let joffset = builder.ins().imul_imm_s(ji, 8);
+            let jaddr = builder.ins().iadd(ptr, joffset);
+            let jchild = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), jaddr, 40);
+            builder.ins().call(self_ref, &[jchild]);
+            let jnext = builder.ins().iadd_imm_s(ji, 1);
+            builder.ins().jump(jloop_header, &[BlockArg::Value(jnext)]);
+            builder.seal_block(jloop_header);
+            builder.seal_block(jbody);
+            builder.switch_to_block(jfree_block);
+            builder.seal_block(jfree_block);
             builder.ins().call(free_ref, &[ptr]);
             builder.ins().jump(done, &[]);
             // Map: free every key copy, release counted values,
@@ -2584,6 +2760,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 map_put_ref: map_put_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 intern_ref: intern_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 print_key_ref: print_key_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                json_refs: json_ids
+                    .iter()
+                    .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
+                    .collect(),
+                json_stringify_ref: json_ids
+                    .get(&JsonOp::Stringify)
+                    .map(|id| module.declare_func_in_func(*id, builder.func)),
                 stack_base: stack_base_id,
                 stack_budget: stack_budget_id,
                 stack_overflow_ref: stack_overflow_id
@@ -2872,6 +3055,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
     }
 
+    if needs.json {
+        // Embedded JSON runtime source, compiled by link()'s cc
+        // invocation and removed there. Only for json programs.
+        let runtime_path = obj_path.with_extension("json_runtime.c");
+        std::fs::write(&runtime_path, include_str!("json_runtime.c"))
+            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
+    }
     let product = module.finish();
     let obj_bytes = product
         .emit()
@@ -2894,8 +3084,14 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     let log_err = log
         .try_clone()
         .map_err(|e| format!("could not clone linker log handle: {}", e))?;
-    let mut child = Command::new(&cc)
-        .arg(obj_path)
+    let runtime_path = obj_path.with_extension("json_runtime.c");
+    let has_runtime = runtime_path.exists();
+    let mut cmd = Command::new(&cc);
+    cmd.arg(obj_path);
+    if has_runtime {
+        cmd.arg(&runtime_path);
+    }
+    let mut child = cmd
         .arg("-o")
         .arg(output)
         .stdout(log)
@@ -2911,6 +3107,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = std::fs::remove_file(&log_path);
+                    if has_runtime {
+                        let _ = std::fs::remove_file(&runtime_path);
+                    }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2920,6 +3119,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     };
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
     let _ = std::fs::remove_file(&log_path);
+    if has_runtime {
+        let _ = std::fs::remove_file(&runtime_path);
+    }
     if !status.success() {
         return Err(format!("linker '{}' failed:\n{}", cc, log_text.trim()));
     }

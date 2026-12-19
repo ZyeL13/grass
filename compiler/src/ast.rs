@@ -1,7 +1,7 @@
 //! Parser + AST: turns tokens into the shape of a program.
 //!
-//! Grass grammar (frozen at v1.0; maps added in v2.1.0, the first
-//! grammar change since the freeze — hence the minor bump):
+//! Grass grammar (frozen at v1.0; maps added in v2.1.0 and JSON builtins in v2.2.0 —
+//! grammar changes since the freeze, hence the minor bumps):
 //!
 //! ```text
 //! program     := fn_def+
@@ -30,6 +30,7 @@
 //!              | array_literal | map_literal | "len" "(" expr ")"
 //!              | "push" "(" expr "," expr ")"
 //!              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
+//!              | json_builtin "(" expr ["," expr] ")"
 //!              | "(" expr ")"
 //! array_literal := "[" [expr ("," expr)*] "]"
 //! map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
@@ -121,6 +122,48 @@ pub enum BinOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
+}
+
+/// A JSON builtin (v2.2). Keywords, parsed here rather than as
+/// calls, like `len`/`has`/`del` — they can never be shadowed.
+/// One dynamic JSON value type; see README for the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JsonOp {
+    Parse,
+    Stringify,
+    Kind,
+    Get,
+    At,
+    Len,
+    Has,
+    AsInt,
+    AsString,
+    AsBool,
+    IsNull,
+}
+
+impl JsonOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            JsonOp::Parse => "json_parse",
+            JsonOp::Stringify => "json_stringify",
+            JsonOp::Kind => "json_kind",
+            JsonOp::Get => "json_get",
+            JsonOp::At => "json_at",
+            JsonOp::Len => "json_len",
+            JsonOp::Has => "json_has",
+            JsonOp::AsInt => "json_as_int",
+            JsonOp::AsString => "json_as_string",
+            JsonOp::AsBool => "json_as_bool",
+            JsonOp::IsNull => "json_is_null",
+        }
+    }
+    pub fn arity(&self) -> usize {
+        match self {
+            JsonOp::Get | JsonOp::At | JsonOp::Has => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// One expression. Every variant carries its line and column so the
@@ -247,6 +290,14 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// A JSON builtin call (v2.2): `json_parse(s)`,
+    /// `json_get(v, "k")`, ... Arity is fixed per op (parser).
+    JsonBuiltin {
+        op: JsonOp,
+        args: Vec<Expr>,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// One statement.
@@ -352,6 +403,17 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Return => "'return'".to_string(),
         TokenKind::Has => "'has'".to_string(),
         TokenKind::Del => "'del'".to_string(),
+        TokenKind::JsonParse => "'json_parse'".to_string(),
+        TokenKind::JsonStringify => "'json_stringify'".to_string(),
+        TokenKind::JsonKind => "'json_kind'".to_string(),
+        TokenKind::JsonGet => "'json_get'".to_string(),
+        TokenKind::JsonAt => "'json_at'".to_string(),
+        TokenKind::JsonLen => "'json_len'".to_string(),
+        TokenKind::JsonHas => "'json_has'".to_string(),
+        TokenKind::JsonAsInt => "'json_as_int'".to_string(),
+        TokenKind::JsonAsString => "'json_as_string'".to_string(),
+        TokenKind::JsonAsBool => "'json_as_bool'".to_string(),
+        TokenKind::JsonIsNull => "'json_is_null'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1309,6 +1371,47 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
+            TokenKind::JsonParse
+            | TokenKind::JsonStringify
+            | TokenKind::JsonKind
+            | TokenKind::JsonGet
+            | TokenKind::JsonAt
+            | TokenKind::JsonLen
+            | TokenKind::JsonHas
+            | TokenKind::JsonAsInt
+            | TokenKind::JsonAsString
+            | TokenKind::JsonAsBool
+            | TokenKind::JsonIsNull => {
+                let op = match tok.kind {
+                    TokenKind::JsonParse => JsonOp::Parse,
+                    TokenKind::JsonStringify => JsonOp::Stringify,
+                    TokenKind::JsonKind => JsonOp::Kind,
+                    TokenKind::JsonGet => JsonOp::Get,
+                    TokenKind::JsonAt => JsonOp::At,
+                    TokenKind::JsonLen => JsonOp::Len,
+                    TokenKind::JsonHas => JsonOp::Has,
+                    TokenKind::JsonAsInt => JsonOp::AsInt,
+                    TokenKind::JsonAsString => JsonOp::AsString,
+                    TokenKind::JsonAsBool => JsonOp::AsBool,
+                    _ => JsonOp::IsNull,
+                };
+                let name = op.name();
+                self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
+                let mut args = vec![self.parse_expr()?];
+                if op.arity() == 2 {
+                    self.expect(
+                        &TokenKind::Comma,
+                        &format!("',' between the two arguments in {}(...)", name),
+                    )?;
+                    args.push(self.parse_expr()?);
+                }
+                self.expect(&TokenKind::RParen, &format!("')' after the argument in {}(...)", name))?;
+                Ok(Expr::JsonBuiltin {
+                    op,
+                    args,
+                    line: tok.line, column: tok.column,
+                })
+            }
             TokenKind::Push => {
                 self.expect(&TokenKind::LParen, "'(' after 'push'")?;
                 let array = self.parse_expr()?;
@@ -1338,7 +1441,7 @@ impl<'a> Parser<'a> {
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', '(...)', 'if ...')",
+                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', 'json_parse(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),

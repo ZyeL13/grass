@@ -746,3 +746,30 @@ pthread_join checked; type checking resolves only type heads
 (`audit215_*` proven failing at `37e9efb`), harness 529/529
 unchanged. Detail: BUILD-REPORT §38. Re-audit and phone
 verification pending; JSON remains parked behind that audit.
+
+## 11. JSON dynamic value (v2.2.0, 2026-12-19)
+
+The v2.1.6 re-audit passed with warnings (no HIGH); the owner
+chose JSON next, MEDIUMs deferred except the phone-gate test
+portability fix. JSON is a tree type: the parser builds it, no
+mutation API exists, so cycles are impossible by construction
+and RC needs no collector — the same invariant, one more node
+kind. Node layout extends the bounded shape word: shape 4 =
+JSON branch (array/object, counted children), shape 5 = JSON
+leaf (null/bool/int/string; a string leaf owns its payload copy).
+Release dispatches shape >= 4 to the JSON walk before the
+array/map kind-bit logic; `json_get`/`json_at` retain the child
+before returning it, so a child outlives a released parent.
+Arrays/maps of JSON are ordinary counted-children containers
+(shapes 2/3). Strings returned to Grass (`json_stringify`,
+`json_as_string`) are interned copies — Grass strings are never
+freed, so a fresh allocation per call would leak per call; the
+table is bounded by distinct returned strings, the same stated
+trade-off as interned loop keys. Parser/stringifier/accessors
+are an embedded C runtime linked only when a program uses JSON
+(the system `cc` link step already exists); nesting is bounded
+at 128 so adversarial input errors cleanly. Numbers are i64
+integers only: fractions/exponents and out-of-range integers
+are clean parse errors. Harness: 567 programs (462 enum incl.
+24 JSON + 12 negative + 56 corpus + 37 leak incl. 6 JSON),
+leak-allowed 0. Detail: BUILD-REPORT §39.

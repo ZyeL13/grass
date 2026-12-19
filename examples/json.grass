@@ -1,0 +1,14 @@
+# JSON values (v2.2): one dynamic type from json_parse,
+# consumed through the json_* accessors. Numbers are
+# 64-bit integers only; print(json) is the stringify form.
+fn main() {
+    v := json_parse("{\"name\": \"zyel\", \"age\": 30, \"tags\": [\"grass\", true, null]}")
+    print(json_kind(v))
+    print(json_as_string(json_get(v, "name")))
+    print(json_as_int(json_get(v, "age")) + 1)
+    print(json_len(json_get(v, "tags")))
+    print(json_is_null(json_at(json_get(v, "tags"), 2)))
+    print(json_has(v, "age"))
+    print(json_stringify(v))
+    print(v)
+}

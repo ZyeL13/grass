@@ -47,6 +47,14 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     nested element recursively so it never crashes on such a program,
     but harness programs must not rely on that rendering.
   * len works on arrays, maps, and strings. && / || short-circuit.
+  * JSON values (v2.2): one dynamic type from json_parse, consumed
+    by json_stringify/json_kind/json_get/json_at/json_len/json_has/
+    json_as_int/json_as_string/json_as_bool/json_is_null. Numbers
+    are 64-bit integers only (fraction/exponent/overflow are clean
+    parse errors with byte position), nesting limit 128, duplicate
+    object keys last-wins keeping first position, print(json) is
+    the compact stringify form. Wrong-kind/missing-key/out-of-range
+    print a grass: json ... message to stdout and exit 1.
   * A step limit (default 5,000,000 statement/expression steps) stops
     runaway programs; exceeding it exits 124 with a note on stderr.
 
@@ -96,6 +104,15 @@ KEYWORDS = {
     "fn", "let", "mut", "if", "else", "while", "for", "in",
     "break", "continue", "return", "print", "len", "push",
     "has", "del", "true", "false",
+    "json_parse", "json_stringify", "json_kind", "json_get",
+    "json_at", "json_len", "json_has", "json_as_int",
+    "json_as_string", "json_as_bool", "json_is_null",
+}
+JSON_BUILTINS = {
+    "json_parse": 1, "json_stringify": 1, "json_kind": 1,
+    "json_get": 2, "json_at": 2, "json_len": 1, "json_has": 2,
+    "json_as_int": 1, "json_as_string": 1, "json_as_bool": 1,
+    "json_is_null": 1,
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
 SINGLE = set("+-*/%<>=!(){}[],;:")
@@ -398,6 +415,14 @@ class Parser:
             v = self.parse_expr()
             self.expect(")")
             return ("push", a, v)
+        if t.kind in JSON_BUILTINS:
+            self.expect("(")
+            args = [self.parse_expr()]
+            if JSON_BUILTINS[t.kind] == 2:
+                self.expect(",")
+                args.append(self.parse_expr())
+            self.expect(")")
+            return ("json", t.kind, args)
         if t.kind in ("has", "del"):
             self.expect("(")
             m = self.parse_expr()
@@ -495,7 +520,263 @@ def escape_key(k):
     return '"' + "".join(out) + '"'
 
 
+class JsonVal:
+    """A dynamic JSON value (v2.2), distinct from Grass arrays/maps.
+    data is None/bool/int/str/list[JsonVal]/dict[str, JsonVal]
+    (insertion-ordered)."""
+    __slots__ = ("data",)
+
+    def __init__(self, data):
+        self.data = data
+
+
+def json_kind_name(data):
+    if data is None:
+        return "null"
+    if isinstance(data, bool):
+        return "bool"
+    if isinstance(data, int):
+        return "int"
+    if isinstance(data, str):
+        return "string"
+    if isinstance(data, list):
+        return "array"
+    return "object"
+
+
+def json_escape_str(text):
+    out = ['"']
+    for c in text:
+        if c == '"':
+            out.append('\\"')
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == "\b":
+            out.append("\\b")
+        elif c == "\f":
+            out.append("\\f")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif c == "\t":
+            out.append("\\t")
+        elif ord(c) < 0x20:
+            out.append("\\u%04x" % ord(c))
+        else:
+            out.append(c)
+    out.append('"')
+    return "".join(out)
+
+
+def json_stringify(data):
+    if data is None:
+        return "null"
+    if isinstance(data, bool):
+        return "true" if data else "false"
+    if isinstance(data, int):
+        return str(data)
+    if isinstance(data, str):
+        return json_escape_str(data)
+    if isinstance(data, list):
+        return "[" + ",".join(json_stringify(e.data) for e in data) + "]"
+    return "{" + ",".join(
+        json_escape_str(k) + ":" + json_stringify(v.data)
+        for k, v in data.items()) + "}"
+
+
+class JsonParseError(Exception):
+    def __init__(self, pos, msg):
+        self.pos, self.msg = pos, msg
+
+
+class JsonParser:
+    """Mirror of the C runtime parser: same grammar, limits and
+    error messages/positions (byte offsets; harness inputs are
+    ASCII at error points)."""
+
+    def __init__(self, text):
+        self.s = text
+        self.pos = 0
+
+    def fail(self, msg, pos=None):
+        raise JsonParseError(self.pos if pos is None else pos, msg)
+
+    def ws(self):
+        while self.pos < len(self.s) and self.s[self.pos] in " \t\n\r":
+            self.pos += 1
+
+    def parse(self):
+        value = self.value(0)
+        self.ws()
+        if self.pos != len(self.s):
+            self.fail("trailing characters after the JSON value")
+        return JsonVal(value)
+
+    def value(self, depth):
+        if depth > 128:
+            self.fail("nesting too deep (limit 128)")
+        self.ws()
+        if self.pos >= len(self.s):
+            self.fail("unexpected end of input")
+        c = self.s[self.pos]
+        if c == "{":
+            return self.obj(depth)
+        if c == "[":
+            return self.arr(depth)
+        if c == '"':
+            return self.string()
+        if c == "t" and self.s.startswith("true", self.pos):
+            self.pos += 4
+            return True
+        if c == "f" and self.s.startswith("false", self.pos):
+            self.pos += 5
+            return False
+        if c == "n" and self.s.startswith("null", self.pos):
+            self.pos += 4
+            return None
+        if c == "-" or c.isdigit():
+            return self.number()
+        self.fail("unexpected character")
+
+    def arr(self, depth):
+        self.pos += 1
+        items = []
+        self.ws()
+        if self.pos < len(self.s) and self.s[self.pos] == "]":
+            self.pos += 1
+            return items
+        while True:
+            items.append(JsonVal(self.value(depth + 1)))
+            self.ws()
+            if self.pos >= len(self.s):
+                self.fail("unexpected end of input")
+            if self.s[self.pos] == ",":
+                self.pos += 1
+                continue
+            if self.s[self.pos] == "]":
+                self.pos += 1
+                return items
+            self.fail("expected ',' or ']' in array")
+
+    def obj(self, depth):
+        self.pos += 1
+        entries = {}
+        self.ws()
+        if self.pos < len(self.s) and self.s[self.pos] == "}":
+            self.pos += 1
+            return entries
+        while True:
+            self.ws()
+            if self.pos >= len(self.s) or self.s[self.pos] != '"':
+                self.fail("expected a string key in object")
+            key = self.string()
+            self.ws()
+            if self.pos >= len(self.s) or self.s[self.pos] != ":":
+                self.fail("expected ':' after object key")
+            self.pos += 1
+            entries[key] = JsonVal(self.value(depth + 1))
+            self.ws()
+            if self.pos >= len(self.s):
+                self.fail("unexpected end of input")
+            if self.s[self.pos] == ",":
+                self.pos += 1
+                continue
+            if self.s[self.pos] == "}":
+                self.pos += 1
+                return entries
+            self.fail("expected ',' or '}' in object")
+
+    def string(self):
+        self.pos += 1
+        out = []
+        while True:
+            if self.pos >= len(self.s):
+                self.fail("unterminated string")
+            c = self.s[self.pos]
+            self.pos += 1
+            if c == '"':
+                return "".join(out)
+            if ord(c) < 0x20:
+                self.pos -= 1
+                self.fail("control character in string")
+            if c != "\\":
+                out.append(c)
+                continue
+            if self.pos >= len(self.s):
+                self.fail("unterminated string")
+            e = self.s[self.pos]
+            self.pos += 1
+            simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b",
+                      "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+            if e in simple:
+                out.append(simple[e])
+            elif e == "u":
+                cp = self.hex4()
+                if 0xD800 <= cp <= 0xDBFF:
+                    if self.s[self.pos:self.pos + 2] != "\\u":
+                        self.fail("invalid unicode escape")
+                    self.pos += 2
+                    lo = self.hex4()
+                    if not 0xDC00 <= lo <= 0xDFFF:
+                        self.fail("invalid unicode escape")
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                elif 0xDC00 <= cp <= 0xDFFF:
+                    self.fail("invalid unicode escape")
+                if cp == 0:
+                    self.fail("string contains a NUL character "
+                              "(Grass strings cannot hold NUL)")
+                out.append(chr(cp))
+            else:
+                self.pos -= 1
+                self.fail("invalid escape in string")
+
+    def hex4(self):
+        text = self.s[self.pos:self.pos + 4]
+        if len(text) < 4 or any(c not in
+                                "0123456789abcdefABCDEF" for c in text):
+            self.fail("invalid unicode escape")
+        self.pos += 4
+        return int(text, 16)
+
+    def number(self):
+        start = self.pos
+        negative = False
+        if self.s[self.pos] == "-":
+            negative = True
+            self.pos += 1
+            if self.pos >= len(self.s):
+                self.fail("invalid number")
+        limit = (1 << 63) if negative else (1 << 63) - 1
+        value = 0
+        overflow = False
+        if self.pos < len(self.s) and self.s[self.pos] == "0":
+            self.pos += 1
+            if self.pos < len(self.s) and self.s[self.pos].isdigit():
+                self.fail("invalid number")
+        elif self.pos < len(self.s) and self.s[self.pos] in "123456789":
+            while self.pos < len(self.s) and self.s[self.pos].isdigit():
+                digit = int(self.s[self.pos])
+                if not overflow:
+                    if value > (limit - digit) // 10:
+                        overflow = True
+                    else:
+                        value = value * 10 + digit
+                self.pos += 1
+        else:
+            self.fail("invalid number")
+        if self.pos < len(self.s) and self.s[self.pos] in ".eE":
+            self.fail("non-integer numbers are not supported "
+                      "(Grass numbers are 64-bit integers)", start)
+        if overflow:
+            self.fail("integer out of range "
+                      "(Grass numbers are 64-bit integers)", start)
+        return -value if negative else value
+
+
 def render(v):
+    if isinstance(v, JsonVal):
+        return json_stringify(v.data)
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
@@ -703,6 +984,8 @@ class Oracle:
             if not isinstance(arr, list):
                 raise GrassError("push onto non-array")
             return arr + [val]  # grown copy; elements shared
+        if tag == "json":
+            return self.eval_json(e[1], [self.eval(a, env) for a in e[2]])
         if tag == "call":
             return self.call(e[1], [self.eval(a, env) for a in e[2]])
         if tag == "if_expr":
@@ -719,6 +1002,76 @@ class Oracle:
         if tag == "bin":
             return self.eval_bin(e[1], e[2], e[3], env)
         raise GrassError(f"unknown expression {tag}")
+
+    def json_error(self, msg):
+        self.out(msg + "\n")
+        raise Trap(1)
+
+    def eval_json(self, op, args):
+        if op == "json_parse":
+            if not isinstance(args[0], str):
+                raise GrassError("json_parse of non-string")
+            try:
+                return JsonParser(args[0]).parse()
+            except JsonParseError as e:
+                self.json_error(
+                    f"grass: json parse error at byte {e.pos}: {e.msg}")
+        v = args[0]
+        if not isinstance(v, JsonVal):
+            raise GrassError(f"{op} on non-JSON value")
+        data = v.data
+        kind = json_kind_name(data)
+        if op == "json_stringify":
+            return json_stringify(data)
+        if op == "json_kind":
+            return kind
+        if op == "json_is_null":
+            return data is None
+        if op == "json_len":
+            if not isinstance(data, (list, dict)):
+                self.json_error(
+                    f"grass: json_len needs an array or object "
+                    f"(found {kind})")
+            return len(data)
+        if op == "json_get":
+            if not isinstance(data, dict):
+                self.json_error(
+                    f"grass: json_get needs an object (found {kind})")
+            if args[1] not in data:
+                self.json_error(
+                    f'grass: json key not found: "{args[1]}"')
+            return data[args[1]]
+        if op == "json_has":
+            if not isinstance(data, dict):
+                self.json_error(
+                    f"grass: json_has needs an object (found {kind})")
+            return args[1] in data
+        if op == "json_at":
+            if not isinstance(data, list):
+                self.json_error(
+                    f"grass: json_at needs an array (found {kind})")
+            if args[1] < 0 or args[1] >= len(data):
+                self.json_error(
+                    f"grass: json index {args[1]} out of bounds "
+                    f"(array length {len(data)})")
+            return data[args[1]]
+        if op == "json_as_int":
+            if not is_int(data):
+                self.json_error(
+                    f"grass: json_as_int needs an int (found {kind})")
+            return data
+        if op == "json_as_string":
+            if not isinstance(data, str):
+                self.json_error(
+                    f"grass: json_as_string needs a string "
+                    f"(found {kind})")
+            return data
+        if op == "json_as_bool":
+            if not isinstance(data, bool):
+                self.json_error(
+                    f"grass: json_as_bool needs a bool (found {kind})")
+            return data
+        raise GrassError(f"unknown json builtin {op}")
 
     def eval_bin(self, op, lhs, rhs, env):
         if op == "&&":
@@ -751,8 +1104,9 @@ class Oracle:
             r = abs(a) % abs(b)
             return -r if a < 0 else r
         if op in ("==", "!="):
-            if isinstance(a, (list, dict, str)) or isinstance(b, (list, dict, str)):
-                raise GrassError("no string/array/map comparison in Grass")
+            if isinstance(a, (list, dict, str, JsonVal)) or \
+                    isinstance(b, (list, dict, str, JsonVal)):
+                raise GrassError("no string/array/map/JSON comparison in Grass")
             return (a == b) if op == "==" else (a != b)
         if op in ("<", "<=", ">", ">="):
             if not (is_int(a) and is_int(b)):

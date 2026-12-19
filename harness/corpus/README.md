@@ -1,4 +1,4 @@
-# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit)
+# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit + JSON)
 
 Each `.grass` file is a self-contained trigger program from an audit
 round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**
@@ -25,6 +25,11 @@ V2.1 audit shapes (v2.1.2, `r212_f1*.grass`): the F1 headline
 declaration — segfaulted at v2.1.1) and its leak-variant shape
 (scalar loop-key proof, later same-name container declaration;
 loop-amplified as `leak_for_reuse_key_container`).
+
+JSON shapes (v2.2.0, `json_*.grass`): parse/access/stringify
+roundtrip, child escape from a released parent, JSON in
+arrays/maps and through a polymorphic helper, and a clean
+parse error (fraction) with exit 1.
 
 Map shapes (v2.1.0, `map_*.grass`): alias delete/insert,
 update replacing a counted value (and update with own value),

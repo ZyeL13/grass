@@ -134,10 +134,16 @@ pinpointed: the RSS leak runner deadlocked on that test's
 200k-line stdout (pipe read only after exit). v2.1.5 fixes
 that (file capture + bounded waits everywhere); phone v2.1.5
 was verified green 2026-12-18 (Rust 205, Go 21, harness
-529/529 `rss`, ~3 minutes). v2.1.6 (test.sh interrupt handling,
-recursion fallback bounded by the actual host stack, linear
-deep-type repeated use) is NOT VERIFIED until `test.sh` runs
-green on the phone (228 tests + 529-program harness; leak
+529/529 `rss`, ~3 minutes). v2.1.6's phone gate went red
+206/207 (screenshot 2026-12-19): the recursion-fallback test's
+`ulimit -v 65536` prevents `exec` itself under bionic/Scudo —
+a test-portability defect, the v2.0.0 trap again, not a product
+defect. v2.2.0 (JSON dynamic value + that test probing first
+and skipping loudly where the cap breaks exec) is NOT VERIFIED
+until `test.sh` runs green on the phone (233 tests +
+567-program harness; expect banner v2.2.0, Rust 212 with the
+recursion-fallback test either passing or printing its SKIP
+line in verbose output, Go 21, harness 567/567; leak
 enforcement should print `rss`; expect a heartbeat line every
 30s per stage and a total under ~10 minutes; Ctrl-C during a
 stage should stop it and exit 130, not orphan it). Note

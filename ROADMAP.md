@@ -232,10 +232,20 @@ tipe dalam kuadratik (full-clone resolve per statement) →
 head-only resolution O(1); 5000-chain + 5000 use ~13-20 dtk
 → ~1,6 dtk. Detail: BUILD-REPORT §38.
 
-**Yang belum:** re-audit independen atas v2.1.6; verifikasi HP
-v2.1.6; optimasi elisi
+**v2.2.0 — JSON dynamic value:** tipe JSON sendiri dari
+`json_parse`, accessor `json_*` (kind/get/at/len/has/as_int/
+as_string/as_bool/is_null/stringify), angka integer i64 saja
+(fraksi/eksponen = parse error bersih), nesting limit 128,
+RC tree shape 4/5, runtime C embedded yang di-link hanya kalau
+dipakai. Sekalian fix portabilitas test recursion-fallback
+(probe-and-loud-skip di bionic) supaya gate HP bisa hijau;
+MEDIUM v2.1.6 lain tetap deferred (BUILD-REPORT §39).
+Detail: BUILD-REPORT §39.
+
+**Yang belum:** re-audit independen atas v2.2.0; verifikasi HP
+v2.2.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
-diputuskan); nilai map heterogen (keputusan sebelum JSON).
+diputuskan); konstruktor/mutasi JSON; HTTP.
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

@@ -1,0 +1,10 @@
+fn id(x) => x
+fn main() {
+    v := json_parse("{\"age\": 41}")
+    a := [v, json_parse("[9]")]
+    m := {"j": v}
+    print(a)
+    print(json_as_int(json_get(m["j"], "age")))
+    print(json_as_int(id(json_parse("7"))))
+    print(id(3))
+}

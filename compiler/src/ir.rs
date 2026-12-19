@@ -29,6 +29,7 @@
 //! only its sign. See OWNERSHIP-FOUNDATION.md §6 for the
 //! invariant and placement table.
 
+pub use crate::ast::JsonOp;
 pub use crate::types::IrType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,14 @@ pub enum IrExpr {
     ShapeOf {
         slot: usize,
     },
+    /// A JSON builtin call (v2.2) on materialised argument slots.
+    /// `ty` is the result type; a Json result is an owned (+1)
+    /// reference (parse allocates it, get/at retain the child).
+    JsonCall {
+        op: JsonOp,
+        args: Vec<usize>,
+        ty: IrType,
+    },
 }
 
 impl IrExpr {
@@ -132,6 +141,7 @@ impl IrExpr {
             IrExpr::MapHas { .. } | IrExpr::MapDel { .. } => IrType::Bool,
             IrExpr::Len { .. } => IrType::Int,
             IrExpr::TagFromShape { .. } | IrExpr::ShapeOf { .. } => IrType::Int,
+            IrExpr::JsonCall { ty, .. } => ty.clone(),
         }
     }
 }

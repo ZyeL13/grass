@@ -12,6 +12,9 @@ program with a given grassc, runs it, and compares stdout + exit code.
 Since v2.1.0 the same placement grammar runs over maps: suspect
 values produced from a map, stored into maps (literal value, insert,
 update, delete), escaped from temporary maps, and iterated by key.
+Since v2.2.0 JSON shapes cover parse/access/stringify roundtrips,
+child escape from a released parent, JSON in arrays/maps and
+through polymorphic helpers, and clean runtime/parse errors.
 
 Bound (the claim is "exhaustive to this bound", never unqualified
 proof): <=2 helper functions + main, <=~10 statements in main,
@@ -71,8 +74,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 438, "negative": 8, "corpus": 52,
-                   "leak": 31}
+EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 56,
+                   "leak": 37}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -565,6 +568,99 @@ def foundation_shape_programs():
     return [Program(name, src) for name, src in shapes]
 
 
+def json_programs():
+    """JSON dynamic value shapes (v2.2.0): parse/access/stringify,
+    child escape, containers, polymorphic helpers, error exits.
+    Expected stdout/exit from the oracle's JSON mirror."""
+    doc = r'"{\"age\": 41, \"items\": [10, 20], \"label\": \"x\", \"ok\": true, \"none\": null}"'
+    shapes = [
+        ("json_parse_print",
+         f"fn main() {{ v := json_parse({doc})\n print(v)\n print(json_stringify(v)) }}\n"),
+        ("json_accessors",
+         f"fn main() {{ v := json_parse({doc})\n print(json_kind(v))\n"
+         " print(json_as_int(json_get(v, \"age\")))\n"
+         " print(json_as_string(json_get(v, \"label\")))\n"
+         " print(json_as_bool(json_get(v, \"ok\")))\n"
+         " print(json_is_null(json_get(v, \"none\")))\n"
+         " print(json_len(v))\n print(json_has(v, \"age\"))\n"
+         " print(json_has(v, \"nope\")) }\n"),
+        ("json_at_and_len",
+         "fn main() { v := json_parse(\"[3, 1, 4]\")\n"
+         " print(json_len(v))\n print(json_as_int(json_at(v, 0)))\n"
+         " print(json_as_int(json_at(v, 2))) }\n"),
+        ("json_child_escape",
+         f"fn main() {{ v := json_parse({doc})\n"
+         " child := json_get(v, \"items\")\n v = json_parse(\"null\")\n"
+         " e := [777]\n print(json_as_int(json_at(child, 1)))\n print(e) }\n"),
+        ("json_alias_reassign",
+         f"fn main() {{ v := json_parse({doc})\n b := v\n"
+         " v = json_parse(\"0\")\n e := [777]\n"
+         " print(json_as_int(json_get(b, \"age\")))\n print(e) }\n"),
+        ("json_in_array",
+         f"fn main() {{ a := [json_parse({doc}), json_parse(\"[9]\")]\n"
+         " print(a)\n print(json_as_int(json_get(a[0], \"age\"))) }\n"),
+        ("json_in_map",
+         f"fn main() {{ m := {{\"j\": json_parse({doc})}}\n"
+         " print(m)\n print(json_as_int(json_get(m[\"j\"], \"age\"))) }\n"),
+        ("json_map_insert_delete",
+         f"fn main() {{ m := {{}}\n m[\"j\"] = json_parse({doc})\n"
+         " print(json_as_int(json_get(m[\"j\"], \"age\")))\n"
+         " d := del(m, \"j\")\n print(d)\n print(len(m)) }\n"),
+        ("json_push",
+         "fn main() { a := push([], json_parse(\"[1, 2]\"))\n"
+         " print(a)\n print(json_len(a[0])) }\n"),
+        ("json_id_poly",
+         "fn id(x) => x\nfn main() {"
+         " print(json_as_int(id(json_parse(\"7\"))))\n print(id(3))\n"
+         " print(id(\"s\")) }\n"),
+        ("json_pinned_helper",
+         "fn age(v) => json_as_int(json_get(v, \"age\"))\n"
+         f"fn main() {{ print(age(json_parse({doc}))) }}\n"),
+        ("json_return_escape",
+         "fn make() => json_parse(\"{\\\"v\\\": [7]}\")\n"
+         "fn main() { r := make()\n e := [777]\n"
+         " print(json_as_int(json_at(json_get(r, \"v\"), 0)))\n print(e) }\n"),
+        ("json_if_value",
+         "fn main() { v := if true { json_parse(\"[1]\") }"
+         " else { json_parse(\"[2]\") }\n print(v) }\n"),
+        ("json_for_store",
+         "fn main() { b := json_parse(\"0\")\n"
+         " for e in [json_parse(\"[7]\")] { b = e }\n print(b) }\n"),
+        ("json_escapes",
+         'fn main() { print(json_as_string(json_parse('
+         '"\\"a\\\\u0041\\\\n\\"")))\n'
+         ' print(json_stringify(json_parse('
+         '"\\"x\\\\u00e9\\\\ud83d\\\\ude00\\""))) }\n'),
+        ("json_duplicate_keys",
+         'fn main() { print(json_parse('
+         '"{\\"a\\": 1, \\"b\\": 2, \\"a\\": 3}")) }\n'),
+        ("json_scalars",
+         "fn main() { print(json_parse(\"null\"))\n"
+         " print(json_parse(\"true\"))\n print(json_parse(\"-42\"))\n"
+         " print(json_parse(\"\\\"hi\\\"\"))\n"
+         " print(json_kind(json_parse(\"[]\")))\n"
+         " print(json_len(json_parse(\"{}\"))) }\n"),
+        ("json_nested_deep",
+         "fn main() { v := json_parse("
+         + '"' + '[' * 40 + '7' + ']' * 40 + '"'
+         + ")\n print(json_kind(v))\n print(len(json_stringify(v))) }\n"),
+        ("json_err_wrong_kind",
+         "fn main() { print(json_as_int(json_parse(\"\\\"x\\\"\"))) }\n"),
+        ("json_err_missing_key",
+         "fn main() { print(json_get(json_parse(\"{}\"), \"k\")) }\n"),
+        ("json_err_at_oob",
+         "fn main() { print(json_at(json_parse(\"[1]\"), 5)) }\n"),
+        ("json_err_float",
+         "fn main() { print(json_parse(\"1.5\")) }\n"),
+        ("json_err_trailing",
+         "fn main() { print(json_parse(\"1 2\")) }\n"),
+        ("json_err_deep",
+         "fn main() { print(json_parse(\""
+         + "[" * 200 + "]" * 200 + "\")) }\n"),
+    ]
+    return [Program(name, src) for name, src in shapes]
+
+
 def negative_programs():
     """Compile-error-expected shapes (audit RC-3): cycle rejection
     is load-bearing for RC and had no harness coverage; deep
@@ -594,6 +690,18 @@ def negative_programs():
          f"fn main() {{ print(len({deep})) }}\n", "too deep"),
         ("neg_flat_chain",
          f"fn main() {{ print({chain}) }}\n", "too deep"),
+        ("neg_json_mix_add",
+         "fn main() { v := json_parse(\"1\") print(v + 1) }\n",
+         "a JSON value"),
+        ("neg_json_compare",
+         "fn main() { v := json_parse(\"1\") print(v == v) }\n",
+         "cannot compare JSON values"),
+        ("neg_json_index",
+         "fn main() { v := json_parse(\"{}\" ) print(v[\"a\"]) }\n",
+         "cannot index a JSON value"),
+        ("neg_json_arg_type",
+         "fn f(v) => json_as_int(v)\nfn main() { print(f(1)) }\n",
+         "expects a JSON value"),
     ]
     return [Program(name, src, kind="negative", expect_error=err)
             for name, src, err in shapes]
@@ -604,7 +712,7 @@ def enumeration_programs():
             + map_main_placement_programs() + map_shape_programs()
             + map_return_escape_programs() + map_control_programs()
             + stash_and_control_programs() + for_name_reuse_programs()
-            + foundation_shape_programs())
+            + foundation_shape_programs() + json_programs())
 
 
 # ---------------------------------------------------------- leak variants
@@ -663,6 +771,25 @@ LEAK_BODIES = [
      'fn f(m) { for k in {"a": 1} { q := k }\n k := m["v"]\n'
      ' return 0 }\n',
      's = s + f({"v": [7, 8]}) + 1\n'),
+    # JSON (v2.2.0): parse tree freed exactly per iteration;
+    # stringify/as_string results are interned (same text each
+    # iteration, so the table stays bounded).
+    ("leak_json_parse", "",
+     'r := json_parse("{\\"a\\": [1, 2, {\\"b\\": \\"x\\"}], \\"c\\": true}")\n'
+     ' s = s + json_as_int(json_at(json_get(r, "a"), 1))\n'),
+    ("leak_json_stringify", "",
+     'r := json_parse("{\\"a\\": [1, 2]}")\n'
+     ' s = s + len(json_stringify(r))\n'),
+    ("leak_json_child_escape", "",
+     'm := json_parse("{\\"items\\": [10, 20]}")\n'
+     ' r := json_get(m, "items")\n s = s + json_as_int(json_at(r, 1))\n'),
+    ("leak_json_in_array", "",
+     'r := [json_parse("{\\"v\\": 7}")]\n'
+     ' s = s + json_as_int(json_get(r[0], "v"))\n'),
+    ("leak_json_in_map", "",
+     'm := {"j": json_parse("[7]")}\n s = s + json_as_int(json_at(m["j"], 0))\n'),
+    ("leak_json_as_string", "",
+     'r := json_parse("\\"hello\\"")\n s = s + len(json_as_string(r))\n'),
 ]
 
 
