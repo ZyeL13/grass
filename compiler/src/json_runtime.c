@@ -20,9 +20,11 @@
  * json_get/json_has) and string interning use open-addressing
  * hash tables with a per-process randomized seed, so externally
  * supplied keys cannot trivially flood one bucket and degrade
- * lookups back to quadratic. The release helper frees a branch
- * node's payload, which releases the object index; parse-error
- * cleanup (free_tree) frees it too. Strings in the input must
+ * lookups back to quadratic. The index is ONE allocation
+ * (header + slots contiguous), so the release helper freeing
+ * a branch node's payload frees the whole index; parse-error
+ * cleanup (free_tree) frees it too. (Two allocations leaked
+ * the slots array on every release — audit v2.2.2.) Strings in the input must
  * be valid UTF-8; invalid sequences are a clean parse error.
  *
  * Ownership: json_parse returns a fresh tree (every node rc=1).
@@ -221,48 +223,56 @@ static size_t obj_index_lookup(const struct obj_index *idx,
     return SIZE_MAX;
 }
 
-static void obj_index_insert(struct obj_index *idx, uint64_t hash,
-                             size_t entry) {
+/* The index is a single allocation: header followed by the
+ * slots array, so one free(payload) in the Grass release
+ * helper releases all of it. Growth reallocates the whole
+ * block and returns the (possibly moved) index. */
+static struct obj_index *obj_index_alloc(size_t cap) {
+    struct obj_index *idx =
+        xmalloc(sizeof(*idx) + cap * sizeof(struct obj_slot));
+    idx->cap = cap;
+    idx->count = 0;
+    idx->slots = (struct obj_slot *)(idx + 1);
+    memset(idx->slots, 0, cap * sizeof(*idx->slots));
+    return idx;
+}
+
+static struct obj_index *obj_index_insert(struct obj_index *idx,
+                                          uint64_t hash, size_t entry) {
     if ((idx->count + 1) * 10 > idx->cap * 7) {
-        size_t cap = idx->cap * 2;
-        struct obj_slot *slots = xmalloc(cap * sizeof(*slots));
-        memset(slots, 0, cap * sizeof(*slots));
+        struct obj_index *grown = obj_index_alloc(idx->cap * 2);
         for (size_t i = 0; i < idx->cap; i++) {
             if (!idx->slots[i].entry) continue;
-            size_t j = (size_t)idx->slots[i].hash & (cap - 1);
-            while (slots[j].entry) j = (j + 1) & (cap - 1);
-            slots[j] = idx->slots[i];
+            size_t j = (size_t)idx->slots[i].hash & (grown->cap - 1);
+            while (grown->slots[j].entry) j = (j + 1) & (grown->cap - 1);
+            grown->slots[j] = idx->slots[i];
         }
-        free(idx->slots);
-        idx->slots = slots;
-        idx->cap = cap;
+        grown->count = idx->count;
+        free(idx);
+        idx = grown;
     }
     size_t i = (size_t)hash & (idx->cap - 1);
     while (idx->slots[i].entry) i = (i + 1) & (idx->cap - 1);
     idx->slots[i].hash = hash;
     idx->slots[i].entry = (word)(entry + 1);
     idx->count++;
+    return idx;
 }
 
 static struct obj_index *obj_index_build(const word *pairs, size_t count) {
-    struct obj_index *idx = xmalloc(sizeof(*idx));
-    idx->cap = 32;
-    while (count * 10 > idx->cap * 7) idx->cap *= 2;
-    idx->count = 0;
-    idx->slots = xmalloc(idx->cap * sizeof(*idx->slots));
-    memset(idx->slots, 0, idx->cap * sizeof(*idx->slots));
+    size_t cap = 32;
+    while (count * 10 > cap * 7) cap *= 2;
+    struct obj_index *idx = obj_index_alloc(cap);
     for (size_t i = 0; i < count; i++) {
         const char *key = (const char *)(intptr_t)pairs[2 * i];
-        obj_index_insert(idx, hash_bytes(key, strlen(key)), i);
+        idx = obj_index_insert(idx, hash_bytes(key, strlen(key)), i);
     }
     return idx;
 }
 
 static void free_obj_index(void *ptr) {
-    struct obj_index *idx = ptr;
-    if (!idx) return;
-    free(idx->slots);
-    free(idx);
+    /* Single allocation (header + slots): one free. */
+    free(ptr);
 }
 
 /* ---- node construction ---- */
@@ -720,7 +730,7 @@ static word *parse_object(struct parser *p, int depth) {
             children_push(&pairs, (word)(intptr_t)key);
             children_push(&pairs, (word)(intptr_t)child);
             if (index) {
-                obj_index_insert(index, key_hash, entry);
+                index = obj_index_insert(index, key_hash, entry);
             } else if (entry + 1 >= OBJ_INDEX_THRESHOLD) {
                 index = obj_index_build(pairs.items, entry + 1);
             }

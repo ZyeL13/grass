@@ -813,5 +813,30 @@ trivial program per stack size and asserts wherever the
 probe starts, OUT-OF-CLAIM loudly where it cannot.
 Claim scoped to stack sizes where a trivial program can
 start; below the platform startup floor is outside it.
-Detail: BUILD-REPORT §41. Phone v2.2.2 + re-audit
-pending; HTTP after that audit.
+Detail: BUILD-REPORT §41. Phone v2.2.2 verified green
+2026-12-19 (Rust 218, Go 21, harness 567/567 RSS;
+fallback genuine at 512/1024 KiB, 32 KiB branch
+indistinguishable in quiet output); re-audit PASS WITH
+WARNINGS.
+
+## 14. Audit v2.2.2 warnings fix (v2.2.3, 2026-12-19)
+
+The J1 hash index leaked its slots array on every release
+of a >=16-key object (two allocations, release freed the
+payload pointer only; 50-key parse/drop x40k measured
+82,236 KB maxrss by the reviewer). The index is now one
+allocation (header + slots contiguous), so freeing the
+payload frees the whole index; harness gains flat +
+nested >=16-key leak shapes (39 leak, 569 total). A bare
+`main` with a huge frame was unguarded (`has_calls` gated
+the wrapper); the wrapper/guard is now unconditional.
+OUT-OF-CLAIM and the asserted-count line print in the
+quiet gate summary. Near the startup floor a passing
+trivial probe does not guarantee the deep run
+(nondeterministic, measured) — claim scoped to sizes
+comfortably above the floor, assertion fails loudly in
+that band. Plain deep concrete chains cache their
+occurs-check result (immutable chain, Weak-guarded
+pointer key), so repeated `id(deep)` is O(1) per call in
+the occurs check. Detail: BUILD-REPORT §42. Phone
+v2.2.3 + re-audit pending; HTTP after that audit.

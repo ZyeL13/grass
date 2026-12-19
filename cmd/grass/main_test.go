@@ -551,13 +551,13 @@ func TestStrictFlagInertUnderRC(t *testing.T) {
 	}
 }
 
-// TestVersionIs220 — current release version.
-func TestVersionIs221(t *testing.T) {
+// TestVersionIs223 — current release version.
+func TestVersionIs223(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 2.2.2") {
-		t.Fatalf("code=%d stdout=%q, want grass 2.2.2", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 2.2.3") {
+		t.Fatalf("code=%d stdout=%q, want grass 2.2.3", code, stdout)
 	}
 }
 

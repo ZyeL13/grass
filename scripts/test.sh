@@ -271,7 +271,11 @@ if [ -n "$verbose" ]; then
     cat "$tmp_out"
 else
     # Success: warnings (if any) + the summary lines only.
-    grep -E '^(warning|test result:)' "$tmp_out" || true
+    # OUT-OF-CLAIM / asserted-count lines from the fallback
+    # test are summary too (audit v2.2.2): a per-size sub-skip
+    # must be visible and countable in the quiet gate, not
+    # only in verbose --show-output capture.
+    grep -E '^(warning|test result:|OUT-OF-CLAIM|fallback clean-exit asserted)' "$tmp_out" || true
 fi
 
 echo "== Building release grassc (the Go tests exercise it) =="
@@ -343,7 +347,7 @@ else
 fi
 
 echo "== Proof harness (oracle + enumeration + corpus + leak) =="
-# Acceptance gate: 567 programs checked against an
+# Acceptance gate: 569 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
 # A missing python3 fails loudly, like a skip (audit M1) — the

@@ -1,4 +1,4 @@
-# Grass v2.2.2 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.3 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -179,7 +179,7 @@ word in flight for polymorphic values only. See
 The invariant: **refcount equals live references** (slots +
 elements/values + temporaries + in-flight arguments/returns), freed
 exactly at zero. Evidence, honestly bounded: a proof harness
-(`harness/`) with an independent oracle interpreter checks 567
+(`harness/`) with an independent oracle interpreter checks 569
 programs — exhaustive enumeration to a stated bound (462 generated:
 array and map producers × placements + return-escape bodies ×
 caller forms, depth ≤3, sentinel-observed, plus for-name-reuse,
@@ -187,14 +187,14 @@ early-return/break/continue heap, depth-4 shapes, and 24 JSON
 shapes), 12
 compile-error-expected negatives (cycle rejection, deep-nesting
 diagnostic, JSON mixing), the trigger corpus (56: round 4–11 shapes, map
-shapes, the v2.1 audit F1 shapes, and JSON shapes), and 37 leak shapes flat
+shapes, the v2.1 audit F1 shapes, and JSON shapes), and 39 leak shapes flat
 under a memory cap (including nesting past depth 62). The full
 gate asserts its exact program counts and every program's stderr,
 so it cannot shrink silently; a `--limit` run is a dev loop, not
 the gate. The harness was built first and proven against
 v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
 then-334 programs); under RC, extended with map shapes in v2.1.0
-and the v2.1 audit shapes in v2.1.2, it passes 567/567 with no
+and the v2.1 audit shapes in v2.1.2, it passes 569/569 with no
 leak allowances. That is exhaustive-to-the-bound evidence, not a formal
 proof — ASan/Valgrind/enumeration are dynamic detection, and the
 claim is exactly as strong as the bound in `harness/README.md`.
@@ -216,7 +216,7 @@ only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump;
 v2.2.0 adds the JSON value type the same way. What
-exists is tested (239 automated tests + the 567-program proof
+exists is tested (243 automated tests + the 569-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
 HTTP arc — parked behind the independent audit of v2.2.0
@@ -276,9 +276,25 @@ bionic's startup floor, or the overflow helper out of room
 at a quarter-limit budget. v2.2.2 budgets an eighth of
 RLIMIT_STACK and the test probes a trivial program at each
 stack size, asserting the clean exit wherever the probe
-starts and reporting OUT-OF-CLAIM loudly where it cannot.
-Phone v2.2.2 NOT VERIFIED until test.sh runs green on the
-phone. Detail: BUILD-REPORT §40-41).
+starts and reporting OUT-OF-CLAIM where it cannot. Phone
+v2.2.2 verified green 2026-12-19 (screenshot 18:12 WIB:
+Rust 218, Go 21, harness 567/567 RSS; fallback genuine at
+512/1024 KiB, 32 KiB branch indistinguishable in quiet
+output). Its re-audit passed with warnings: the J1 hash
+index leaked its slots array on every release of a
+>=16-key object, a bare `main` (no helper function) with a
+huge frame was unguarded, OUT-OF-CLAIM was quiet-silent,
+near the startup floor a passing probe does not guarantee
+the deep run (nondeterministic), and plain deep types
+repeatedly used still cost O(depth) per use in the occurs
+check. v2.2.3 fixes those: the index is one allocation
+(header + slots) freed whole by release, the
+wrapper/guard is unconditional, OUT-OF-CLAIM and the
+asserted-count line print in the quiet gate summary, the
+near-floor claim is scoped below, and concrete deep chains
+cache their occurs result. Phone v2.2.3 NOT VERIFIED
+until test.sh runs green on the phone. Detail:
+BUILD-REPORT §40-42).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -382,16 +398,23 @@ created the program runs inline
 under a budget derived from the actual host stack limit
 (an eighth of RLIMIT_STACK, capped at 7.5 MiB), so a small host
 stack trips the guard cleanly instead of segfaulting — at
-every stack size where a trivial Grass program can start at
-all (verified 512/64/32 KiB on Linux; on the phone the
-32 KiB size died by signal under bionic in v2.2.1). Below
+every stack size comfortably above the platform startup
+floor (verified 512/64/32 KiB on Linux; on the phone the
+32 KiB size died by signal under bionic in v2.2.1, and
+512/1024 KiB are verified). Near the floor itself the
+outcome is nondeterministic — a trivial probe can start
+while the deep run still dies by signal (measured at
+32 KiB with a large environment) — so no guarantee is
+claimed in that band; the test assertion fails loudly
+when it triggers there. Below
 the platform startup floor — argv/env plus libc init alone
 exceed the stack, a floor that depends on the platform
 (bionic's is higher than glibc's) and on environment size —
 the process may not start at all, which no in-program
 guard can report; that region is outside the claim, and
-the test suite probes it and says so loudly
-(OUT-OF-CLAIM) instead of skipping silently.
+the test suite probes it and reports OUT-OF-CLAIM in the
+quiet gate summary (with the asserted-count line) instead
+of skipping silently.
 `GRASS_NO_DEDICATED_STACK=1` forces the inline path (used by
 the test suite so the fallback assertions run on every
 platform, including Termux). Division or
@@ -522,7 +545,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.2
+## What is deliberately NOT in v2.2.3
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -602,7 +625,7 @@ grass/
 │       └── diag.rs      diagnostics (human + JSON)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 │   ├── oracle.py        independent interpreter (shared-reference semantics)
-│   ├── enumerate.py     567-program gate vs a given grassc
+│   ├── enumerate.py     569-program gate vs a given grassc
 │   ├── corpus/          trigger programs (56: rounds 4–11 + maps + F1 + JSON)
 │   └── V106-RESULTS.md  harness vs v1.0.6 (catches round-11 HIGHs)
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
@@ -618,7 +641,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-239 automated tests (218 Rust + 21 Go) plus the 567-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+243 automated tests (222 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -686,7 +709,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.2; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.3; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

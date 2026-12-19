@@ -75,7 +75,7 @@ DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
 EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 56,
-                   "leak": 37}
+                   "leak": 39}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -790,6 +790,21 @@ LEAK_BODIES = [
      'm := {"j": json_parse("[7]")}\n s = s + json_as_int(json_at(m["j"], 0))\n'),
     ("leak_json_as_string", "",
      'r := json_parse("\\"hello\\"")\n s = s + len(json_as_string(r))\n'),
+    # Audit v2.2.2: >=16-key objects carry a hash index; its
+    # slots array leaked on every release (small-object shapes
+    # above cannot see it). Flat and nested, fewer iterations
+    # like the deep shapes: per-iteration leak ~2 KB still
+    # overshoots the cap by an order of magnitude.
+    ("leak_json_big_object", "",
+     'r := json_parse("{'
+     + ",".join(f'\\"k{i}\\": {i}' for i in range(50))
+     + '}")\n s = s + json_len(r)\n',
+     LEAK_DEEP_ITERS),
+    ("leak_json_big_nested", "",
+     'r := json_parse("{\\"outer\\": {'
+     + ",".join(f'\\"k{i}\\": {i}' for i in range(20))
+     + '}, \\"n\\": 1}")\n s = s + json_len(json_get(r, "outer"))\n',
+     LEAK_DEEP_ITERS),
 ]
 
 

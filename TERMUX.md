@@ -153,14 +153,21 @@ below the trip point) and the test probes a trivial program
 at each stack size: it asserts the clean exit wherever the
 probe starts, and prints a loud OUT-OF-CLAIM line where
 even the probe cannot start (below bionic's startup floor,
-outside the claim — not a silent skip). Phone v2.2.2 is
-NOT VERIFIED until `test.sh` runs green on the phone
-(239 tests + 567-program harness; expect banner v2.2.2,
-Rust 218, Go 21, harness
-567/567; leak enforcement should print `rss`; expect a
+outside the claim — not a silent skip). Phone v2.2.2
+verified green 2026-12-19 (Rust 218, Go 21, harness
+567/567 `rss`; fallback genuine at 512/1024 KiB). Its
+re-audit found the JSON hash-index slots leak, bare-main
+big-frame segfault, and quiet-silent OUT-OF-CLAIM;
+v2.2.3 fixes those (index one allocation, wrapper/guard
+unconditional, OUT-OF-CLAIM + asserted count in the
+quiet summary). Phone v2.2.3 is NOT VERIFIED until
+`test.sh` runs green on the phone
+(243 tests + 569-program harness; expect banner v2.2.3,
+Rust 222, Go 21, harness
+569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit
-130, not orphan it). Note programs with user functions run
+130, not orphan it). Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the
 host stack limit) stops with `grass: recursion too deep` on

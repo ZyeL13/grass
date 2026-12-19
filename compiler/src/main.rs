@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.2";
+const VERSION: &str = "2.2.3";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.2, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.3, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4494,6 +4494,161 @@ mod tests {
         assert!(
             stdout.contains("SKIP fake_skip") || stderr.contains("SKIP fake_skip"),
             "SKIP line must be visible: {stdout:?} {stderr:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit223_json_big_object_index_no_leak() {
+        // J1 sibling (audit v2.2.2): the >=16-key hash index was
+        // two allocations; release freed only the payload pointer,
+        // leaking the slots array on every drop (50-key parse/drop
+        // x40k: 82,236 KB maxrss vs 8,616 KB 10-key control).
+        // Under the leak cap the loop must stay flat, flat and
+        // nested >=16-key objects alike.
+        let obj = |n: usize| {
+            let pairs: Vec<String> = (0..n).map(|i| format!("\\\"k{i}\\\": {i}")).collect();
+            format!("{{{}}}", pairs.join(","))
+        };
+        for (name, doc) in [
+            ("audit223-json-idx-flat", obj(50)),
+            (
+                "audit223-json-idx-nested",
+                format!("{{\\\"outer\\\": {}, \\\"n\\\": 1}}", obj(20)),
+            ),
+        ] {
+            let src = format!(
+                "fn main() {{\n i := 0\n s := 0\n while i < 40000 {{\n \
+                 r := json_parse(\"{doc}\")\n s = s + json_len(r)\n i = i + 1\n }}\n \
+                 print(s)\n}}\n"
+            );
+            let (stdout, code) = compile_and_run_capped(name, &src, 16_384);
+            assert_eq!(code, 0, "{name}: stdout {stdout:?}");
+            assert!(
+                stdout.trim().parse::<i64>().unwrap_or(0) > 0,
+                "{name}: unexpected stdout {stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit223_bare_main_big_frame_guarded() {
+        // Big-frame sibling (audit v2.2.2): has_calls gated the
+        // wrapper/guard, so a bare main (no helper fn) with 60k
+        // locals segfaulted at -s 512 instead of tripping cleanly.
+        let dir = test_dir("audit223-bare-main");
+        let mut src = String::from("fn main() {\n");
+        for i in 0..60_000 {
+            src.push_str(&format!(" x{i} := {i}\n"));
+        }
+        src.push_str(" print(x59999)\n}\n");
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("bare big main must compile");
+        let (stdout, code) = run_binary(&out);
+        assert_eq!((stdout.as_str(), code), ("59999\n", 0));
+        let mut cmd = Command::new("sh");
+        cmd.env("GRASS_NO_DEDICATED_STACK", "1")
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\"")
+            .arg(&out);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!(code, 1, "stdout {stdout:?} stderr {stderr:?}");
+        assert!(
+            stderr.contains("recursion too deep"),
+            "clean diagnostic expected, got {stderr:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit223_plain_deep_repeated_use_fast() {
+        // Polymorphic sibling (audit v2.2.2): a plain deep type
+        // built in main, passed to id() thousands of times,
+        // compiled O(depth) per call in the occurs check.
+        // Compile-only timing, like audit221's wrap test.
+        let mut src = String::from("fn id(x) => x\nfn main() {\n a0 := [1]\n");
+        for i in 1..10000 {
+            src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        }
+        for i in 0..10000 {
+            src.push_str(&format!(" y{i} := id(a9999)\n"));
+        }
+        src.push_str(" print(len(y9999))\n}\n");
+        let dir = test_dir("audit223-plain-deep");
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        let start = std::time::Instant::now();
+        compile_file(&input, &out, false).expect("program must compile");
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            elapsed.as_secs() < 10,
+            "plain deep-type repeated-use compile took {elapsed:?} (quadratic regression?)"
+        );
+    }
+
+    #[test]
+    fn audit223_out_of_claim_visible_in_quiet_gate() {
+        // A1 sibling (audit v2.2.2): OUT-OF-CLAIM lines from a
+        // passing Rust test were quiet-silent (libtest capture +
+        // test.sh quiet filter), so a 32 KiB sub-skip read as a
+        // plain green. Quiet summary must carry the
+        // OUT-OF-CLAIM line and the asserted-count line.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("audit223-test-sh");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("create stub bin");
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, body).expect("write stub");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+            p
+        };
+        write_stub(
+            "cargo",
+            "#!/bin/sh\n\
+             if [ \"$1\" = test ]; then\n\
+             echo \"OUT-OF-CLAIM: ulimit -s 32: trivial program cannot start\"\n\
+             echo \"fallback clean-exit asserted at 2/3 stack sizes\"\n\
+             echo \"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\"\n\
+             fi\n\
+             exit 0\n",
+        );
+        write_stub("go", "#!/bin/sh\necho '--- PASS: TestStub'\nexit 0\n");
+        write_stub(
+            "python3",
+            "#!/bin/sh\necho 'programs: 1  pass: 1'\nexit 0\n",
+        );
+        let grassc = write_stub(
+            "grassc",
+            &format!("#!/bin/sh\necho 'grassc {VERSION}'\nexit 0\n"),
+        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .to_path_buf();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.arg("scripts/test.sh")
+            .current_dir(&repo)
+            .env("PATH", path)
+            .env("GRASS_TEST_NO_LOCK", "1")
+            .env("GRASS_GRASSC", &grassc);
+        let (stdout, stderr, code) = run_capture(cmd, &dir, 60);
+        assert_eq!(code, 0, "stdout {stdout:?} stderr {stderr:?}");
+        assert!(
+            stdout.contains("OUT-OF-CLAIM"),
+            "quiet gate must show OUT-OF-CLAIM: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("asserted at 2/3"),
+            "quiet gate must show asserted count: {stdout:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

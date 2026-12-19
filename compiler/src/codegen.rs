@@ -1382,8 +1382,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
 
     let mut string_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut needs = Needs::default();
-    // Any user function besides main gets the recursion guard.
-    let has_calls = ir.functions.iter().any(|f| f.name != "main");
+    // The wrapper/guard is unconditional (audit v2.2.2): gating
+    // it on "any function besides main" left a bare main with a
+    // huge frame unguarded — 60k locals segfaulted at -s 512
+    // instead of tripping cleanly. Every program runs main on
+    // the dedicated-stack thread (or the inline fallback).
+    let guarded = true;
     for func in &ir.functions {
         collect_instrs(&func.body, &mut string_set, &mut needs);
     }
@@ -1484,7 +1488,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let exit_id = if needs.bounds || needs.malloc || needs.map || needs.json || has_calls {
+    let exit_id = if needs.bounds || needs.malloc || needs.map || needs.json || guarded {
         Some(declare_libc(&mut module, "exit", &[types::I32], &[])?)
     } else {
         None
@@ -1514,7 +1518,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // Recursion guard: grass.stack_overflow() prints and exits;
     // grass.stack_base holds the wrapper/thread frame address
     // recorded before grass.main runs (main's frame included).
-    let stack_overflow_id = if has_calls {
+    let stack_overflow_id = if guarded {
         Some(
             module
                 .declare_function("grass.stack_overflow", Linkage::Local, &oom_sig)
@@ -1523,7 +1527,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let stack_budget_id = if has_calls {
+    let stack_budget_id = if guarded {
         let data_id = module
             .declare_data("grass.stack_budget", Linkage::Local, true, false)
             .map_err(|e| format!("declare stack budget: {}", e))?;
@@ -1544,7 +1548,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let stack_base_id = if has_calls {
+    let stack_base_id = if guarded {
         let data_id = module
             .declare_data("grass.stack_base", Linkage::Local, true, false)
             .map_err(|e| format!("declare stack base: {}", e))?;
@@ -1718,10 +1722,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 sig.returns.push(AbiParam::new(types::I64));
             }
         }
-        // With user functions present, `main` is the wrapper
-        // below (dedicated-stack thread + recursion guard); the
+        // `main` is the wrapper below (dedicated-stack thread +
+        // recursion guard, unconditional since v2.2.3); the
         // Grass main body is `grass.main`.
-        let (linkage, symbol) = if func.name == "main" && !has_calls {
+        let (linkage, symbol) = if func.name == "main" && !guarded {
             (Linkage::Export, "main")
         } else if func.name == "main" {
             (Linkage::Local, "grass.main")
@@ -1736,7 +1740,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     }
 
     // Wrapper + pthread imports for the dedicated-stack main.
-    let (main_wrapper_id, main_thread_id, pthread_ids) = if has_calls {
+    let (main_wrapper_id, main_thread_id, pthread_ids) = if guarded {
         let mut wrapper_sig = Signature::new(call_conv);
         wrapper_sig.returns.push(AbiParam::new(types::I32));
         let wrapper_id = module
@@ -1815,7 +1819,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     };
     // GRASS_NO_DEDICATED_STACK forces the inline fallback
     // (see the wrapper definition for the exact semantics).
-    let getenv_id = if has_calls {
+    let getenv_id = if guarded {
         Some(declare_libc(
             &mut module,
             "getenv",
@@ -1849,7 +1853,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     if needs.map {
         string_set.insert("grass: key not found: \"%s\"\n".to_string());
     }
-    if has_calls {
+    if guarded {
         string_set.insert("GRASS_NO_DEDICATED_STACK".to_string());
         // fputs to stderr: the message carries its own newline.
         string_set.insert(
@@ -3040,8 +3044,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let attr_destroy_ref = module.declare_func_in_func(attr_destroy_id, builder.func);
             let getrlimit_ref = module.declare_func_in_func(getrlimit_id, builder.func);
             let fputs_ref = module.declare_func_in_func(fputs_id, builder.func);
-            let exit_ref = module
-                .declare_func_in_func(exit_id.expect("exit declared when has_calls"), builder.func);
+            let exit_ref = module.declare_func_in_func(
+                exit_id.expect("exit declared for the wrapper"),
+                builder.func,
+            );
             let budget_local = module.declare_data_in_func(
                 stack_budget_id.expect("stack budget declared"),
                 builder.func,
@@ -3049,7 +3055,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let base_local = module
                 .declare_data_in_func(stack_base_id.expect("stack base declared"), builder.func);
             let getenv_ref = module.declare_func_in_func(
-                getenv_id.expect("getenv declared when has_calls"),
+                getenv_id.expect("getenv declared for the wrapper"),
                 builder.func,
             );
             let overflow_ref = module.declare_func_in_func(

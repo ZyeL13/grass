@@ -264,8 +264,19 @@ ukuran yang probe-nya bisa start, OUT-OF-CLAIM loud di
 yang nggak bisa (di bawah startup floor platform, di luar
 klaim, bukan skip senyap). Detail: BUILD-REPORT §41.
 
-**Yang belum:** re-audit independen atas v2.2.2; verifikasi HP
-v2.2.2; optimasi elisi
+**v2.2.3 — fix warnings audit v2.2.2:** HP v2.2.2 hijau
+genuine (512/1024 KiB; 32 KiB tak terbedakan di quiet).
+Leak slots hash-index JSON >=16-key (index sekarang satu
+alokasi, freed utuh oleh release; harness dapat 2 leak
+shape >=16-key), bare `main` frame raksasa sekarang
+ter-guard (wrapper/guard unconditional), OUT-OF-CLAIM +
+asserted-count tampil di quiet gate, klaim near-floor
+di-scope (probe lolos dekat floor tidak menjamin deep
+run), occurs-check rantai dalam konkret di-cache.
+Detail: BUILD-REPORT §42.
+
+**Yang belum:** re-audit independen atas v2.2.3; verifikasi HP
+v2.2.3; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; HTTP.
 

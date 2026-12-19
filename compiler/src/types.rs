@@ -49,7 +49,7 @@
 //! `line` and `column`, and every error here uses both.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::ast::{BinOp, Expr, FnBody, FnDef, JsonOp, Program, Stmt, UnaryOp};
 use crate::diag::Diagnostic;
@@ -500,6 +500,15 @@ struct Checker<'a> {
     /// Nest-vs-Nest unification can take the pointer-equality
     /// fast path instead of comparing thousands of levels.
     nest_intern: HashMap<Rc<[NestKind]>, Rc<[NestKind]>>,
+    /// Occurs-check cache for plain deep types (audit v2.2.2
+    /// sibling): element-Rc pointer -> (weak ref proving the
+    /// allocation is still that same type, largest unbound
+    /// variable id the chain ends in, if any). A fresh variable
+    /// always has a larger id than anything cached, so repeated
+    /// `id(deep)` calls answer occurs in O(1) instead of walking
+    /// O(depth) per call. The Weak guards against pointer reuse
+    /// after the cached type is dropped.
+    occurs_cache: HashMap<usize, (Weak<Ty>, Option<usize>)>,
 }
 
 impl<'a> Checker<'a> {
@@ -516,6 +525,7 @@ impl<'a> Checker<'a> {
             for_vars: Vec::new(),
             current_ret: None,
             nest_intern: HashMap::new(),
+            occurs_cache: HashMap::new(),
         }
     }
 
@@ -626,20 +636,59 @@ impl<'a> Checker<'a> {
     /// Does `ty` contain the variable `var` (after resolving)? The
     /// occurs check: binding `var` to a type containing itself
     /// would need an infinite type.
-    fn occurs(&self, var: usize, ty: &Ty) -> bool {
+    fn occurs(&mut self, var: usize, ty: &Ty) -> bool {
+        // Cache fast path for plain container chains: the
+        // element Rc of the outermost level identifies the
+        // chain (the same variable's type clones share it).
+        // If the chain's terminal unbound variable (if any) has
+        // a smaller id than `var`, `var` cannot occur in it:
+        // variable ids only grow, and a binding created before
+        // `var` existed cannot mention it. This is what makes
+        // repeated `id(a4999)` calls O(1) per call instead of
+        // an O(depth) walk each (audit v2.2.2 sibling: plain
+        // deep type built in main, 5000 uses).
+        let cache_key = match self.resolve_ref(ty) {
+            Ty::Array(elem) | Ty::Map(elem) => Some(elem.clone()),
+            _ => None,
+        };
+        if let Some(elem) = &cache_key {
+            let ptr = Rc::as_ptr(elem) as usize;
+            if let Some((weak, max_var)) = self.occurs_cache.get(&ptr) {
+                if weak.upgrade().is_some_and(|live| Rc::ptr_eq(&live, elem)) {
+                    match max_var {
+                        None => return false,
+                        Some(m) if var > *m => return false,
+                        _ => {}
+                    }
+                }
+            }
+        }
         // Iterative walk: a plain chain can nest thousands of
         // levels, and a Nest's levels hold no variables at all —
         // only its leaf can contain `var`.
         let mut cur = ty.clone();
-        loop {
+        let mut terminal_var = None;
+        let found = loop {
             let next = match self.resolve_ref(&cur) {
-                Ty::Var(v) => return *v == var,
+                Ty::Var(v) => {
+                    terminal_var = Some(*v);
+                    break *v == var;
+                }
                 Ty::Array(elem) | Ty::Map(elem) => (**elem).clone(),
                 Ty::Nest(_, _, leaf) => (**leaf).clone(),
-                _ => return false,
+                _ => break false,
             };
             cur = next;
+        };
+        // Only concrete chains are cached: a chain ending in an
+        // unbound variable can grow by binding that variable
+        // later, which would stale the entry. A concrete chain
+        // is immutable, so the entry can never go stale.
+        if let (Some(elem), None) = (cache_key, terminal_var) {
+            let ptr = Rc::as_ptr(&elem) as usize;
+            self.occurs_cache.insert(ptr, (Rc::downgrade(&elem), None));
         }
+        found
     }
 
     /// Unify two types, binding variables as needed. `Unknown` is

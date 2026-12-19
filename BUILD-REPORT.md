@@ -2269,3 +2269,49 @@ fallback test either asserts 3/3 sizes or prints
 OUT-OF-CLAIM for 32 KiB — either is green, and which one
 happens tells us whether bionic's floor or the helper
 headroom was the mechanism.
+
+## 42. Audit v2.2.2 warnings fix (v2.2.3, 2026-12-19)
+
+Phone v2.2.2 verified green (screenshot 2026-12-19 18:12
+WIB: pull 8ca79ab..8a33fe4, toolchain PASS, banner
+v2.2.2, Rust 218/0/0, Go 21, harness RSS 567/567, All
+tests passed; fallback genuine at 512/1024 KiB, 32 KiB
+branch indistinguishable in quiet output). Re-audit
+PASS WITH WARNINGS, no HIGH. Tests first: four
+`audit223_*` tests; at 8a33fe4 three FAILED (JSON index
+leak OOM under cap, bare-main signal -1, OUT-OF-CLAIM
+quiet-silent) and the plain-deep timing test passed its
+generous bound (the quadratic portion is the occurs walk,
+measured by the reviewer at 5000x5000; total compile is
+dominated by linear codegen, so the test is a regression
+guard, not the falsifier).
+
+Fixes: (1) JSON hash index is one allocation (header +
+slots contiguous; growth reallocates the whole block), so
+release freeing the payload frees the whole index.
+Trigger re-measured: 50-key parse/drop x40k maxrss
+11,376 KB (reviewer base 82,236 KB, 10-key control
+8,616 KB). Harness gains flat + nested >=16-key leak
+shapes (39 leak, 569 programs). (2) Wrapper/guard
+unconditional: `has_calls` gating removed, every program
+runs main on the dedicated-stack thread or inline
+fallback; bare 60k-local main at -s 512 forced-inline
+exits 1 with the diagnostic, normal run prints exactly.
+(3) test.sh quiet summary carries OUT-OF-CLAIM and
+fallback asserted-count lines. (4) Near-floor claim
+scoped: a passing trivial probe near the startup floor
+does not guarantee the deep run (nondeterministic,
+reviewer-measured); guarantee claimed only comfortably
+above the floor, assertion fails loudly in that band.
+(5) Occurs check caches concrete plain chains (Weak-
+guarded element-Rc key; only immutable concrete chains
+cached), repeated id(deep) occurs O(1) per call.
+Docs: phone v2.2.2 green recorded with scope, "fixes all
+of it" overstatement corrected by the v2.2.3 entry,
+stale Go version test name fixed.
+
+Counts: 243 tests (222 Rust + 21 Go), harness 569/569.
+Phone v2.2.3 NOT VERIFIED: expect banner v2.2.3, Rust
+222, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM or
+asserted-count line visible in quiet output if 32 KiB is
+below the floor.
