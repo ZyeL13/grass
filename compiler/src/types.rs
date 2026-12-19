@@ -141,6 +141,15 @@ enum NestKind {
 /// above it, per-call rebuilding is the quadratic this fixes.
 const NEST_THRESHOLD: usize = 16;
 
+/// Hard bound on occurs-cache entries (audit v2.2.5 cache
+/// growth): each entry is one distinct container-element
+/// allocation, so growth is linear in distinct type nodes
+/// per compile; past this many entries the cache is cleared
+/// (correctness unaffected — later checks just re-walk) so
+/// memory stays bounded however large the program. A single
+/// chain deeper than the bound is not cached at all.
+const OCCURS_CACHE_LIMIT: usize = 262_144;
+
 /// A type in the checker: a concrete type, an array of a checker
 /// type, a unification variable, or Unknown (a type nothing
 /// constrained — compatible with everything, and it never binds a
@@ -500,21 +509,36 @@ struct Checker<'a> {
     /// Nest-vs-Nest unification can take the pointer-equality
     /// fast path instead of comparing thousands of levels.
     nest_intern: HashMap<Rc<[NestKind]>, Rc<[NestKind]>>,
-    /// Occurs-check cache for plain deep types (audit v2.2.2
-    /// sibling; identity fixed v2.2.5): element-Rc pointer ->
-    /// weak ref proving the allocation is still that same
-    /// type. An entry means the chain under that element is
-    /// concrete (no unbound variable anywhere in it), so no
-    /// variable occurs in it and repeated `id(deep)` calls
-    /// answer occurs in O(1) instead of walking O(depth) per
-    /// call. The Weak guards against pointer reuse after the
-    /// cached type is dropped. Identity is stable because
+    /// Occurs-check cache for plain deep types (audit
+    /// v2.2.2 sibling; identity fixed v2.2.5; suffix +
+    /// var-terminal entries v2.2.6): element-Rc pointer ->
+    /// (weak ref proving the allocation is still that same
+    /// type, terminal variable of the chain under it, or
+    /// None for a concrete chain). A plain chain is linear
+    /// containers ending in one terminal (scalar or unbound
+    /// variable), so the terminal is the only variable that
+    /// can occur in it: a hit answers occurs in O(1) —
+    /// found iff terminal == queried var. A var-terminal
+    /// entry is valid only while that variable is still
+    /// unbound (checked on every hit; bindings are
+    /// write-once, so a bound terminal means the chain may
+    /// have grown and the entry is re-walked/overwritten).
+    /// A concrete entry can never go stale. Every suffix
+    /// visited during a walk is cached, not just the
+    /// outermost level, so ascending id(a_i) once per level
+    /// is O(1) amortized per level instead of O(depth)
+    /// each (audit v2.2.5 sibling 2), and var-terminal
+    /// chains cache like concrete ones (sibling 1). The
+    /// Weak guards against pointer reuse after the cached
+    /// type is dropped. Identity is stable because
     /// `try_unify` passes the original type to `occurs`
     /// (clones of a binding's type share the element Rc);
     /// the v2.2.3 version reconstructed `Array(Rc::new(rest))`
     /// per call, so every key was a fresh allocation and the
     /// cache could never hit (audit v2.2.4 warning 5).
-    occurs_cache: HashMap<usize, Weak<Ty>>,
+    /// Bounded by OCCURS_CACHE_LIMIT entries, cleared when
+    /// full.
+    occurs_cache: HashMap<usize, (Weak<Ty>, Option<usize>)>,
 }
 
 impl<'a> Checker<'a> {
@@ -643,53 +667,66 @@ impl<'a> Checker<'a> {
     /// occurs check: binding `var` to a type containing itself
     /// would need an infinite type.
     fn occurs(&mut self, var: usize, ty: &Ty) -> bool {
-        // Cache fast path for plain container chains: the
-        // element Rc of the outermost level identifies the
-        // chain (clones of the same binding's type share it,
-        // and `try_unify` hands over the original type, not a
-        // reconstruction — v2.2.5). A cached chain is concrete
-        // (no unbound variable in it when cached; bindings
-        // never change, so it stays concrete), hence `var`
-        // cannot occur in it. This is what makes repeated
-        // `id(a19999)` calls O(1) per call instead of an
-        // O(depth) walk each (audit v2.2.2 sibling: plain
-        // deep type built in main, thousands of uses).
-        let cache_key = match self.resolve_ref(ty) {
-            Ty::Array(elem) | Ty::Map(elem) => Some(elem.clone()),
-            _ => None,
-        };
-        if let Some(elem) = &cache_key {
-            let ptr = Rc::as_ptr(elem) as usize;
-            if let Some(weak) = self.occurs_cache.get(&ptr) {
-                if weak.upgrade().is_some_and(|live| Rc::ptr_eq(&live, elem)) {
-                    return false;
-                }
-            }
-        }
-        // Iterative walk: a plain chain can nest thousands of
-        // levels, and a Nest's levels hold no variables at all —
-        // only its leaf can contain `var`.
+        // Iterative walk with suffix caching: a plain chain
+        // can nest thousands of levels, and a Nest's levels
+        // hold no variables at all — only its leaf can
+        // contain `var`. Every container level visited is
+        // remembered; when the walk reaches the terminal
+        // (scalar, unbound variable, or a cached suffix),
+        // all visited levels are cached with that terminal.
+        // A later check on any of those suffixes — repeated
+        // id(deep), or ascending id(a_i) where each level's
+        // inner suffix was cached by the previous call —
+        // then answers in O(1) instead of re-walking
+        // O(depth) (audit v2.2.5 siblings: var-terminal
+        // repeated use and each-level-once ascending were
+        // both quadratic when only concrete outermost
+        // chains were cached).
+        let mut visited: Vec<Rc<Ty>> = Vec::new();
         let mut cur = ty.clone();
-        let mut terminal_var = None;
-        let found = loop {
+        let (found, terminal) = loop {
             let next = match self.resolve_ref(&cur) {
-                Ty::Var(v) => {
-                    terminal_var = Some(*v);
-                    break *v == var;
+                Ty::Var(v) => break (*v == var, Some(*v)),
+                Ty::Array(elem) | Ty::Map(elem) => {
+                    let ptr = Rc::as_ptr(elem) as usize;
+                    if let Some((weak, term)) = self.occurs_cache.get(&ptr) {
+                        if weak.upgrade().is_some_and(|live| Rc::ptr_eq(&live, elem)) {
+                            match term {
+                                // Concrete chain: no variable
+                                // occurs in it, ever.
+                                None => break (false, None),
+                                // Var-terminal chain: the
+                                // terminal is the only variable
+                                // in it, but only while it is
+                                // still unbound — once bound,
+                                // the chain may contain more,
+                                // so fall through and re-walk
+                                // (the insert below overwrites
+                                // the stale entry).
+                                Some(u) if matches!(self.vars.get(*u), Some(None)) => {
+                                    break (*u == var, Some(*u));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    visited.push(elem.clone());
+                    (**elem).clone()
                 }
-                Ty::Array(elem) | Ty::Map(elem) => (**elem).clone(),
                 Ty::Nest(_, _, leaf) => (**leaf).clone(),
-                _ => break false,
+                _ => break (false, None),
             };
             cur = next;
         };
-        // Only concrete chains are cached: a chain ending in an
-        // unbound variable can grow by binding that variable
-        // later, which would stale the entry. A concrete chain
-        // is immutable, so the entry can never go stale.
-        if let (Some(elem), None) = (cache_key, terminal_var) {
-            let ptr = Rc::as_ptr(&elem) as usize;
-            self.occurs_cache.insert(ptr, Rc::downgrade(&elem));
+        if !visited.is_empty() && visited.len() <= OCCURS_CACHE_LIMIT {
+            if self.occurs_cache.len() + visited.len() > OCCURS_CACHE_LIMIT {
+                self.occurs_cache.clear();
+            }
+            for elem in visited {
+                let ptr = Rc::as_ptr(&elem) as usize;
+                self.occurs_cache
+                    .insert(ptr, (Rc::downgrade(&elem), terminal));
+            }
         }
         found
     }

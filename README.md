@@ -1,4 +1,4 @@
-# Grass v2.2.5 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.6 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -308,9 +308,25 @@ max-var branch removed) and recalibrates the gate at
 20000-deep x 20000 calls, deep < 3x shallow + 100ms
 min-of-3 — it fails at v2.2.4 (deep 3.00s vs shallow
 174ms) and passes fixed (deep ~130ms vs shallow ~114ms).
-Phone v2.2.4 was never run; phone v2.2.5 NOT VERIFIED
-until test.sh runs green on the phone. Detail:
-BUILD-REPORT §40-44).
+Phone v2.2.4 was never run. Phone v2.2.5 gate GREEN
+(screenshot 2026-12-19 23:46 WIB): banner v2.2.5, Rust
+222/0/0, Go 21, harness RSS 569/569, OUT-OF-CLAIM at
+32 KiB visible in quiet output, fallback asserted 2/3
+(512/64 KiB; 32 KiB below the bionic startup floor). Its
+re-audit passed with warnings: two sibling quadratics
+outside the headline shape — var-terminal chains
+(`a0 := []`, never cached) repeated-use, and
+each-level-once ascending `id(a_i)` (distinct cache key
+per level) — plus unbounded occurs-cache growth. v2.2.6
+caches every suffix visited with its terminal variable
+(valid only while that variable is unbound; concrete
+chains cache forever), so both shapes are O(1) amortized
+per use, and bounds the cache at 262,144 entries
+(cleared when full). New gates fail at v2.2.5
+(var-terminal deep 2.16s vs shallow 144ms; ascending
+1.16s vs 105ms; bound 3x shallow + 100ms). Phone v2.2.6
+NOT VERIFIED until test.sh runs green on the phone.
+Detail: BUILD-REPORT §40-45).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -561,7 +577,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.5
+## What is deliberately NOT in v2.2.6
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -657,7 +673,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-243 automated tests (222 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+245 automated tests (224 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -725,7 +741,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.5; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.6; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

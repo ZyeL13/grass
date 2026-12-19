@@ -890,5 +890,42 @@ shallow 174ms, bound 622ms), passes fixed (deep ~130ms vs
 shallow ~114ms); disabling the cache lookup in a scratch
 copy measured deep 5.30s vs shallow 310ms, proving the
 cache is load-bearing. Compile-time only; the ownership
-invariant is untouched. Detail: BUILD-REPORT §44. Phone
-v2.2.5 + re-audit pending; HTTP after that audit.
+invariant is untouched. Detail: BUILD-REPORT §44.
+
+## 16. Sibling quadratics + cache bound (v2.2.6, 2026-12-20)
+
+Phone v2.2.5 gate GREEN (screenshot 2026-12-19 23:46
+WIB): banner v2.2.5, Rust 222/0/0, Go 21, harness RSS
+569/569, OUT-OF-CLAIM at 32 KiB visible in quiet output,
+fallback asserted 2/3 (512/64 KiB; Linux 3/3). The
+v2.2.5 re-audit passed with warnings, no HIGH: headline
+quadratic fixed and gate separation confirmed both ways,
+but two siblings remained — var-terminal chains
+(`a0 := []`) were never cached (concrete-only insert;
+delta +726.7ms at 10000x10000), and each-level-once
+ascending `id(a_i)` was O(n^2) (each level a distinct
+key never re-hit; delta +817.8ms at n=20000) — plus
+occurs-cache growth linear in distinct types, unbounded.
+
+Fix: a plain chain is linear containers ending in one
+terminal, so the cache now stores (Weak, terminal
+variable or None for concrete) for EVERY suffix visited
+during a walk. A hit answers occurs in O(1): found iff
+terminal == queried variable. Var-terminal entries are
+valid only while the terminal is still unbound (checked
+per hit; once bound the entry is re-walked and
+overwritten, so a grown chain can never stale-answer);
+concrete entries never stale. Suffix entries make
+ascending id(a_i) O(1) amortized per level (the inner
+suffix was cached by the previous call). Cache bounded
+at 262,144 entries, cleared when full (a chain deeper
+than the bound is not cached); growth before the bound
+is linear in distinct container-element allocations.
+Gates (20000 scale, deep < 3x shallow + 100ms, min-of-3)
+fail at v2.2.5: var-terminal 2.16s vs shallow 144ms,
+ascending 1.16s vs 105ms; cache-lookup ablation fails
+both again. Infinite-type rejection stays exact,
+including after cache priming and terminal binding.
+Compile-time only; ownership invariant untouched.
+Detail: BUILD-REPORT §45. Phone v2.2.6 + re-audit
+pending; HTTP after that audit.

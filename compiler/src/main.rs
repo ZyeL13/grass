@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.5";
+const VERSION: &str = "2.2.6";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.5, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.2.6, maps + JSON + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4618,6 +4618,99 @@ mod tests {
         assert!(
             elapsed < shallow_elapsed * 3 + std::time::Duration::from_millis(100),
             "plain deep typecheck {elapsed:?} vs shallow control {shallow_elapsed:?} (quadratic regression?)"
+        );
+    }
+
+    #[test]
+    fn audit225_var_terminal_chain_repeated_use_fast() {
+        // Sibling 1 (audit v2.2.5): a plain deep chain ending in
+        // an unbound variable (`a0 := []`) was never cached
+        // (concrete-only insert), so repeated id(deep) walked
+        // O(depth) per call: reviewer delta +726.7ms at
+        // 10000x10000, ratio 9.67x. At 20000x20000 the
+        // quadratic signal is ~4x that; bound deep < 3x
+        // shallow + 100ms (slack << signal), min-of-3.
+        fn program(arg: &str) -> String {
+            let mut src = String::from("fn id(x) => x\nfn main() {\n a0 := []\n");
+            for i in 1..20000 {
+                src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+            }
+            for i in 0..20000 {
+                src.push_str(&format!(" y{i} := id({arg})\n"));
+            }
+            src.push_str(" print(len(y19999))\n}\n");
+            src
+        }
+        let shallow = program("a0");
+        let src = program("a19999");
+        let min_of_3 = |s: &str| (0..3).map(|_| typecheck_timed(s)).min().expect("3 runs");
+        let shallow_elapsed = min_of_3(&shallow);
+        let elapsed = min_of_3(&src);
+        assert!(
+            elapsed.as_secs() < 10,
+            "var-terminal deep repeated-use typecheck took {elapsed:?} (quadratic regression?)"
+        );
+        assert!(
+            elapsed < shallow_elapsed * 3 + std::time::Duration::from_millis(100),
+            "var-terminal deep typecheck {elapsed:?} vs shallow control {shallow_elapsed:?} (quadratic regression?)"
+        );
+        // Infinite-type rejection must stay exact with the
+        // var-terminal cache live: priming the cache with a
+        // legal deep use, then binding the terminal variable
+        // into itself, must still be refused.
+        let mut bad = String::from("fn id(x) => x\nfn f(a) => [a]\nfn main() {\n a0 := []\n");
+        for i in 1..2000 {
+            bad.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        }
+        bad.push_str(" y := id(a1999)\n z := f(a0)\n w := a0[0] + 1\n q := id(a1999)\n print(len(y) + len(q))\n}\n");
+        // a0[0] + 1 pins the terminal element to Int; f(a0)
+        // above is legal. The self-insert below is not:
+        let bad2 =
+            "fn g(x) { x[0] = [x]\n return x }\nfn main() {\n a := [1]\n print(len(g(a)))\n}\n";
+        let tokens = lexer::lex("bad.grass", &bad).expect("lex");
+        let program_ast = ast::parse("bad.grass", &tokens).expect("parse");
+        types::typecheck("bad.grass", &program_ast).expect("primed legal program typechecks");
+        let tokens = lexer::lex("bad2.grass", bad2).expect("lex");
+        let program_ast = ast::parse("bad2.grass", &tokens).expect("parse");
+        assert!(
+            types::typecheck("bad2.grass", &program_ast).is_err(),
+            "self-insert infinite type must be rejected"
+        );
+    }
+
+    #[test]
+    fn audit225_each_level_once_ascending_fast() {
+        // Sibling 2 (audit v2.2.5): id(a_i) once per level,
+        // ascending, was O(n^2) — each level a distinct cache
+        // key never re-hit (reviewer delta +817.8ms at
+        // n=20000, 4.0x per doubling). Suffix caching makes
+        // each level O(1) amortized. Bound deep < 3x shallow
+        // + 100ms, min-of-3; shallow control calls id(a0)
+        // the same number of times.
+        fn program(ascending: bool) -> String {
+            let mut src = String::from("fn id(x) => x\nfn main() {\n a0 := [1]\n");
+            for i in 1..20000 {
+                src.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+            }
+            for i in 0..20000 {
+                let arg = if ascending { i } else { 0 };
+                src.push_str(&format!(" y{i} := id(a{arg})\n"));
+            }
+            src.push_str(" print(len(y19999))\n}\n");
+            src
+        }
+        let shallow = program(false);
+        let src = program(true);
+        let min_of_3 = |s: &str| (0..3).map(|_| typecheck_timed(s)).min().expect("3 runs");
+        let shallow_elapsed = min_of_3(&shallow);
+        let elapsed = min_of_3(&src);
+        assert!(
+            elapsed.as_secs() < 10,
+            "each-level-once ascending typecheck took {elapsed:?} (quadratic regression?)"
+        );
+        assert!(
+            elapsed < shallow_elapsed * 3 + std::time::Duration::from_millis(100),
+            "each-level-once typecheck {elapsed:?} vs shallow control {shallow_elapsed:?} (quadratic regression?)"
         );
     }
 

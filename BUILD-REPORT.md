@@ -2394,3 +2394,64 @@ Counts unchanged: 243 tests (222 Rust + 21 Go), harness
 Rust 222, Go 21, harness 569/569 `rss`; a quiet screenshot
 also settles the 32 KiB fallback branch (OUT-OF-CLAIM or
 asserted-count line). HTTP after re-audit.
+
+## 45. Sibling quadratics + cache bound (v2.2.6, 2026-12-20)
+
+Phone v2.2.5 gate GREEN (screenshot 2026-12-19 23:46
+WIB, transcribed by the v2.2.5 auditor): banner v2.2.5,
+Rust 222/0/0 (142.14s), Go 21, harness RSS 569/569
+(56/462/39/12, 149.0s), All tests passed; quiet output
+carries OUT-OF-CLAIM at 32 KiB and fallback asserted
+2/3 (512/64 KiB; 32 KiB below the bionic startup floor,
+outside the claim; Linux asserts 3/3). §44's "phone
+v2.2.5 NOT VERIFIED" is superseded by this record.
+
+The v2.2.5 re-audit (target a050307) PASSED WITH
+WARNINGS, no HIGH. Headline plain-deep quadratic FIXED
+by execution (ablation live, gate separates both ways).
+Residuals: (1) var-terminal chain repeated use still
+quadratic — concrete-only cache insert by construction,
+reviewer delta +726.7ms at 10000x10000 (9.67x);
+(2) each-level-once ascending id(a_i) O(n^2) — each
+level a distinct key never re-hit, delta +817.8ms at
+n=20000, 4.0x per doubling; (3) occurs-cache growth
+linear in distinct types, unbounded; (4) stale docs
+phone line (recorded above).
+
+Tests first: two new gates at 20000 scale, deep < 3x
+shallow + 100ms, min-of-3, 10s absolute backstop —
+audit225_var_terminal_chain_repeated_use_fast FAILED at
+a050307 code (deep 2.16s vs shallow 144ms, bound
+531ms) and audit225_each_level_once_ascending_fast
+FAILED (1.16s vs 105ms, bound 414ms). Slack 100ms is
+~20x/10x under the respective signals.
+
+Fix: a plain chain is linear containers ending in one
+terminal, so the occurs cache now stores (Weak,
+terminal variable or None for concrete) for EVERY
+suffix visited during a walk, not just concrete
+outermost chains. A hit answers in O(1): found iff
+terminal == queried variable. Var-terminal entries are
+valid only while the terminal is still unbound
+(checked on every hit; once bound, the chain may have
+grown, so the entry is re-walked and overwritten — a
+stale entry can never wrong-answer); concrete entries
+never stale (bindings write-once). Suffix entries make
+ascending id(a_i) O(1) amortized per level: the inner
+suffix was cached by the previous level's walk. Cache
+bounded at 262,144 entries (OCCURS_CACHE_LIMIT),
+cleared when full; a single chain deeper than the
+bound is not cached. Growth below the bound is linear
+in distinct container-element allocations, Weak refs
+keep nothing alive. Ablation (cache lookup disabled):
+both new gates FAILED again (var-terminal 17.2s under
+contention vs 10s absolute; ascending bound exceeded)
+— the mechanism is load-bearing, not dead code.
+Infinite-type rejection stays exact, including a
+cache-primed deep chain whose terminal is then bound,
+and self-insert.
+
+Counts: 245 tests (224 Rust + 21 Go), harness 569/569.
+Phone v2.2.6 NOT VERIFIED: expect banner v2.2.6, Rust
+224, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM at
+32 KiB, fallback asserted 2/3. HTTP after re-audit.

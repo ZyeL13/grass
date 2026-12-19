@@ -294,8 +294,19 @@ dihapus, gate dikalibrasi ulang 20000x20000 deep < 3x shallow
 174ms), lolos setelah fix (deep ~130ms vs shallow ~114ms).
 Detail: BUILD-REPORT §44.
 
-**Yang belum:** re-audit independen atas v2.2.5; verifikasi HP
-v2.2.5; optimasi elisi
+**v2.2.6 — sibling quadratics:** HP v2.2.5 GREEN (screenshot
+2026-12-19 23:46 WIB: Rust 222/0/0, Go 21, harness RSS
+569/569, OUT-OF-CLAIM 32 KiB, fallback asserted 2/3).
+Re-audit v2.2.5 PASS WITH WARNINGS: dua sibling kuadratik
+(var-terminal repeated use; each-level-once ascending)
++ cache growth tanpa bound. Fix: suffix caching dengan
+terminal variable (valid selama variabelnya unbound),
+cache dibound 262.144 entri. Gate baru gagal di v2.2.5
+(2,16 dtk vs 144ms; 1,16 dtk vs 105ms). Detail:
+BUILD-REPORT §45.
+
+**Yang belum:** re-audit independen atas v2.2.6; verifikasi HP
+v2.2.6; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; HTTP.
 

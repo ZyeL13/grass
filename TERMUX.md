@@ -175,10 +175,18 @@ Near the startup floor a passing trivial probe does not
 guarantee the deep run (nondeterministic band, measured at
 32 KiB with a large environment) — the clean-trip claim
 covers sizes comfortably above the floor, and the test
-assertion fails loudly inside the band. Phone v2.2.5 is
-NOT VERIFIED until `test.sh` runs green on the phone
-(243 tests + 569-program harness; expect banner v2.2.5,
-Rust 222, Go 21, harness
+assertion fails loudly inside the band. Phone v2.2.5
+gate GREEN (screenshot 2026-12-19 23:46 WIB): banner
+v2.2.5, Rust 222/0/0, Go 21, harness RSS 569/569,
+OUT-OF-CLAIM at 32 KiB in quiet output, fallback
+asserted 2/3 (512/64 KiB). v2.2.6 fixes the two sibling
+quadratics its re-audit confirmed (var-terminal
+repeated use, each-level-once ascending) via suffix +
+terminal-variable occurs caching, cache bounded at
+262,144 entries. Phone v2.2.6 is NOT VERIFIED until
+`test.sh` runs green on the phone
+(245 tests + 569-program harness; expect banner v2.2.6,
+Rust 224, Go 21, harness
 569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit
