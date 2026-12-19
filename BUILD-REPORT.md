@@ -2315,3 +2315,28 @@ Phone v2.2.3 NOT VERIFIED: expect banner v2.2.3, Rust
 222, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM or
 asserted-count line visible in quiet output if 32 KiB is
 below the floor.
+
+## 43. v2.2.4 — timing-gate flake fix (2026-12-19)
+
+Fresh-clone verification of v2.2.3 FAILED 221/222:
+`audit223_plain_deep_repeated_use_fast` full compile took
+11.48s under VM contention against its 10s bound (measured
+3.81s contended, 3.96-6.5s uncontended locally; shallow
+control 3.5s — most of the time is codegen + cc link, not
+the typecheck quadratic the test guards). The bound was a
+regression guard with too-thin margin, not a falsifier.
+
+Fix: deep-type timing tests (audit213 chained, audit215
+repeated use, audit221 polymorphic, audit223 plain) now
+time lex+parse+typecheck in-process (`typecheck_timed`) —
+the phase every guarded quadratic lived in — with a 10s
+absolute bound against sub-second fixed cost. audit223
+additionally asserts deep < 4x shallow control + 2s, so
+contention slowing both sides cannot flake it. Correctness
+runs stay exact and untimed. audit221 JSON linear is a
+runtime test: bound 10s -> 30s (fixed ~0.1s; quadratic
+parse alone was 21.8s plus quadratic gets).
+
+Counts unchanged: 243 tests (222 Rust + 21 Go), harness
+569/569. Phone v2.2.4 NOT VERIFIED: expect banner v2.2.4,
+Rust 222, Go 21, harness 569/569 `rss`.

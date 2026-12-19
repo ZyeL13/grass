@@ -1,4 +1,4 @@
-# Grass v2.2.3 — Memory safe. Developer sane. Touch grass.
+# Grass v2.2.4 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -292,7 +292,7 @@ check. v2.2.3 fixes those: the index is one allocation
 wrapper/guard is unconditional, OUT-OF-CLAIM and the
 asserted-count line print in the quiet gate summary, the
 near-floor claim is scoped below, and concrete deep chains
-cache their occurs result. Phone v2.2.3 NOT VERIFIED
+cache their occurs result. Phone v2.2.4 NOT VERIFIED
 until test.sh runs green on the phone. Detail:
 BUILD-REPORT §40-42).
 
@@ -545,7 +545,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.3
+## What is deliberately NOT in v2.2.4
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports, HTTP
@@ -709,7 +709,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.3; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.2.4; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it
