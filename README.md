@@ -1,4 +1,4 @@
-# Grass v2.2.6 — Memory safe. Developer sane. Touch grass.
+# Grass v2.3.0 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -159,6 +159,41 @@ compiled by the same system `cc` link step, only for programs
 that use JSON; non-JSON programs are unchanged. See
 `examples/json.grass`.
 
+HTTP (v2.3.0): `http_get(url)` and `http_post_json(url, body)`
+are keyword builtins returning a **JSON value** — success is
+`{"status": 200, "body": "..."}`, any network/protocol failure
+is `{"error": "..."}` and the program keeps running (an agent
+script must be able to retry; network failure never exits).
+A non-2xx status is a server answer, not an error. **HTTPS
+only**: plain `http://` is an error value, and an https->http
+redirect downgrade is refused. Certificate verification is
+always on (system CA bundle, hostname checked, SNI sent, TLS
+1.2 minimum) and **cannot be disabled from Grass** — there is
+no insecure flag and no custom-header API in v1
+(`http_post_json` sends `Content-Type: application/json`).
+Hard bounds: **30s total deadline** across DNS/connect/TLS and
+all redirects (DNS itself is bounded by the resolver's own
+timeouts; the deadline is checked after it), **4 MiB response
+body cap**, 64 KiB header cap, **at most 5 redirects**
+(301/302/303 turn a POST into a GET; 307/308 preserve method
+and body; relative `Location` is resolved). Chunked and
+Content-Length bodies are supported; a non-identity
+`Content-Encoding` (we never ask for gzip) is an error value.
+The body must be valid UTF-8 text without NUL bytes — the
+JSON string invariant — so binary bodies are an error value
+naming the limit, never smuggled bytes. The body string is
+owned by the returned JSON tree and freed with it, **not
+interned**: a fetch loop does not grow the intern table
+(extracting it with `json_as_string` follows the JSON rule
+above). Implementation, stated plainly: a small embedded C
+runtime (`compiler/src/http_runtime.c`) compiled by the same
+system `cc` link step, only for programs that use `http_*`,
+linking the **system OpenSSL** (`-lssl -lcrypto`; Termux:
+`pkg install openssl ca-certificates`). Non-HTTP programs
+have no new dependency. HTTP is read-only by nature here;
+anything that signs or sends a transaction stays behind the
+caller's preview + explicit yes. See `examples/http.grass`.
+
 Ownership (v2.0.0, reference counting): `b := a` *shares* the
 array or map — both names stay usable, and a write through one is visible
 through the other. There are no moves and no use-after-move errors.
@@ -216,7 +251,7 @@ only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump;
 v2.2.0 adds the JSON value type the same way. What
-exists is tested (243 automated tests + the 569-program proof
+exists is tested (252 automated tests + the 569-program proof
 harness). `examples/sieve.grass` is a whole program in the
 language. Future candidates: package manager, LSP, LLVM backend,
 HTTP arc — parked behind the independent audit of v2.2.0
@@ -321,12 +356,27 @@ per level) — plus unbounded occurs-cache growth. v2.2.6
 caches every suffix visited with its terminal variable
 (valid only while that variable is unbound; concrete
 chains cache forever), so both shapes are O(1) amortized
-per use, and bounds the cache at 262,144 entries
-(cleared when full). New gates fail at v2.2.5
+per use within the cache bound of 262,144 entries
+(cleared when full; a chain deeper than the bound is
+never cached and re-walks — beyond-bound thrash is
+disclosed in BUILD-REPORT §45). New gates fail at v2.2.5
 (var-terminal deep 2.16s vs shallow 144ms; ascending
 1.16s vs 105ms; bound 3x shallow + 100ms). Phone v2.2.6
-NOT VERIFIED until test.sh runs green on the phone.
-Detail: BUILD-REPORT §40-45).
+gate GREEN (reported 2026-12-20, auditor-transcribed
+screenshot: banner v2.2.6, Rust 224/0/0, Go 21, harness
+RSS 569/569, OUT-OF-CLAIM at 32 KiB, fallback asserted
+2/3) and its re-audit passed with warnings — three LOWs:
+a stale test count here, the O(1) claim above unscoped
+to the cache bound, and a shipped stale-guard test
+weaker than its docs wording. v2.3.0 fixes those LOWs
+(the test now primes the cache, binds the terminal to a
+type containing another variable, and assigns the cached
+chain to it) and adds HTTP (above), the first external
+input surface, gated on that audit pass by the owner's
+choice of system OpenSSL over vendored TLS. Phone
+v2.3.0 NOT VERIFIED until test.sh runs green on the
+phone (needs `pkg install openssl ca-certificates`).
+Detail: BUILD-REPORT §40-46).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -357,7 +407,7 @@ dangling symlink still errors) but inert, with a one-line note —
 old invocations keep working and change nothing. See
 `examples/dialog.grass`.
 
-The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in v2.1.0, JSON builtins in v2.2.0) is exactly this shape:
+The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in v2.1.0, JSON builtins in v2.2.0, HTTP builtins in v2.3.0) is exactly this shape:
 
 ```text
 program     := fn_def+
@@ -388,6 +438,7 @@ primary     := number | string | "true" | "false" | ident | call
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
              | json_builtin "(" expr ["," expr] ")"   // json_parse etc.
+             | http_builtin "(" expr ["," expr] ")"   // http_get, http_post_json
              | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
 map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
@@ -577,10 +628,12 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.2.6
+## What is deliberately NOT in v2.3.0
 
 - JSON constructors/mutation (parse is the only way in), floats,
-  package manager, modules, imports, HTTP
+  package manager, modules, imports
+- HTTP custom headers / auth, plain http://, an insecure flag,
+  methods beyond GET and POST-JSON, gzip bodies
 - LSP / `grass test`
 - Type annotations, custom types, string/array comparison,
   string indexing, `main:` as an entry point (`fn main()` stays)
@@ -637,6 +690,7 @@ grass/
 ├── examples/sieve.grass  the v1.0 proof program (sieve + stats)
 ├── examples/maps.grass  the v2.1.0 proof program (maps, has/del, key iteration)
 ├── examples/json.grass  the v2.2.0 proof program (JSON parse/access/stringify)
+├── examples/http.grass  the v2.3.0 proof program (https GET/POST, error values)
 ├── ROADMAP.md           pipeline architecture + version plan
 ├── cmd/grass/           Go CLI (module `grass`)
 │   ├── go.mod
@@ -654,6 +708,7 @@ grass/
 │       ├── ir.rs        Grass IR (slots + RC instructions)
 │       ├── codegen.rs   Grass IR -> Cranelift -> object -> link
 │       ├── json_runtime.c  embedded JSON runtime (linked only when used)
+│       ├── http_runtime.c  embedded HTTP runtime (linked only when used; -lssl -lcrypto)
 │       └── diag.rs      diagnostics (human + JSON)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 │   ├── oracle.py        independent interpreter (shared-reference semantics)
@@ -673,7 +728,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-245 automated tests (224 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+252 automated tests (231 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if

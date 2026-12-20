@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.2.6";
+const VERSION: &str = "2.3.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.2.6, maps + JSON + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.3.0, maps + JSON + HTTP + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4147,6 +4147,639 @@ mod tests {
         }
     }
 
+    // ---- HTTP builtins (v2.3): loopback TLS server fixture.
+    // The embedded CA/server/bad certificates are TEST-ONLY
+    // (loopback, generated for this suite, 100-year validity);
+    // the server key protects nothing. Tests point OpenSSL's
+    // standard SSL_CERT_FILE at the test CA so verification
+    // stays ON against a known bundle — there is no insecure
+    // mode to test with, by design.
+
+    const HTTP_TEST_CA: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDEzCCAfugAwIBAgIUQY+fG5hOLje2brLKCqgZ349moqkwDQYJKoZIhvcNAQEL
+BQAwGDEWMBQGA1UEAwwNR3Jhc3MgVGVzdCBDQTAgFw0yNjEyMjAwODQwMjNaGA8y
+MTI2MTEyNjA4NDAyM1owGDEWMBQGA1UEAwwNR3Jhc3MgVGVzdCBDQTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAMWpI1CRjim77Bg/lglLtB7KDixm7NZK
+LaHQO1UmnJBDq2tiflhpG0l0wUSRFeU0B59lsNFvUb+01/jjMrPWPvvbVGgjHuWk
+xeR+Nl2JANYM27W2rziiVlJ/5HHBUtdv/KNjaFQRRiSpf7f4Ds3XdxE7mRG1etFZ
+MgraiQ2atG41QoHFvfh1adaYQ4dBXLCV9bdPdgdxa/I4eDAqZPWgoRzOpUplguVd
+CyzQTSi9I1zc5vPGH2vxjmkD2P6Gub0Xsz5c2pD4mSNuESO3gWRfEeUpowjTLd90
+NFeOKmErwtHBbsy/G+/icfN674b311wspJfnzjVIbIAy2/6203JODI8CAwEAAaNT
+MFEwHQYDVR0OBBYEFEeVkda6MC6BnBNd92TaR+/zwQXSMB8GA1UdIwQYMBaAFEeV
+kda6MC6BnBNd92TaR+/zwQXSMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL
+BQADggEBAMMhOzQbheF0VA0U/irBDwWTpuHX8eE5IuxLsBIuRMuGS9vHUMC4Fosc
+ghWXRPxVvbuDFhrCXoKY1KgB0J684P52Cib7Z/XKJVD3f2uSvmiSsn2yTEcEohyl
+DkR5vt89hqgX5CH4GcK4hdHygcWU4zIx1/BOJdExksiwWcqYNMymiV9vkNiVp2Gh
+3DCwXTYjoVj+uxhNFsZxWFH1YqJBB/TeH2ROX1ayCE/Mcj5ICiAW4W1dr0Eu/iXO
+SQ4OXwhAaphLHZMF1gxUILNAuQDH2EUl05pBWVQABHjlj7F4ZwjICx2C4pIb06Ix
+f2vR/lW4HIxjUgYulhQ9JfQS+ZQDOAM=
+-----END CERTIFICATE-----
+"#;
+    const HTTP_TEST_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDGjCCAgKgAwIBAgIUCUgnUZpd+WNUwEvG4Mo4v06urlIwDQYJKoZIhvcNAQEL
+BQAwGDEWMBQGA1UEAwwNR3Jhc3MgVGVzdCBDQTAgFw0yNjEyMjAwODQwMjNaGA8y
+MTI2MTEyNjA4NDAyM1owFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxiYFk75+NN16lQaxexwY67ua1otP6wQgNLK0
+NCUlsPaDFjastUW+RCaGpBkBO+dF1kwWocq26iRpV6d6GeGIijI1pQlI8Xl4dm/6
+KXUk1I+AWyS7YD8elPWItUFFgkaTa0KBmmImNSHSpVHUiZ2m8B9i8J2tnMi6Nr+3
+rfXb96v5qBkjB4KOID4s7iONkMRCBOZvljBf8BGifnxyeLk5+EqrFbCbAawm1olo
+WszFoNfQJT6d9+ZoLe4Jyxu+BPCfXcuCo6E/X5eJmrhl96Cadmpzpp1LSV+D5jgu
+b8QBNABKK3y2Pdaa2VHTmhUD65oGQp2hoRl56+xQ2CWSMvCLSQIDAQABo14wXDAa
+BgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwHQYDVR0OBBYEFJHirEMXUeNKneTV
+e1LNzlVUJFpfMB8GA1UdIwQYMBaAFEeVkda6MC6BnBNd92TaR+/zwQXSMA0GCSqG
+SIb3DQEBCwUAA4IBAQCiD1HwQSIFDC5SllSy3V3W0eDnQ0k79BuVRA7on8i+GD+S
+FSCxDHIl3AB0hyCXkZ4hOavGL24Y0b3lb4ueWjMfP4pvaPNcn4N6VgcuNww5u6fu
+b1APmDgVQA1N+WzZbw97ZOt7JxmjPh+ze1boOzC0D2pf/M00IjLX5SXaP3BxkxW1
+iQpYCUtq8XyMeu98z98N4ub09OPwrkwQKxe8sDt6WvdmpyOV+XVDBOfwc3H2YRs0
+ecR2/Chp27X0L5FfdQmXrx0OP+CXEDimd7Ihj69irr0I2+KCyBeYvh/sUiI4fwwz
+90vU06lmj48u9/WD3Jk9vuMP91+vrAwg+wwkh6bA
+-----END CERTIFICATE-----
+"#;
+    const HTTP_TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDGJgWTvn403XqV
+BrF7HBjru5rWi0/rBCA0srQ0JSWw9oMWNqy1Rb5EJoakGQE750XWTBahyrbqJGlX
+p3oZ4YiKMjWlCUjxeXh2b/opdSTUj4BbJLtgPx6U9Yi1QUWCRpNrQoGaYiY1IdKl
+UdSJnabwH2Lwna2cyLo2v7et9dv3q/moGSMHgo4gPizuI42QxEIE5m+WMF/wEaJ+
+fHJ4uTn4SqsVsJsBrCbWiWhazMWg19AlPp335mgt7gnLG74E8J9dy4KjoT9fl4ma
+uGX3oJp2anOmnUtJX4PmOC5vxAE0AEorfLY91prZUdOaFQPrmgZCnaGhGXnr7FDY
+JZIy8ItJAgMBAAECggEAJ1mvq9qdx7PgPy44GuHGlTIJmufJtDt6hdyjauOhq5YZ
+DFVJUSqLkY8xF++bTiEsvlUX/YN7dd5LSUwKNI+UhRVZj+/bG5Fq+eJdBNStvsTM
+0czmpUODuENWpeBThH6tkhSAFn+9ZLnV0l0A319+opspE+3MZ6F5UZwbRyHXUETt
+8h1/p/0//IOLsjFLbt9GSg3WT282cZPm2ny3fHG4hkGp6UJEtm308wo8EKRtWMMY
+jIn0CpP4rsQG70ZHJ0c+CzCgiRYNpOh40CQc/Q/yooSVDsS05rMymw2S6sMdWn/b
+RiXgRuNHwVFn34+J/LDa03Y9A0Iyas1mjI8gP9eXzQKBgQD66d1WvxtYmFfoKL1n
+GBnrxWdUU6Jg4l2G+hpggyTIwLdSHMteSI/F4E52ivpyB8n2Hw6rrr/aUp+3YNdU
+tu7fxEK4Q9pR+l0SNWd2rvs1zkqwvODJ4S/6YBzfA58Ma5xkyoeu4m1oZ54TRkyI
+ucm7BJ88XPS0n0nWs/kIhBBbhwKBgQDKKlQ7bRvG0LS3fUpYRYKuBuyZnLrESOwF
+C/ljlcPdxi0zMD4BuF6yfhCiF+GhNd8IKBZ7h6QFfg7anwlf2jQ75zdTC1Lmzo6P
+OSjJVm+LMzQgteRSwyfcK66TxIn6Hu6wcp4UqItPqVMcV6ZiDWN9ulL3L21qvY++
+pr9L69C2rwKBgQD3liTOIC0/srOrZefe/q01NMjNMOmdaECZm9jDOyTk4yUBZWBX
+XIph2wARgPm342+p6ON1DS5KpBTtwiU4dnonW2XqpSmcksub2A6L0gYYBcM1umql
+SgspqAVVGiGrA9SCsEZKjyseRoB4zHlgwNMKM3lc+uyL/lHCBjzJ5matqQKBgQCS
+YKu0i3+9KIhxAwq9dzbzgpf1cYHZdWNPFChybpHvFfrMQXXkEPagDp9Efj4kV7kx
+UrVUpBWi1G805EoJWRjQ9s0cF+riq1SVZzGc9jS1eVGZDZpQQnWt+QLigz/UFmmE
+4LiNBKw59cPzlZMnE8Kh2jMQPwreanqV9G42LnxkiQKBgQCOBz6n+/9G+/0RP7Db
+Bb27JQbLbrzSdgI+T94lUukKsZ26gI0t9Bs1qbFlpDaci5FdtTnPV6WCGOEYnEAd
+Mv3Jk+8L2KtVOo2jCTrEbSTsOzHX7acIcxi/DSthogkqeeqXjHywBjfPydSSRck+
+RxNmU6MkOAdbNvk6Jaj9N0btUQ==
+-----END PRIVATE KEY-----
+"#;
+    const HTTP_TEST_BAD_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDHDCCAgSgAwIBAgIUJrT7Dn5UAIvAxfyO8Yjz16tAyGwwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTI2MTIyMDA4NDAyNFoYDzIxMjYx
+MTI2MDg0MDI0WjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDI2Bn4vVTQYgGsg47b06DwHyxp5CW9iT2pb+N0NVqI
+ZgniPuzjRVQ+wkiFni9EKFPyXMxxMFBegCenvifbRmY66ASGSjU9tTkT/SX+m+PE
+bOHBD5SHyGLmVv2DlHLjcCTgKaut34ojBezSsFI/uQ0s0EcL4vw1jXQLh11WSzwE
+H6EQBw//Viib6lfge2palEeTUJuRHtMhKIkNqh8zcnPl+HZ9vRlvuaFQPgc+Aikf
+AKwli5VETB2oFlNmC0/G6eUeiRuI7fevU/bCF85xTqIGTuaTd52QVQUFI56LaQny
+DQqUgAi7F6YsIdacGX5t9RQ43kehnuSRXDCsULPZhrizAgMBAAGjZDBiMB0GA1Ud
+DgQWBBQqzxz353gtsuA8Y5CUgXR6qxRXuTAfBgNVHSMEGDAWgBQqzxz353gtsuA8
+Y5CUgXR6qxRXuTAPBgNVHRMBAf8EBTADAQH/MA8GA1UdEQQIMAaHBH8AAAEwDQYJ
+KoZIhvcNAQELBQADggEBAEkZDfii9qSc0rCzPSnjueZ1099GI7+uT5HzJTVXSiyq
+6UAU+i8Z6Fh8xlrhoUIVgydBlCP/BkF23avRGKnczD6cAwqWzdyjqaO3DvA5lXkf
++jih9abCvtZ9zck9cr7adERtqaYfB+ddYA2AxseCa6/xufaZ+1BSmavc73vy07/x
+J7vk+piSVIddqNrM4gFEOohFJkGWPk31823/SCWTaaGU1uNf8BPK+7WrLcOK76eu
+FVA2tTeBBffeFBpEsCuvZcSHan1/4nx7bE1vu8HRMql1RXNsjmutWBNHe6SAMtYa
+cDXKWY1XPr0B14livaAtoqfJLSNIcstrtcsHEbjtHTc=
+-----END CERTIFICATE-----
+"#;
+    const HTTP_TEST_BAD_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDI2Bn4vVTQYgGs
+g47b06DwHyxp5CW9iT2pb+N0NVqIZgniPuzjRVQ+wkiFni9EKFPyXMxxMFBegCen
+vifbRmY66ASGSjU9tTkT/SX+m+PEbOHBD5SHyGLmVv2DlHLjcCTgKaut34ojBezS
+sFI/uQ0s0EcL4vw1jXQLh11WSzwEH6EQBw//Viib6lfge2palEeTUJuRHtMhKIkN
+qh8zcnPl+HZ9vRlvuaFQPgc+AikfAKwli5VETB2oFlNmC0/G6eUeiRuI7fevU/bC
+F85xTqIGTuaTd52QVQUFI56LaQnyDQqUgAi7F6YsIdacGX5t9RQ43kehnuSRXDCs
+ULPZhrizAgMBAAECggEAChnUNI5RFanYK7TyGlwqW+k1cp3myAF++GaIKfAE/Zck
+KBzCDSwPcJiUzSOHfQYKMsY4AflMEXSgie8mUgDYY14H3DkfNFtI45h3sLZmXhqb
+v/nonmuVjcASP+vXW1jogd2WpMf5Somhv3berBXCc96FtDNWO9tBWtMT/qMKAar+
+nDzOqN37aYR0KFbmj07hR1SMHSjr0vYCNl0FRzpu+biyT9TtiZkx1yHKpb46tjnm
+9c+1F9/KtJL7a+1XXD1/UR4TvixgZD+yE4rWeQnnTNrgpgRZIajbV+JQKPX4o95k
+j/hfsqyQaXqqf65D5sVuEsVz/yd4pB65CwEGRnxdAQKBgQD9NrPyvoDHabgIoVRf
+00Y2cG+TVkNI60IxfYUZhvA9oKiHQtxzLyvp8XkNOYZ8nmKW1xwEJ6xnwwnwH25c
+Hz6RjBe7/e/wSvCg+3PqIhh/MaqtkZ4/LdqxFIrWco7Pd9LfkE+/NwNT8BgtUvUe
+1Vecuzwb0a5ehXkQu4fJoDZoxQKBgQDLDd/wEx0f/gNET7ERgKs5qeIB4jvGLk0V
++xP2bmUlyu4RXRyBFcc8UNFD/tKg+M2GaoAeMV7jiURPeiBssnn2ecp4sEO7iamt
+wei0yPf5S8X4UP63ZM8QxobCQCSqzPFvfjaGyzRkZ+pIyvJi7uFwo+JETwyALN5f
+znMRaFUDFwKBgQD33MxZGdHFYd8b05BcHNvl/jm55/8FKgUpnMzlKAmSyekuPmy8
+87fw0MbGA0F6SzAGp5ptFsjU6T6ZJqtI0ezVXGT/SJvOhAz4CCx3S9je6SdBsAFP
+pvsjzA/7yzewLoLlBMaLTrabO7Lu6v22qO+SJFW6hY5CSDUyA9/vpjycYQKBgQCs
+kRkdPhFFjCoYlyWj+1cJhaBG+47TSaxHnv+DMqURrloPNbOw3OJbF1AR2nIFTg3V
+S5OglVLQS2tbpC4EUtYmK7FwSlT1//PNcPulERr1qnkQJT2kfK8h0abbVYoUAmK5
+32jVu8LGBi5tONUwUVYU1aLJbOjx0bAXeiv+wk1ldwKBgBPyCS61CBRpEhYGncgP
+DZ1m4pILR1PVMTdeWS0iRqhe0xmAY/4yNj0EM/WATOj00EnWkUCke3d6nuEf1EI6
+J+9i+TNlCGaztDctFGlH7fUTft1/zte14qv3Fr8GP8aYaEfU+jcw6agBkNd0zZob
+HLNjwQYuGAABYmLFwqjZPUZr
+-----END PRIVATE KEY-----
+"#;
+    const HTTP_TEST_SERVER_C: &str = r##"/* Loopback HTTPS test server for Grass HTTP tests (v2.3).
+ * Usage: server CERT KEY COUNT — binds 127.0.0.1:0, prints
+ * the port, serves COUNT connections, path-routed. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <openssl/ssl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int port_no;
+
+static void respond(SSL *ssl, const char *head, const char *body,
+                    size_t body_len) {
+    SSL_write(ssl, head, (int)strlen(head));
+    if (body && body_len) SSL_write(ssl, body, (int)body_len);
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    signal(SIGPIPE, SIG_IGN);
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx || SSL_CTX_use_certificate_file(ctx, argv[1],
+                                             SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, argv[2], SSL_FILETYPE_PEM) != 1)
+        return 2;
+    int count = atoi(argv[3]);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(listener, 16) != 0)
+        return 3;
+    socklen_t len = sizeof(addr);
+    getsockname(listener, (struct sockaddr *)&addr, &len);
+    port_no = ntohs(addr.sin_port);
+    printf("%d\n", port_no);
+    fflush(stdout);
+    for (int i = 0; i < count; i++) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) return 4;
+        SSL *ssl = SSL_new(ctx);
+        SSL_set_fd(ssl, fd);
+        if (SSL_accept(ssl) != 1) {
+            SSL_free(ssl);
+            close(fd);
+            continue;
+        }
+        char req[65536] = "";
+        size_t used = 0;
+        /* Read headers, then Content-Length body bytes. */
+        while (used + 1 < sizeof(req) &&
+               !strstr(req, "\r\n\r\n")) {
+            int n = SSL_read(ssl, req + used,
+                             (int)(sizeof(req) - used - 1));
+            if (n <= 0) break;
+            used += (size_t)n;
+            req[used] = '\0';
+        }
+        req[used] = '\0';
+        char method[16] = "", path[1024] = "";
+        sscanf(req, "%15s %1023s", method, path);
+        long content_length = 0;
+        const char *cl = strcasestr(req, "content-length:");
+        if (cl) content_length = strtol(cl + 15, NULL, 10);
+        char *body_at = strstr(req, "\r\n\r\n");
+        size_t have = body_at ? used - (size_t)(body_at + 4 - req) : 0;
+        while ((long)have < content_length &&
+               used + 1 < sizeof(req)) {
+            int n = SSL_read(ssl, req + used,
+                             (int)(sizeof(req) - used - 1));
+            if (n <= 0) break;
+            used += (size_t)n;
+            have += (size_t)n;
+            req[used] = '\0';
+        }
+        char head[1024];
+        if (strcmp(path, "/ok") == 0) {
+            const char *body = "{\"hello\":\"grass\"}";
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                     strlen(body));
+            respond(ssl, head, body, strlen(body));
+        } else if (strcmp(path, "/echo") == 0) {
+            /* Body: METHOD|request-body */
+            char body[8192];
+            int n = snprintf(body, sizeof(body), "%s|%.*s", method,
+                             (int)content_length,
+                             body_at ? body_at + 4 : "");
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                     "Connection: close\r\n\r\n", n);
+            respond(ssl, head, body, (size_t)n);
+        } else if (strcmp(path, "/status") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/redirect") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\nLocation: /ok\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/rel/a") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\nLocation: ../ok\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/downgrade") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\n"
+                    "Location: http://127.0.0.1/ok\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/loop") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\nLocation: /loop\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/post-redirect") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 307 Temporary Redirect\r\n"
+                    "Location: /echo\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/chunked") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "5\r\nhello\r\n6\r\n grass\r\n0\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/binary") == 0) {
+            const char body[3] = {(char)0xff, (char)0xfe, 'x'};
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n"
+                    "Connection: close\r\n\r\n",
+                    body, 3);
+        } else if (strcmp(path, "/big") == 0) {
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                     "Connection: close\r\n\r\n",
+                     5 * 1024 * 1024);
+            SSL_write(ssl, head, (int)strlen(head));
+            static char chunk[16384];
+            memset(chunk, 'a', sizeof(chunk));
+            for (int sent = 0; sent < 5 * 1024 * 1024;
+                 sent += (int)sizeof(chunk)) {
+                if (SSL_write(ssl, chunk, (int)sizeof(chunk)) <= 0)
+                    break;
+            }
+        } else if (strcmp(path, "/pad") == 0) {
+            static char pad[65536];
+            memset(pad, 'a', sizeof(pad));
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n", sizeof(pad));
+            respond(ssl, head, pad, sizeof(pad));
+        } else if (strcmp(path, "/gzip") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+                    "Content-Length: 2\r\nConnection: close\r\n\r\n",
+                    "xx", 2);
+        } else {
+            respond(ssl,
+                    "HTTP/1.1 500 Server Error\r\nContent-Length: 3\r\n"
+                    "Connection: close\r\n\r\n",
+                    "bad", 3);
+        }
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        close(fd);
+    }
+    close(listener);
+    SSL_CTX_free(ctx);
+    return 0;
+}
+"##;
+
+    /// Start the loopback HTTPS server (path-routed, serves
+    /// `count` connections) and compile+run a Grass program
+    /// whose source contains PORT as a placeholder. Returns
+    /// (stdout, exit code). Bounded everywhere: server port
+    /// wait 10s, program run via run_capture's deadline,
+    /// server reaped or killed after.
+    fn compile_and_run_http(
+        name: &str,
+        src_template: &str,
+        count: usize,
+        trusted_cert: bool,
+    ) -> (String, i32) {
+        let dir = test_dir(name);
+        std::fs::write(dir.join("ca.pem"), HTTP_TEST_CA).expect("write ca");
+        let (cert, key) = if trusted_cert {
+            (HTTP_TEST_CERT, HTTP_TEST_KEY)
+        } else {
+            (HTTP_TEST_BAD_CERT, HTTP_TEST_BAD_KEY)
+        };
+        std::fs::write(dir.join("server.pem"), cert).expect("write cert");
+        std::fs::write(dir.join("server-key.pem"), key).expect("write key");
+        std::fs::write(dir.join("server.c"), HTTP_TEST_SERVER_C).expect("write server");
+        let server_bin = dir.join("server");
+        let mut cc = Command::new("cc");
+        cc.arg(dir.join("server.c"))
+            .arg("-o")
+            .arg(&server_bin)
+            .arg("-lssl")
+            .arg("-lcrypto");
+        let (_, cc_code) = run_bounded_capture(
+            cc,
+            &dir.join("cc.stdout"),
+            "compile http test server (needs OpenSSL headers; Termux: pkg install openssl)",
+            120,
+        );
+        assert_eq!(cc_code, 0, "http test server must compile");
+        let port_file = dir.join("port.txt");
+        let port_out = std::fs::File::create(&port_file).expect("port file");
+        let mut server = Command::new(&server_bin)
+            .arg(dir.join("server.pem"))
+            .arg(dir.join("server-key.pem"))
+            .arg(count.to_string())
+            .stdout(port_out)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn http test server");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let port = loop {
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                if let Ok(port) = text.trim().parse::<u16>() {
+                    break port;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "http test server did not print a port"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let src = src_template.replace("PORT", &port.to_string());
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("http program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.env("SSL_CERT_FILE", dir.join("ca.pem"));
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 120);
+        // Reap the server; kill it if the program made fewer
+        // requests than planned (a failing assert above has
+        // already named the problem).
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match server.try_wait().expect("wait http test server") {
+                Some(_) => break,
+                None => {
+                    if std::time::Instant::now() >= reap_deadline {
+                        let _ = server.kill();
+                        let _ = server.wait();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (stdout, code)
+    }
+
+    #[test]
+    fn http_get_post_redirect_chunked_and_status() {
+        let (stdout, code) = compile_and_run_http(
+            "http-happy",
+            "fn main() {\n \
+             r := http_get(\"https://127.0.0.1:PORT/ok\")\n \
+             print(json_as_int(json_get(r, \"status\")))\n \
+             print(json_as_string(json_get(r, \"body\")))\n \
+             p := http_post_json(\"https://127.0.0.1:PORT/echo\", \"{\\\"a\\\":1}\")\n \
+             print(json_as_string(json_get(p, \"body\")))\n \
+             d := http_get(\"https://127.0.0.1:PORT/redirect\")\n \
+             print(json_as_string(json_get(d, \"body\")))\n \
+             c := http_get(\"https://127.0.0.1:PORT/chunked\")\n \
+             print(json_as_string(json_get(c, \"body\")))\n \
+             s := http_get(\"https://127.0.0.1:PORT/status\")\n \
+             print(json_as_int(json_get(s, \"status\")))\n \
+             print(json_as_string(json_get(s, \"body\")))\n \
+             print(json_has(s, \"error\"))\n}\n",
+            6,
+            true,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "200\n{\"hello\":\"grass\"}\nPOST|{\"a\":1}\n\
+             {\"hello\":\"grass\"}\nhello grass\n404\nnope\nfalse\n"
+        );
+    }
+
+    #[test]
+    fn http_failures_are_error_values_not_crashes() {
+        // Downgrade redirect, redirect loop, oversized body,
+        // binary body, gzip body: each is {"error": ...} and
+        // the program keeps running (exit 0). Relative redirect
+        // and 307 POST preservation succeed.
+        let (stdout, code) = compile_and_run_http(
+            "http-errors",
+            "fn show(r) {\n \
+             if json_has(r, \"error\") { print(json_as_string(json_get(r, \"error\"))) } else { print(json_as_int(json_get(r, \"status\"))) }\n \
+             return 0\n}\nfn main() {\n \
+             print(show(http_get(\"https://127.0.0.1:PORT/downgrade\")))\n \
+             print(show(http_get(\"https://127.0.0.1:PORT/loop\")))\n \
+             print(show(http_get(\"https://127.0.0.1:PORT/big\")))\n \
+             print(show(http_get(\"https://127.0.0.1:PORT/binary\")))\n \
+             print(show(http_get(\"https://127.0.0.1:PORT/gzip\")))\n \
+             r := http_get(\"https://127.0.0.1:PORT/rel/a\")\n \
+             print(json_as_string(json_get(r, \"body\")))\n \
+             p := http_post_json(\"https://127.0.0.1:PORT/post-redirect\", \"BODY\")\n \
+             print(json_as_string(json_get(p, \"body\")))\n}\n",
+            14,
+            true,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "redirect to plain http:// refused (https only)\n0\n\
+             too many redirects (limit 5)\n0\n\
+             response too large (limit 4 MiB)\n0\n\
+             response body is not valid UTF-8 text\n0\n\
+             unsupported content-encoding: gzip\n0\n\
+             {\"hello\":\"grass\"}\nPOST|BODY\n"
+        );
+    }
+
+    #[test]
+    fn http_untrusted_certificate_is_error_value() {
+        // Self-signed server cert, CA bundle is the test CA:
+        // verification must fail as a value, never crash and
+        // never silently accept.
+        let (stdout, code) = compile_and_run_http(
+            "http-bad-cert",
+            "fn main() {\n \
+             r := http_get(\"https://127.0.0.1:PORT/ok\")\n \
+             print(json_has(r, \"error\"))\n \
+             print(json_has(r, \"status\"))\n}\n",
+            1,
+            false,
+        );
+        assert_eq!((stdout.as_str(), code), ("true\nfalse\n", 0));
+    }
+
+    #[test]
+    fn http_plain_http_bad_url_and_refused_are_error_values() {
+        let (stdout, code) = compile_and_run(
+            "http-rejected",
+            "fn main() {\n \
+             print(http_get(\"http://example.com/\"))\n \
+             print(json_has(http_get(\"ftp://x\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:1/\"), \"error\"))\n \
+             print(json_has(http_get(\"https://user@127.0.0.1/\"), \"error\"))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "{\"error\":\"plain http:// is not supported (https only)\"}\n\
+             true\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn http_result_aliasing_and_child_survive_parent() {
+        // RC exactness: alias keeps the tree, the retained
+        // body child outlives the parent binding.
+        let (stdout, code) = compile_and_run_http(
+            "http-rc",
+            "fn main() {\n \
+             r := http_get(\"https://127.0.0.1:PORT/ok\")\n \
+             b := r\n \
+             body := json_get(r, \"body\")\n \
+             r = http_get(\"http://example.com/\")\n \
+             print(json_as_int(json_get(b, \"status\")))\n \
+             print(json_as_string(body))\n \
+             print(json_has(r, \"error\"))\n}\n",
+            1,
+            true,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "200\n{\"hello\":\"grass\"}\ntrue\n");
+    }
+
+    #[test]
+    fn http_repeated_fetch_does_not_leak() {
+        // 1000 fetches of a 64 KiB body, each result dropped
+        // by reassignment: a leaked body per fetch would grow
+        // RSS by ~64 MB, far over the capped allowance. The
+        // body string is owned by the JSON tree (not
+        // interned), so dropping the tree frees it.
+        let dir = test_dir("http-leak-fixture");
+        std::fs::write(dir.join("ca.pem"), HTTP_TEST_CA).expect("write ca");
+        std::fs::write(dir.join("server.pem"), HTTP_TEST_CERT).expect("write cert");
+        std::fs::write(dir.join("server-key.pem"), HTTP_TEST_KEY).expect("write key");
+        std::fs::write(dir.join("server.c"), HTTP_TEST_SERVER_C).expect("write server");
+        let server_bin = dir.join("server");
+        let mut cc = Command::new("cc");
+        cc.arg(dir.join("server.c"))
+            .arg("-o")
+            .arg(&server_bin)
+            .arg("-lssl")
+            .arg("-lcrypto");
+        let (_, cc_code) = run_bounded_capture(
+            cc,
+            &dir.join("cc.stdout"),
+            "compile http leak test server",
+            120,
+        );
+        assert_eq!(cc_code, 0);
+        let port_file = dir.join("port.txt");
+        let port_out = std::fs::File::create(&port_file).expect("port file");
+        let mut server = Command::new(&server_bin)
+            .arg(dir.join("server.pem"))
+            .arg(dir.join("server-key.pem"))
+            .arg("1000")
+            .stdout(port_out)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn http leak server");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let port = loop {
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                if let Ok(port) = text.trim().parse::<u16>() {
+                    break port;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "leak server port");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // The capped runner inherits this process's env; the
+        // other HTTP tests set SSL_CERT_FILE explicitly on
+        // their child, so this cannot redirect them.
+        std::env::set_var("SSL_CERT_FILE", dir.join("ca.pem"));
+        let src = format!(
+            "fn main() {{\n \
+             i := 0\n s := 0\n \
+             r := http_get(\"https://127.0.0.1:{port}/pad\")\n \
+             while i < 999 {{\n \
+             s = s + json_as_int(json_get(r, \"status\"))\n \
+             r = http_get(\"https://127.0.0.1:{port}/pad\")\n \
+             i = i + 1\n }}\n \
+             print(s + json_as_int(json_get(r, \"status\")))\n}}\n"
+        );
+        let (stdout, code) = compile_and_run_capped("http-leak", &src, 16384);
+        std::env::remove_var("SSL_CERT_FILE");
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match server.try_wait().expect("wait leak server") {
+                Some(_) => break,
+                None => {
+                    if std::time::Instant::now() >= reap_deadline {
+                        let _ = server.kill();
+                        let _ = server.wait();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((stdout.as_str(), code), ("200000\n", 0));
+    }
+
+    #[test]
+    fn http_type_mixing_is_compile_error() {
+        for (name, src, needle) in [
+            (
+                "http-mix-url",
+                "fn main() { print(http_get(42)) }\n",
+                "http_get(...) needs a string",
+            ),
+            (
+                "http-mix-body",
+                "fn main() { print(http_post_json(\"https://x\", 42)) }\n",
+                "http_post_json(...) needs a string",
+            ),
+            (
+                "http-mix-add",
+                "fn main() { r := http_get(\"https://x\") print(r + 1) }\n",
+                "needs numbers on both sides (found a JSON value",
+            ),
+            (
+                "http-mix-len",
+                "fn main() { r := http_get(\"https://x\") print(len(r)) }\n",
+                "len(...) does not measure a JSON value",
+            ),
+            (
+                "http-mix-arg",
+                "fn f(u) => http_get(u)\nfn main() { print(f(1)) }\n",
+                "expects a string",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
+    }
+
     // ---- audit v2.2.0 PASS-WITH-WARNINGS residuals (v2.2.1):
     // tests written first, proven failing at 61883b3 ----
 
@@ -4655,27 +5288,43 @@ mod tests {
             "var-terminal deep typecheck {elapsed:?} vs shallow control {shallow_elapsed:?} (quadratic regression?)"
         );
         // Infinite-type rejection must stay exact with the
-        // var-terminal cache live: priming the cache with a
-        // legal deep use, then binding the terminal variable
-        // into itself, must still be refused.
-        let mut bad = String::from("fn id(x) => x\nfn f(a) => [a]\nfn main() {\n a0 := []\n");
+        // var-terminal cache live (audit v2.2.6 LOW: the
+        // shipped test bound the terminal to Int and reused
+        // legally, which a missing stale guard would also
+        // pass). Prime every suffix with terminal u, bind u
+        // to a type containing w, then assign the cached
+        // chain to w: occurs(w, chain) must re-walk (the
+        // cached terminal is bound now) and reject. Without
+        // the per-hit unbound check the stale entry answers
+        // "terminal u != w, not found" and wrong-accepts.
+        let mut bad = String::from("fn id(x) => x\nfn f(u, w) {\n a0 := [u]\n");
         for i in 1..2000 {
             bad.push_str(&format!(" a{i} := [a{}]\n", i - 1));
         }
-        bad.push_str(" y := id(a1999)\n z := f(a0)\n w := a0[0] + 1\n q := id(a1999)\n print(len(y) + len(q))\n}\n");
-        // a0[0] + 1 pins the terminal element to Int; f(a0)
-        // above is legal. The self-insert below is not:
-        let bad2 =
-            "fn g(x) { x[0] = [x]\n return x }\nfn main() {\n a := [1]\n print(len(g(a)))\n}\n";
+        bad.push_str(
+            " y := id(a1999)\n u = [w]\n w = a1999\n return len(y)\n}\n\
+             fn main() { print(f(1, 2)) }\n",
+        );
         let tokens = lexer::lex("bad.grass", &bad).expect("lex");
         let program_ast = ast::parse("bad.grass", &tokens).expect("parse");
-        types::typecheck("bad.grass", &program_ast).expect("primed legal program typechecks");
-        let tokens = lexer::lex("bad2.grass", bad2).expect("lex");
-        let program_ast = ast::parse("bad2.grass", &tokens).expect("parse");
+        let err = types::typecheck("bad.grass", &program_ast)
+            .expect_err("cache-primed stale-terminal infinite type must be rejected");
         assert!(
-            types::typecheck("bad2.grass", &program_ast).is_err(),
-            "self-insert infinite type must be rejected"
+            err.iter().any(|d| d.message.contains("infinite type")),
+            "unexpected diagnostics: {err:?}"
         );
+        // And the legal neighbour still typechecks: same
+        // priming, terminal bound to Int, reuse is fine.
+        let mut ok = String::from("fn id(x) => x\nfn main() {\n a0 := []\n");
+        for i in 1..2000 {
+            ok.push_str(&format!(" a{i} := [a{}]\n", i - 1));
+        }
+        ok.push_str(
+            " y := id(a1999)\n z := a0[0] + 1\n q := id(a1999)\n print(len(y) + len(q) + z)\n}\n",
+        );
+        let tokens = lexer::lex("ok.grass", &ok).expect("lex");
+        let program_ast = ast::parse("ok.grass", &tokens).expect("parse");
+        types::typecheck("ok.grass", &program_ast).expect("primed legal program typechecks");
     }
 
     #[test]

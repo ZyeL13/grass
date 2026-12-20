@@ -29,7 +29,7 @@
 //! only its sign. See OWNERSHIP-FOUNDATION.md §6 for the
 //! invariant and placement table.
 
-pub use crate::ast::JsonOp;
+pub use crate::ast::{HttpOp, JsonOp};
 pub use crate::types::IrType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +125,14 @@ pub enum IrExpr {
         args: Vec<usize>,
         ty: IrType,
     },
+    /// An HTTP builtin call (v2.3) on materialised argument
+    /// slots. The result is an owned (+1) JSON tree built by
+    /// the embedded C runtime (http_runtime.c).
+    HttpCall {
+        op: HttpOp,
+        args: Vec<usize>,
+        ty: IrType,
+    },
 }
 
 impl IrExpr {
@@ -142,6 +150,7 @@ impl IrExpr {
             IrExpr::Len { .. } => IrType::Int,
             IrExpr::TagFromShape { .. } | IrExpr::ShapeOf { .. } => IrType::Int,
             IrExpr::JsonCall { ty, .. } => ty.clone(),
+            IrExpr::HttpCall { ty, .. } => ty.clone(),
         }
     }
 }

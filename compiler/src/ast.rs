@@ -166,6 +166,31 @@ impl JsonOp {
     }
 }
 
+/// An HTTP builtin (v2.3). Keywords, parsed here rather than
+/// as calls, like the JSON builtins — they can never be
+/// shadowed. Both return a JSON value: {"status", "body"} on
+/// success, {"error"} on network failure. HTTPS only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpOp {
+    Get,
+    PostJson,
+}
+
+impl HttpOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            HttpOp::Get => "http_get",
+            HttpOp::PostJson => "http_post_json",
+        }
+    }
+    pub fn arity(&self) -> usize {
+        match self {
+            HttpOp::Get => 1,
+            HttpOp::PostJson => 2,
+        }
+    }
+}
+
 /// One expression. Every variant carries its line and column so the
 /// typechecker can point errors at the exact place the value came from.
 #[derive(Debug, Clone)]
@@ -298,6 +323,14 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// An HTTP builtin call (v2.3): `http_get(url)`,
+    /// `http_post_json(url, body)`. Arity fixed per op.
+    HttpBuiltin {
+        op: HttpOp,
+        args: Vec<Expr>,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// One statement.
@@ -414,6 +447,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonAsString => "'json_as_string'".to_string(),
         TokenKind::JsonAsBool => "'json_as_bool'".to_string(),
         TokenKind::JsonIsNull => "'json_is_null'".to_string(),
+        TokenKind::HttpGet => "'http_get'".to_string(),
+        TokenKind::HttpPostJson => "'http_post_json'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1412,6 +1447,29 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
+            TokenKind::HttpGet | TokenKind::HttpPostJson => {
+                let op = if matches!(tok.kind, TokenKind::HttpGet) {
+                    HttpOp::Get
+                } else {
+                    HttpOp::PostJson
+                };
+                let name = op.name();
+                self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
+                let mut args = vec![self.parse_expr()?];
+                if op.arity() == 2 {
+                    self.expect(
+                        &TokenKind::Comma,
+                        &format!("',' between the two arguments in {}(...)", name),
+                    )?;
+                    args.push(self.parse_expr()?);
+                }
+                self.expect(&TokenKind::RParen, &format!("')' after the argument in {}(...)", name))?;
+                Ok(Expr::HttpBuiltin {
+                    op,
+                    args,
+                    line: tok.line, column: tok.column,
+                })
+            }
             TokenKind::Push => {
                 self.expect(&TokenKind::LParen, "'(' after 'push'")?;
                 let array = self.parse_expr()?;
@@ -1441,7 +1499,7 @@ impl<'a> Parser<'a> {
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', 'json_parse(...)', '(...)', 'if ...')",
+                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', 'json_parse(...)', 'http_get(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),

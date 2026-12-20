@@ -305,10 +305,20 @@ cache dibound 262.144 entri. Gate baru gagal di v2.2.5
 (2,16 dtk vs 144ms; 1,16 dtk vs 105ms). Detail:
 BUILD-REPORT §45.
 
-**Yang belum:** re-audit independen atas v2.2.6; verifikasi HP
-v2.2.6; optimasi elisi
+**v2.3.0 — HTTP:** HP v2.2.6 GREEN (dilaporkan 2026-12-20:
+Rust 224, Go 21, harness RSS 569/569, asserted 2/3);
+re-audit v2.2.6 PASS WITH WARNINGS (3 LOW: count basi,
+klaim O(1) tanpa scope bound, test stale-guard lemah).
+Keputusan user: OpenSSL sistem (bukan BearSSL/curl),
+plain http ditolak. `http_get`/`http_post_json` return
+JSON {status,body}/{error}, bound 30 dtk/4 MiB/5 redirect,
+body owned tidak di-intern, verifikasi sertifikat tidak
+bisa dimatikan. Detail: BUILD-REPORT §46.
+
+**Yang belum:** re-audit independen atas v2.3.0; verifikasi HP
+v2.3.0 (butuh pkg install openssl ca-certificates); optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
-diputuskan); konstruktor/mutasi JSON; HTTP.
+diputuskan); konstruktor/mutasi JSON; header HTTP custom/auth.
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

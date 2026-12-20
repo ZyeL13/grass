@@ -929,3 +929,18 @@ including after cache priming and terminal binding.
 Compile-time only; ownership invariant untouched.
 Detail: BUILD-REPORT §45. Phone v2.2.6 + re-audit
 pending; HTTP after that audit.
+
+## 17. HTTP result ownership (v2.3.0, 2026-12-20)
+
+Phone v2.2.6 GREEN (reported 2026-12-20; 224/21/569,
+asserted 2/3); re-audit PASS WITH WARNINGS (3 LOWs
+fixed in v2.3.0, incl. the strengthened stale-guard
+test). HTTP results are ordinary JSON trees: fresh
+owned reference (+1) from the C runtime, body string
+owned by the tree (not interned — the intern-table
+revisit the maps/JSON notes promised: a fetch loop
+frees each body with its tree; only explicit
+json_as_string extraction interns, bounded by distinct
+strings). No new shape, no cycles (runtime-built tree,
+no mutation API), invariant untouched. Detail:
+BUILD-REPORT §46. Phone v2.3.0 + re-audit pending.

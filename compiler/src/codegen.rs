@@ -31,7 +31,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use crate::ir::{IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec};
+use crate::ir::{HttpOp, IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec};
 
 fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
@@ -67,6 +67,9 @@ struct Emitter {
     /// JSON runtime helpers by op (v2.2), imported from the
     /// embedded C runtime linked in when a program uses json_*.
     json_refs: HashMap<JsonOp, FuncRef>,
+    /// HTTP runtime helpers by op (v2.3), imported from the
+    /// embedded C runtime linked in when a program uses http_*.
+    http_refs: HashMap<HttpOp, FuncRef>,
     json_stringify_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
@@ -280,6 +283,15 @@ impl Emitter {
                     .map(|slot| self.load_slot(builder, *slot))
                     .collect();
                 let func_ref = self.json_refs[op];
+                let call = builder.ins().call(func_ref, &arg_vals);
+                builder.inst_results(call)[0]
+            }
+            IrExpr::HttpCall { op, args, .. } => {
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|slot| self.load_slot(builder, *slot))
+                    .collect();
+                let func_ref = self.http_refs[op];
                 let call = builder.ins().call(func_ref, &arg_vals);
                 builder.inst_results(call)[0]
             }
@@ -1018,6 +1030,9 @@ struct Needs {
     /// Any json_* builtin or printing a JSON value: the embedded
     /// C JSON runtime is written out and linked in.
     json: bool,
+    /// Any http_* builtin: the embedded C HTTP runtime is
+    /// written out and linked with -lssl -lcrypto.
+    http: bool,
 }
 
 fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
@@ -1048,6 +1063,11 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
         }
         IrExpr::JsonCall { .. } => {
             needs.json = true;
+            needs.malloc = true;
+            needs.release = true;
+        }
+        IrExpr::HttpCall { .. } => {
+            needs.http = true;
             needs.malloc = true;
             needs.release = true;
         }
@@ -1216,7 +1236,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
             | IrExpr::MapDel { map_slot, key_slot } => {
                 *max = (*max).max(map_slot + 1).max(key_slot + 1);
             }
-            IrExpr::JsonCall { args, .. } => {
+            IrExpr::JsonCall { args, .. } | IrExpr::HttpCall { args, .. } => {
                 for slot in args {
                     *max = (*max).max(slot + 1);
                 }
@@ -1681,6 +1701,25 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (JsonOp::AsString, "grass_json_as_string", vec![pointer_ty]),
             (JsonOp::AsBool, "grass_json_as_bool", vec![pointer_ty]),
             (JsonOp::IsNull, "grass_json_is_null", vec![pointer_ty]),
+        ] {
+            let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
+            ids.insert(op, id);
+        }
+        ids
+    } else {
+        HashMap::new()
+    };
+    // HTTP runtime helpers (v2.3): same embedded-C pattern,
+    // linked with -lssl -lcrypto, only for http_* programs.
+    let http_ids: HashMap<HttpOp, cranelift_module::FuncId> = if needs.http {
+        let mut ids = HashMap::new();
+        for (op, symbol, params) in [
+            (HttpOp::Get, "grass_http_get", vec![pointer_ty]),
+            (
+                HttpOp::PostJson,
+                "grass_http_post_json",
+                vec![pointer_ty, pointer_ty],
+            ),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);
@@ -2859,6 +2898,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                     .iter()
                     .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
                     .collect(),
+                http_refs: http_ids
+                    .iter()
+                    .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
+                    .collect(),
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),
@@ -3313,6 +3356,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         std::fs::write(&runtime_path, include_str!("json_runtime.c"))
             .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
     }
+    if needs.http {
+        // Embedded HTTP runtime source (v2.3), same pattern;
+        // link() adds -lssl -lcrypto when this file is present.
+        let runtime_path = obj_path.with_extension("http_runtime.c");
+        std::fs::write(&runtime_path, include_str!("http_runtime.c"))
+            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
+    }
     let product = module.finish();
     let obj_bytes = product
         .emit()
@@ -3335,16 +3385,24 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     let log_err = log
         .try_clone()
         .map_err(|e| format!("could not clone linker log handle: {}", e))?;
-    let runtime_path = obj_path.with_extension("json_runtime.c");
-    let has_runtime = runtime_path.exists();
+    let json_runtime = obj_path.with_extension("json_runtime.c");
+    let http_runtime = obj_path.with_extension("http_runtime.c");
+    let has_json_runtime = json_runtime.exists();
+    let has_http_runtime = http_runtime.exists();
     let mut cmd = Command::new(&cc);
     cmd.arg(obj_path);
-    if has_runtime {
-        cmd.arg(&runtime_path);
+    if has_json_runtime {
+        cmd.arg(&json_runtime);
+    }
+    if has_http_runtime {
+        cmd.arg(&http_runtime);
+    }
+    cmd.arg("-o").arg(output);
+    if has_http_runtime {
+        // System OpenSSL (v2.3): Termux `pkg install openssl`.
+        cmd.arg("-lssl").arg("-lcrypto");
     }
     let mut child = cmd
-        .arg("-o")
-        .arg(output)
         .stdout(log)
         .stderr(log_err)
         .spawn()
@@ -3358,8 +3416,11 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = std::fs::remove_file(&log_path);
-                    if has_runtime {
-                        let _ = std::fs::remove_file(&runtime_path);
+                    if has_json_runtime {
+                        let _ = std::fs::remove_file(&json_runtime);
+                    }
+                    if has_http_runtime {
+                        let _ = std::fs::remove_file(&http_runtime);
                     }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
@@ -3370,11 +3431,24 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     };
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
     let _ = std::fs::remove_file(&log_path);
-    if has_runtime {
-        let _ = std::fs::remove_file(&runtime_path);
+    if has_json_runtime {
+        let _ = std::fs::remove_file(&json_runtime);
+    }
+    if has_http_runtime {
+        let _ = std::fs::remove_file(&http_runtime);
     }
     if !status.success() {
-        return Err(format!("linker '{}' failed:\n{}", cc, log_text.trim()));
+        let hint = if has_http_runtime {
+            "\n(this program uses http_*: it needs the system OpenSSL; on Termux: pkg install openssl ca-certificates)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "linker '{}' failed:\n{}{}",
+            cc,
+            log_text.trim(),
+            hint
+        ));
     }
     Ok(())
 }

@@ -69,6 +69,11 @@ pub enum TokenKind {
     JsonAsString,
     JsonAsBool,
     JsonIsNull,
+    /// HTTP builtins (v2.3): keywords like the JSON builtins.
+    /// `http_get(url)`, `http_post_json(url, body)` — HTTPS
+    /// only, return a JSON value (see README).
+    HttpGet,
+    HttpPostJson,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -449,6 +454,8 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_as_string" => TokenKind::JsonAsString,
                     "json_as_bool" => TokenKind::JsonAsBool,
                     "json_is_null" => TokenKind::JsonIsNull,
+                    "http_get" => TokenKind::HttpGet,
+                    "http_post_json" => TokenKind::HttpPostJson,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

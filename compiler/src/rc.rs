@@ -414,6 +414,12 @@ impl<'a> Infer<'a> {
                 changed |= self.scan_expr(func, map, Proof::container());
                 changed |= self.scan_expr(func, key, Proof::scalar());
             }
+            HirExpr::HttpBuiltin { args, .. } => {
+                // URL/body arguments are strings (scalars).
+                for arg in args {
+                    changed |= self.scan_expr(func, arg, Proof::scalar());
+                }
+            }
             HirExpr::JsonBuiltin { op, args, .. } => {
                 for (i, arg) in args.iter().enumerate() {
                     // json_parse's argument is a string; every
@@ -1388,6 +1394,38 @@ impl<'a> Lower<'a> {
                     tag: None,
                     own,
                     kind,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::HttpBuiltin { op, args, ty } => {
+                // Like a Json result: the runtime builds a fresh
+                // owned JSON tree; arguments are strings. Emit
+                // the call NOW so the network exchange happens
+                // at the source position.
+                let mut arg_slots = Vec::new();
+                for arg in args {
+                    let e = self.eval(arg, out);
+                    let m = self.materialise(e, Kind::Scalar, out);
+                    arg_slots.push(m.temp.expect("materialised http argument"));
+                }
+                let slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot,
+                    value: IrExpr::HttpCall {
+                        op: *op,
+                        args: arg_slots,
+                        ty: ty.clone(),
+                    },
+                });
+                self.pending.push((slot, None));
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own: Own::Owned,
+                    kind: Kind::Container,
                     temp: Some(slot),
                 }
             }

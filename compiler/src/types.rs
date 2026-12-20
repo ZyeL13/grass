@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use crate::ast::{BinOp, Expr, FnBody, FnDef, JsonOp, Program, Stmt, UnaryOp};
+use crate::ast::{BinOp, Expr, FnBody, FnDef, HttpOp, JsonOp, Program, Stmt, UnaryOp};
 use crate::diag::Diagnostic;
 
 /// A value type, shared by the HIR, the IR, and codegen.
@@ -308,6 +308,13 @@ pub enum HirExpr {
         args: Vec<HirExpr>,
         ty: IrType,
     },
+    /// An HTTP builtin (v2.3). `ty` is always Json: success
+    /// {"status", "body"}, network failure {"error"}.
+    HttpBuiltin {
+        op: HttpOp,
+        args: Vec<HirExpr>,
+        ty: IrType,
+    },
 }
 
 impl HirExpr {
@@ -325,7 +332,8 @@ impl HirExpr {
             | HirExpr::Index { ty, .. }
             | HirExpr::Push { ty, .. }
             | HirExpr::MapLit { ty, .. }
-            | HirExpr::JsonBuiltin { ty, .. } => Some(ty),
+            | HirExpr::JsonBuiltin { ty, .. }
+            | HirExpr::HttpBuiltin { ty, .. } => Some(ty),
             _ => None,
         }
     }
@@ -349,6 +357,7 @@ impl HirExpr {
             HirExpr::MapLit { ty, .. } => ty.clone(),
             HirExpr::Has { .. } | HirExpr::Del { .. } => IrType::Bool,
             HirExpr::JsonBuiltin { ty, .. } => ty.clone(),
+            HirExpr::HttpBuiltin { ty, .. } => ty.clone(),
         }
     }
 }
@@ -1753,6 +1762,37 @@ impl<'a> Checker<'a> {
                     result,
                 ))
             }
+            Expr::HttpBuiltin { op, args, line, column } => {
+                // URL (and POST body) are strings; the result is
+                // always a JSON value, so it mixes with nothing
+                // implicitly, exactly like json_parse's result.
+                let expected: &[Ty] = match op {
+                    HttpOp::Get => &[Ty::Str],
+                    HttpOp::PostJson => &[Ty::Str, Ty::Str],
+                };
+                let mut hir_args = Vec::new();
+                for (arg, want) in args.iter().zip(expected.iter()) {
+                    let (hir_arg, arg_ty) = self.check_expr(arg)?;
+                    let ad = self.describe(&arg_ty);
+                    let wd = self.describe(want);
+                    self.unify_or(
+                        &arg_ty,
+                        want,
+                        *line,
+                        *column,
+                        format!("{}(...) needs {} (found {})", op.name(), wd, ad),
+                    )?;
+                    hir_args.push(hir_arg);
+                }
+                Ok((
+                    HirExpr::HttpBuiltin {
+                        op: *op,
+                        args: hir_args,
+                        ty: self.ir_ty(&Ty::Json),
+                    },
+                    Ty::Json,
+                ))
+            }
         }
     }
 
@@ -2405,6 +2445,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Has { line, column, .. } => (*line, *column),
         Expr::Del { line, column, .. } => (*line, *column),
         Expr::JsonBuiltin { line, column, .. } => (*line, *column),
+        Expr::HttpBuiltin { line, column, .. } => (*line, *column),
     }
 }
 
@@ -2477,7 +2518,7 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_calls(map, out);
             collect_calls(key, out);
         }
-        Expr::JsonBuiltin { args, .. } => {
+        Expr::JsonBuiltin { args, .. } | Expr::HttpBuiltin { args, .. } => {
             for arg in args {
                 collect_calls(arg, out);
             }

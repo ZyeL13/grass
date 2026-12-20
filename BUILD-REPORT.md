@@ -2455,3 +2455,73 @@ Counts: 245 tests (224 Rust + 21 Go), harness 569/569.
 Phone v2.2.6 NOT VERIFIED: expect banner v2.2.6, Rust
 224, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM at
 32 KiB, fallback asserted 2/3. HTTP after re-audit.
+
+## 46. HTTP builtins + v2.2.6 LOWs (v2.3.0, 2026-12-20)
+
+Phone v2.2.6 gate GREEN (reported 2026-12-20,
+auditor-transcribed screenshot: banner v2.2.6, Rust
+224/0/0, Go 21, harness RSS 569/569, OUT-OF-CLAIM at
+32 KiB, fallback asserted 2/3). Re-audit v2.2.6 PASS
+WITH WARNINGS, three LOWs, all fixed here: README stale
+count 243, O(1) claim scoped to the 262,144-entry cache
+bound, and the shipped stale-guard test strengthened —
+it now primes every suffix with terminal u, binds u to
+a type containing w, and assigns the cached chain to w,
+which must reject as an infinite type (a missing
+per-hit unbound check would wrong-accept); the legal
+neighbour (terminal bound to Int, reuse) still
+typechecks.
+
+HTTP decision (owner, 2026-12-20): system OpenSSL over
+vendored BearSSL and shell-out curl; plain http
+rejected. Scope as approved: `http_get(url)` /
+`http_post_json(url, body)` keyword builtins returning
+a JSON value — {"status", "body"} on success,
+{"error"} on any network/protocol failure; non-2xx is
+not an error; no custom headers, no insecure flag
+(certificate verification cannot be disabled from
+Grass: system CA bundle, hostname check, SNI, TLS 1.2
+minimum). Bounds in README: 30s total deadline (DNS
+bounded by resolver timeouts, deadline checked after),
+4 MiB body cap, 64 KiB header cap, max 5 redirects,
+https->http downgrade refused, 301/302/303 POST->GET,
+307/308 preserve. Chunked + Content-Length supported;
+non-identity Content-Encoding is an error value; body
+must be valid UTF-8 without NUL (JSON string
+invariant), binary is an error value.
+
+Implementation: embedded C runtime
+(compiler/src/http_runtime.c), same cc link pattern as
+json_runtime.c, only for http_* programs, linking
+-lssl -lcrypto (Termux: pkg install openssl
+ca-certificates; $PREFIX/etc/tls/cert.pem checked
+explicitly, OpenSSL default paths otherwise, which
+also honour the standard SSL_CERT_FILE). The result
+JSON tree is built directly in the shared node layout;
+the body string is owned by the tree and freed with
+it, NOT interned, so a fetch loop does not grow the
+intern table (json_as_string extraction follows the
+JSON interning rule). RC placement treats the result
+as an owned container like json_parse; aliasing and
+child-survives-parent are tested.
+
+Evidence: 7 new Rust tests against a loopback HTTPS
+server compiled in-test (embedded test-only CA/cert,
+verification ON against that bundle via SSL_CERT_FILE):
+happy path (GET/POST echo/redirect/chunked/404),
+failure values (downgrade, redirect loop, 5 MiB body,
+binary body, gzip, relative redirect, 307 POST),
+untrusted self-signed cert as error value, plain
+http/bad URL/refused/userinfo as error values, RC
+aliasing, repeated-fetch leak (1000 x 64 KiB body
+under the capped runner), type-mixing compile errors.
+A double-free in the gzip error path was caught by
+manual loopback probing before the tests were
+embedded and fixed (content_encoding freed twice on
+the goto path).
+
+Counts: 252 tests (231 Rust + 21 Go), harness
+569/569. Phone v2.3.0 NOT VERIFIED: pkg install
+openssl ca-certificates first, then expect banner
+v2.3.0, Rust 231, Go 21, harness 569/569 `rss`,
+OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3.

@@ -183,10 +183,19 @@ asserted 2/3 (512/64 KiB). v2.2.6 fixes the two sibling
 quadratics its re-audit confirmed (var-terminal
 repeated use, each-level-once ascending) via suffix +
 terminal-variable occurs caching, cache bounded at
-262,144 entries. Phone v2.2.6 is NOT VERIFIED until
-`test.sh` runs green on the phone
-(245 tests + 569-program harness; expect banner v2.2.6,
-Rust 224, Go 21, harness
+262,144 entries. Phone v2.2.6 gate GREEN (reported
+2026-12-20: banner v2.2.6, Rust 224, Go 21, harness RSS
+569/569, OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3);
+its re-audit passed with warnings (three LOWs, fixed in
+v2.3.0). v2.3.0 adds HTTP (`http_get`/`http_post_json`,
+https only, system OpenSSL): first run
+`pkg install openssl ca-certificates` on the phone —
+the HTTP tests compile a loopback TLS server and link
+`-lssl -lcrypto`, and verification uses the
+ca-certificates bundle. Phone v2.3.0 is NOT VERIFIED
+until `test.sh` runs green on the phone
+(252 tests + 569-program harness; expect banner v2.3.0,
+Rust 231, Go 21, harness
 569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit

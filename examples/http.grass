@@ -1,0 +1,16 @@
+# HTTP builtins (v2.3): https only, certificate verification
+# always on, result is a JSON value — {"status", "body"} on
+# success, {"error"} on network failure (never an exit).
+# Needs the system OpenSSL at link time; on Termux:
+# pkg install openssl ca-certificates
+fn main() {
+    r := http_get("https://example.com/")
+    if json_has(r, "error") {
+        print(json_as_string(json_get(r, "error")))
+    } else {
+        print(json_as_int(json_get(r, "status")))
+        print(len(json_as_string(json_get(r, "body"))))
+    }
+    p := http_post_json("https://example.com/api", "{\"ping\": 1}")
+    print(p)
+}
