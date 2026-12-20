@@ -972,3 +972,18 @@ case-insensitive scheme, RSS-enforced HTTP leak test,
 env trust-anchor surface documented; BUILD-REPORT §48).
 No ownership-shape change: bodies still freed with
 their trees, ctx still process-lifetime bounded.
+
+## 19. Usable pack (v2.4.0, 2026-12-20)
+
+Phone v2.3.2 gate GREEN (2026-12-20: Rust 232/0/0, Go 21,
+harness RSS 569/569, asserted 2/3); its re-audit PASS WITH
+WARNINGS, no HIGH/MEDIUM, residual parser LOWs (NUL
+header-cap bypass, Content-Length wraparound) closed in
+v2.4.0 alongside the usable pack. Ownership shapes: args()
+is a fresh shape-0 array of interned strings per call;
+read_file content and to_int/write_file results are JSON
+trees freed with their refcount (content not interned);
+env/concat/trim strings are interned scalars bounded by
+distinct strings; the headers map is only read by the
+HTTP runtime. Invariant untouched. Detail: BUILD-REPORT
+§50. Phone v2.4.0 NOT VERIFIED.

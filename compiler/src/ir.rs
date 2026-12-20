@@ -29,7 +29,7 @@
 //! only its sign. See OWNERSHIP-FOUNDATION.md §6 for the
 //! invariant and placement table.
 
-pub use crate::ast::{HttpOp, JsonOp};
+pub use crate::ast::{HttpOp, JsonOp, SysOp};
 pub use crate::types::IrType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,15 @@ pub enum IrExpr {
         args: Vec<usize>,
         ty: IrType,
     },
+    /// A usable-pack builtin call (v2.4) on materialised
+    /// argument slots. Container results (args array, the
+    /// read/write/to_int JSON trees) are owned (+1); string
+    /// results are interned scalars (see sys_runtime.c).
+    SysCall {
+        op: SysOp,
+        args: Vec<usize>,
+        ty: IrType,
+    },
 }
 
 impl IrExpr {
@@ -151,6 +160,7 @@ impl IrExpr {
             IrExpr::TagFromShape { .. } | IrExpr::ShapeOf { .. } => IrType::Int,
             IrExpr::JsonCall { ty, .. } => ty.clone(),
             IrExpr::HttpCall { ty, .. } => ty.clone(),
+            IrExpr::SysCall { ty, .. } => ty.clone(),
         }
     }
 }

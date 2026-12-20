@@ -1,0 +1,16 @@
+# Usable pack (v2.4): args, env, files, sleep, string
+# builtins, custom HTTP headers. The brief example: read a
+# key from the environment (never printed), call an API with
+# an Authorization header, save the result atomically, show
+# the program arguments. Run: API_KEY=... ./usable demo
+fn main() {
+    key := env("API_KEY")
+    r := http_get_h("https://api.example.com/v1/status", {"Authorization": concat("Bearer ", key)})
+    w := write_file("state.json", json_stringify(r))
+    if json_has(w, "error") {
+        print(json_as_string(json_get(w, "error")))
+    }
+    print(args())
+    print(trim("  done  "))
+    print(sleep_ms(0))
+}

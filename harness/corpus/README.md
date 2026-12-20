@@ -1,4 +1,4 @@
-# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit + JSON)
+# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit + JSON + usable pack)
 
 Each `.grass` file is a self-contained trigger program from an audit
 round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**
@@ -67,3 +67,10 @@ they cannot be oracle programs; they belong in compiler unit tests
   represented in leak mode (`--leak`) instead of as corpus programs.
 - Announcement/decision-reporting findings (SEC8-2, SA9-7, SEC11-4)
   are CLI/JSON behaviour, not program semantics; not in this corpus.
+
+Usable-pack shapes (v2.4.0, `usable_*.grass`): deterministic
+string builtins (`concat`/`contains`/`starts_with`/`trim`),
+`to_int` ok/error values, string results in containers and
+through helpers, `sleep_ms` clamp returns. `args`/`env`/
+`read_file`/`write_file`/HTTP headers depend on the host and
+are covered by Rust tests instead, not the harness bound.

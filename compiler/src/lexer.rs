@@ -74,6 +74,27 @@ pub enum TokenKind {
     /// only, return a JSON value (see README).
     HttpGet,
     HttpPostJson,
+    /// HTTP with custom headers (v2.4):
+    /// `http_get_h(url, headers)`,
+    /// `http_post_json_h(url, body, headers)` where headers
+    /// is a map of strings.
+    HttpGetH,
+    HttpPostJsonH,
+    /// Usable-pack builtins (v2.4): keywords like the JSON
+    /// builtins, so they can never be shadowed. `args()`,
+    /// `env(name)`, `read_file(path)`, `write_file(path, s)`,
+    /// `sleep_ms(n)`, `concat(a, b)`, `contains(a, b)`,
+    /// `starts_with(a, b)`, `trim(s)`, `to_int(s)`.
+    Args,
+    Env,
+    ReadFile,
+    WriteFile,
+    SleepMs,
+    Concat,
+    Contains,
+    StartsWith,
+    Trim,
+    ToInt,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -456,6 +477,18 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_is_null" => TokenKind::JsonIsNull,
                     "http_get" => TokenKind::HttpGet,
                     "http_post_json" => TokenKind::HttpPostJson,
+                    "http_get_h" => TokenKind::HttpGetH,
+                    "http_post_json_h" => TokenKind::HttpPostJsonH,
+                    "args" => TokenKind::Args,
+                    "env" => TokenKind::Env,
+                    "read_file" => TokenKind::ReadFile,
+                    "write_file" => TokenKind::WriteFile,
+                    "sleep_ms" => TokenKind::SleepMs,
+                    "concat" => TokenKind::Concat,
+                    "contains" => TokenKind::Contains,
+                    "starts_with" => TokenKind::StartsWith,
+                    "trim" => TokenKind::Trim,
+                    "to_int" => TokenKind::ToInt,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

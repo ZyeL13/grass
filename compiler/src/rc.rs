@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::JsonOp;
+use crate::ast::{HttpOp, JsonOp};
 use crate::ir::{IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam, ShapeSpec};
 use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
 
@@ -414,8 +414,25 @@ impl<'a> Infer<'a> {
                 changed |= self.scan_expr(func, map, Proof::container());
                 changed |= self.scan_expr(func, key, Proof::scalar());
             }
-            HirExpr::HttpBuiltin { args, .. } => {
-                // URL/body arguments are strings (scalars).
+            HirExpr::HttpBuiltin { op, args, .. } => {
+                // URL/body arguments are strings (scalars); the
+                // _h headers map is a counted container.
+                for (i, arg) in args.iter().enumerate() {
+                    let is_headers =
+                        matches!(op, HttpOp::GetH | HttpOp::PostJsonH) && i == args.len() - 1;
+                    let ctx = if is_headers {
+                        Proof::container()
+                    } else {
+                        Proof::scalar()
+                    };
+                    changed |= self.scan_expr(func, arg, ctx);
+                }
+            }
+            HirExpr::SysBuiltin { args, .. } => {
+                // Every usable-pack argument is a scalar
+                // (string or number); results are proven by
+                // their declared type (args array / JSON tree
+                // counted, interned strings scalar).
                 for arg in args {
                     changed |= self.scan_expr(func, arg, Proof::scalar());
                 }
@@ -1399,13 +1416,22 @@ impl<'a> Lower<'a> {
             }
             HirExpr::HttpBuiltin { op, args, ty } => {
                 // Like a Json result: the runtime builds a fresh
-                // owned JSON tree; arguments are strings. Emit
-                // the call NOW so the network exchange happens
-                // at the source position.
+                // owned JSON tree; URL/body are strings, the _h
+                // headers map is a counted container (the
+                // runtime only reads it). Emit the call NOW so
+                // the network exchange happens at the source
+                // position.
                 let mut arg_slots = Vec::new();
-                for arg in args {
+                for (i, arg) in args.iter().enumerate() {
                     let e = self.eval(arg, out);
-                    let m = self.materialise(e, Kind::Scalar, out);
+                    let is_headers =
+                        matches!(op, HttpOp::GetH | HttpOp::PostJsonH) && i == args.len() - 1;
+                    let dest = if is_headers {
+                        Kind::Container
+                    } else {
+                        Kind::Scalar
+                    };
+                    let m = self.materialise(e, dest, out);
                     arg_slots.push(m.temp.expect("materialised http argument"));
                 }
                 let slot = self.alloc();
@@ -1426,6 +1452,47 @@ impl<'a> Lower<'a> {
                     tag: None,
                     own: Own::Owned,
                     kind: Kind::Container,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::SysBuiltin { op, args, ty } => {
+                // Arguments are scalars; emit NOW so file/env/
+                // sleep effects happen at the source position.
+                // Container results (args array, JSON trees) are
+                // owned fresh allocations; string results are
+                // interned scalars, never released.
+                let mut arg_slots = Vec::new();
+                for arg in args {
+                    let e = self.eval(arg, out);
+                    let m = self.materialise(e, Kind::Scalar, out);
+                    arg_slots.push(m.temp.expect("materialised sys argument"));
+                }
+                let slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot,
+                    value: IrExpr::SysCall {
+                        op: *op,
+                        args: arg_slots,
+                        ty: ty.clone(),
+                    },
+                });
+                let kind = ty_proof(ty).kind();
+                let own = if kind == Kind::Container {
+                    Own::Owned
+                } else {
+                    Own::Scalar
+                };
+                if own == Own::Owned {
+                    self.pending.push((slot, None));
+                }
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: None,
+                    own,
+                    kind,
                     temp: Some(slot),
                 }
             }

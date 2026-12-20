@@ -74,7 +74,7 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 56,
+EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 60,
                    "leak": 39}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20

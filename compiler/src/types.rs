@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use crate::ast::{BinOp, Expr, FnBody, FnDef, HttpOp, JsonOp, Program, Stmt, UnaryOp};
+use crate::ast::{BinOp, Expr, FnBody, FnDef, HttpOp, JsonOp, Program, Stmt, SysOp, UnaryOp};
 use crate::diag::Diagnostic;
 
 /// A value type, shared by the HIR, the IR, and codegen.
@@ -315,6 +315,15 @@ pub enum HirExpr {
         args: Vec<HirExpr>,
         ty: IrType,
     },
+    /// A usable-pack builtin (v2.4). `ty` is the result type:
+    /// array of strings for args, Str for env/concat/trim,
+    /// Json for read_file/write_file/to_int, Int for sleep_ms,
+    /// Bool for contains/starts_with.
+    SysBuiltin {
+        op: SysOp,
+        args: Vec<HirExpr>,
+        ty: IrType,
+    },
 }
 
 impl HirExpr {
@@ -333,7 +342,8 @@ impl HirExpr {
             | HirExpr::Push { ty, .. }
             | HirExpr::MapLit { ty, .. }
             | HirExpr::JsonBuiltin { ty, .. }
-            | HirExpr::HttpBuiltin { ty, .. } => Some(ty),
+            | HirExpr::HttpBuiltin { ty, .. }
+            | HirExpr::SysBuiltin { ty, .. } => Some(ty),
             _ => None,
         }
     }
@@ -358,6 +368,7 @@ impl HirExpr {
             HirExpr::Has { .. } | HirExpr::Del { .. } => IrType::Bool,
             HirExpr::JsonBuiltin { ty, .. } => ty.clone(),
             HirExpr::HttpBuiltin { ty, .. } => ty.clone(),
+            HirExpr::SysBuiltin { ty, .. } => ty.clone(),
         }
     }
 }
@@ -1763,12 +1774,73 @@ impl<'a> Checker<'a> {
                 ))
             }
             Expr::HttpBuiltin { op, args, line, column } => {
-                // URL (and POST body) are strings; the result is
-                // always a JSON value, so it mixes with nothing
-                // implicitly, exactly like json_parse's result.
-                let expected: &[Ty] = match op {
-                    HttpOp::Get => &[Ty::Str],
-                    HttpOp::PostJson => &[Ty::Str, Ty::Str],
+                // URL (and POST body) are strings; the _h forms
+                // take a headers map of strings last. The result
+                // is always a JSON value, so it mixes with
+                // nothing implicitly, exactly like json_parse's
+                // result.
+                let headers = Ty::Map(Rc::new(Ty::Str));
+                let expected: Vec<Ty> = match op {
+                    HttpOp::Get => vec![Ty::Str],
+                    HttpOp::PostJson => vec![Ty::Str, Ty::Str],
+                    HttpOp::GetH => vec![Ty::Str, headers],
+                    HttpOp::PostJsonH => vec![Ty::Str, Ty::Str, headers],
+                };
+                let mut hir_args = Vec::new();
+                for (arg, want) in args.iter().zip(expected.iter()) {
+                    let (hir_arg, arg_ty) = self.check_expr(arg)?;
+                    let ad = self.describe(&arg_ty);
+                    let wd = self.describe(want);
+                    // Name the headers limit plainly: a map of
+                    // non-strings is the likely mistake.
+                    let want_desc = if matches!(want, Ty::Map(_)) {
+                        "a map of strings".to_string()
+                    } else {
+                        wd
+                    };
+                    self.unify_or(
+                        &arg_ty,
+                        want,
+                        *line,
+                        *column,
+                        format!(
+                            "{}(...) needs {} (found {})",
+                            op.name(),
+                            want_desc,
+                            ad
+                        ),
+                    )?;
+                    hir_args.push(hir_arg);
+                }
+                Ok((
+                    HirExpr::HttpBuiltin {
+                        op: *op,
+                        args: hir_args,
+                        ty: self.ir_ty(&Ty::Json),
+                    },
+                    Ty::Json,
+                ))
+            }
+            Expr::SysBuiltin { op, args, line, column } => {
+                // Fixed signatures (v2.4): an unproven argument
+                // is pinned by unification, like the JSON
+                // builtins. read_file/write_file/to_int return
+                // a JSON value so failure is a value, not exit.
+                let (expected, result): (&[Ty], Ty) = match op {
+                    SysOp::Args => (&[], Ty::Array(Rc::new(Ty::Str))),
+                    SysOp::Env | SysOp::ReadFile | SysOp::Trim | SysOp::ToInt => {
+                        let result = match op {
+                            SysOp::Env | SysOp::Trim => Ty::Str,
+                            _ => Ty::Json,
+                        };
+                        (&[Ty::Str], result)
+                    }
+                    SysOp::WriteFile => (&[Ty::Str, Ty::Str], Ty::Json),
+                    SysOp::SleepMs => (&[Ty::Int], Ty::Int),
+                    SysOp::Concat => (&[Ty::Str, Ty::Str], Ty::Str),
+                    SysOp::Contains | SysOp::StartsWith => {
+                        (&[Ty::Str, Ty::Str], Ty::Bool)
+                    }
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {
@@ -1785,12 +1857,12 @@ impl<'a> Checker<'a> {
                     hir_args.push(hir_arg);
                 }
                 Ok((
-                    HirExpr::HttpBuiltin {
+                    HirExpr::SysBuiltin {
                         op: *op,
                         args: hir_args,
-                        ty: self.ir_ty(&Ty::Json),
+                        ty: self.ir_ty(&result),
                     },
-                    Ty::Json,
+                    result,
                 ))
             }
         }
@@ -2446,6 +2518,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Del { line, column, .. } => (*line, *column),
         Expr::JsonBuiltin { line, column, .. } => (*line, *column),
         Expr::HttpBuiltin { line, column, .. } => (*line, *column),
+        Expr::SysBuiltin { line, column, .. } => (*line, *column),
     }
 }
 
@@ -2518,7 +2591,9 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_calls(map, out);
             collect_calls(key, out);
         }
-        Expr::JsonBuiltin { args, .. } | Expr::HttpBuiltin { args, .. } => {
+        Expr::JsonBuiltin { args, .. }
+        | Expr::HttpBuiltin { args, .. }
+        | Expr::SysBuiltin { args, .. } => {
             for arg in args {
                 collect_calls(arg, out);
             }

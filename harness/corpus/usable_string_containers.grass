@@ -1,0 +1,12 @@
+fn shout(s) => concat(s, "!")
+fn main() {
+    a := [shout("a"), trim(" b ")]
+    m := {"k": concat(a[0], a[1])}
+    print(a)
+    print(m)
+    b := a
+    b[0] = shout("z")
+    print(a)
+    print(sleep_ms(0))
+    print(sleep_ms(-3))
+}

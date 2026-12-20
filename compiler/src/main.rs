@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.3.2";
+const VERSION: &str = "2.4.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.3.2, maps + JSON + HTTP + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.4.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4556,6 +4556,72 @@ int main(int argc, char **argv) {
                     "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
                     "Content-Length: 2\r\nConnection: close\r\n\r\n",
                     "xx", 2);
+        } else if (strcmp(path, "/headers") == 0) {
+            /* Echo the two custom headers (or "none"). */
+            const char *auth = strcasestr(req, "authorization:");
+            const char *xt = strcasestr(req, "x-test:");
+            char body[8192];
+            int n = snprintf(body, sizeof(body), "auth=%s|xt=%s",
+                             auth ? "yes" : "none",
+                             xt ? "yes" : "none");
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                     "Connection: close\r\n\r\n", n);
+            respond(ssl, head, body, (size_t)n);
+        } else if (strcmp(path, "/headers-redirect") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\nLocation: /headers\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/nul-headers") == 0) {
+            /* Audit v2.3.2 residual: bytes after an embedded
+             * NUL were not counted against the header cap. */
+            static char big[200000];
+            int n = snprintf(big, sizeof(big),
+                             "HTTP/1.1 200 OK\r\n");
+            for (int i = 0; i < 4; i++) {
+                n += snprintf(big + n, sizeof(big) - (size_t)n,
+                              "X-Pad: a");
+                big[n++] = '\0';
+                memset(big + n, 'b', 40000);
+                n += 40000;
+                n += snprintf(big + n, sizeof(big) - (size_t)n,
+                              "\r\n");
+            }
+            n += snprintf(big + n, sizeof(big) - (size_t)n,
+                          "Content-Length: 4\r\n"
+                          "Connection: close\r\n\r\nnope");
+            SSL_write(ssl, big, n);
+        } else if (strcmp(path, "/cl-wrap") == 0) {
+            /* 2^64 + 4 wrapped to 4 at v2.3.2. */
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Length: 18446744073709551620\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/cl-wrap-dup") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+                    "Content-Length: 18446744073709551620\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/nul-cl") == 0) {
+            static const char resp[] =
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\0junk\r\n"
+                "Connection: close\r\n\r\nnope";
+            SSL_write(ssl, resp, (int)(sizeof(resp) - 1));
+        } else if (strcmp(path, "/space-colon") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length : 4\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/te-param") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Transfer-Encoding: chunked; x=1\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4\r\nnope\r\n0\r\n\r\n",
+                    NULL, 0);
         } else {
             respond(ssl,
                     "HTTP/1.1 500 Server Error\r\nContent-Length: 3\r\n"
@@ -4637,6 +4703,9 @@ int main(int argc, char **argv) {
         compile_file(&input, &out, false).expect("http program must compile");
         let mut cmd = Command::new(&out);
         cmd.env("SSL_CERT_FILE", dir.join("ca.pem"));
+        cmd.env("API_KEY", "test-key");
+        cmd.arg("demo");
+        cmd.current_dir(&dir);
         let (stdout, _stderr, code) = run_capture(cmd, &dir, 120);
         // Reap the server; kill it if the program made fewer
         // requests than planned (a failing assert above has
@@ -4949,6 +5018,258 @@ int main(int argc, char **argv) {
                 "{name}: {diags:?}"
             );
         }
+    }
+
+    // ---- usable pack (v2.4): tests written first, proven
+    // failing at 6d8a5ad (v2.3.2 + README rewrite) ----
+
+    #[test]
+    fn usable_args_env_and_string_builtins() {
+        let dir = test_dir("usable-args-env");
+        let src = "fn main() {\n \
+             print(args())\n print(len(args()))\n \
+             print(env(\"GRASS_TEST_KEY\"))\n \
+             print(len(env(\"GRASS_TEST_MISSING_XYZ\")))\n \
+             print(concat(\"Bearer \", env(\"GRASS_TEST_KEY\")))\n \
+             print(contains(\"hello grass\", \"grass\"))\n \
+             print(contains(\"hello\", \"z\"))\n \
+             print(contains(\"hello\", \"\"))\n \
+             print(starts_with(\"hello\", \"he\"))\n \
+             print(starts_with(\"hello\", \"lo\"))\n \
+             print(trim(\"  hi there \\t\\n\"))\n \
+             a := args()\n a[0] = \"changed\"\n print(args())\n}\n";
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("usable program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.args(["one", "two words"])
+            .env("GRASS_TEST_KEY", "s3cret")
+            .env_remove("GRASS_TEST_MISSING_XYZ");
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 120);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "[one, two words]\n2\ns3cret\n0\nBearer s3cret\ntrue\nfalse\ntrue\ntrue\nfalse\nhi there\n[one, two words]\n"
+        );
+    }
+
+    #[test]
+    fn usable_file_roundtrip_errors_and_caps() {
+        let dir = test_dir("usable-file");
+        // 4 MiB + 1 byte: over the read cap.
+        std::fs::write(dir.join("big.txt"), vec![b'a'; 4 * 1024 * 1024 + 1])
+            .expect("write big file");
+        std::fs::write(dir.join("bin.txt"), [0xff, 0xfe, b'x']).expect("write bin");
+        let src = "fn show(r) => if json_has(r, \"error\") { json_as_string(json_get(r, \"error\")) } else { if json_as_bool(json_get(r, \"ok\")) { \"true\" } else { \"false\" } }\n\
+             fn main() {\n \
+             print(show(write_file(\"state.txt\", \"hello\")))\n \
+             r := read_file(\"state.txt\")\n \
+             print(json_as_string(json_get(r, \"content\")))\n \
+             print(show(write_file(\"state.txt\", \"v2\")))\n \
+             print(json_as_string(json_get(read_file(\"state.txt\"), \"content\")))\n \
+             print(show(read_file(\"missing.txt\")))\n \
+             print(show(read_file(\"big.txt\")))\n \
+             print(show(read_file(\"bin.txt\")))\n \
+             print(show(write_file(\"no/such/dir/state.txt\", \"x\")))\n \
+             print(show(read_file(\"\")))\n}\n";
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("file program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.current_dir(&dir);
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 120);
+        // Atomic write leaves no temp file behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("grass-tmp"))
+            .collect();
+        let state = std::fs::read_to_string(dir.join("state.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(state, "v2");
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], "true");
+        assert_eq!(lines[1], "hello");
+        assert_eq!(lines[2], "true");
+        assert_eq!(lines[3], "v2");
+        assert!(lines[4].contains("read_file failed"), "{stdout}");
+        assert!(lines[5].contains("too large (limit 4 MiB)"), "{stdout}");
+        assert!(lines[6].contains("not valid UTF-8"), "{stdout}");
+        assert!(lines[7].contains("write_file failed"), "{stdout}");
+        assert!(lines[8].contains("read_file failed"), "{stdout}");
+    }
+
+    #[test]
+    fn usable_sleep_and_to_int() {
+        let (stdout, code) = compile_and_run(
+            "usable-sleep-toint",
+            "fn show(r) => if json_has(r, \"error\") { \"error\" } else { json_stringify(json_get(r, \"value\")) }\n\
+             fn main() {\n \
+             print(sleep_ms(0))\n print(sleep_ms(-5))\n print(sleep_ms(30))\n \
+             print(show(to_int(\"42\")))\n print(show(to_int(\" -7 \")))\n \
+             print(show(to_int(\"+8\")))\n print(show(to_int(\"-9223372036854775808\")))\n \
+             print(show(to_int(\"9223372036854775808\")))\n print(show(to_int(\"4.5\")))\n \
+             print(show(to_int(\"\")))\n print(show(to_int(\"12x\")))\n print(show(to_int(\"--1\")))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "0\n0\n30\n42\n-7\n8\n-9223372036854775808\nerror\nerror\nerror\nerror\nerror\n"
+        );
+    }
+
+    #[test]
+    fn usable_type_errors_name_the_fix() {
+        for (name, src, needle) in [
+            (
+                "u-args",
+                "fn main() { print(args(1)) }\n",
+                "expected ')' after the arguments in args(...)",
+            ),
+            (
+                "u-env",
+                "fn main() { print(env(1)) }\n",
+                "env(...) needs a string",
+            ),
+            (
+                "u-read",
+                "fn main() { print(read_file(1)) }\n",
+                "read_file(...) needs a string",
+            ),
+            (
+                "u-write",
+                "fn main() { print(write_file(\"x\", 1)) }\n",
+                "write_file(...) needs a string",
+            ),
+            (
+                "u-sleep",
+                "fn main() { print(sleep_ms(\"x\")) }\n",
+                "sleep_ms(...) needs a number",
+            ),
+            (
+                "u-concat",
+                "fn main() { print(concat(\"a\", 1)) }\n",
+                "concat(...) needs a string",
+            ),
+            (
+                "u-contains",
+                "fn main() { print(contains(1, \"a\")) }\n",
+                "contains(...) needs a string",
+            ),
+            (
+                "u-starts",
+                "fn main() { print(starts_with(\"a\", 1)) }\n",
+                "starts_with(...) needs a string",
+            ),
+            (
+                "u-trim",
+                "fn main() { print(trim(1)) }\n",
+                "trim(...) needs a string",
+            ),
+            (
+                "u-toint",
+                "fn main() { print(to_int(1)) }\n",
+                "to_int(...) needs a string",
+            ),
+            (
+                "u-geth",
+                "fn main() { print(http_get_h(\"https://x\", 1)) }\n",
+                "http_get_h(...) needs a map of strings",
+            ),
+            (
+                "u-geth-val",
+                "fn main() { print(http_get_h(\"https://x\", {\"A\": 1})) }\n",
+                "http_get_h(...) needs a map of strings",
+            ),
+            (
+                "u-posth",
+                "fn main() { print(http_post_json_h(\"https://x\", \"{}\", \"no\")) }\n",
+                "http_post_json_h(...) needs a map of strings",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn usable_rc_loop_does_not_leak() {
+        // args array + read_file JSON tree + concat/trim/env
+        // strings in a loop, RSS-capped: exact RC for the new
+        // containers, interning for the new strings.
+        let dir = test_dir("usable-leak");
+        std::fs::write(dir.join("state.txt"), "x".repeat(4096)).expect("state");
+        std::env::set_var("GRASS_TEST_DIR", &dir);
+        let src = "fn main() {\n \
+             i := 0\n s := 0\n \
+             while i < 20000 {\n \
+             a := args()\n \
+             r := read_file(concat(env(\"GRASS_TEST_DIR\"), \"/state.txt\"))\n \
+             s = s + len(a) + len(trim(\"  pad  \")) + \
+             len(json_as_string(json_get(r, \"content\")))\n \
+             i = i + 1\n }\n print(s)\n}\n";
+        let (stdout, code) =
+            compile_and_run_capped_mode("usable-leak-run", src, 32768, Some(CapMode::Rss));
+        std::env::remove_var("GRASS_TEST_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((stdout.as_str(), code), ("81980000\n", 0));
+    }
+
+    #[test]
+    fn http_headers_brief_example_and_parser_residuals() {
+        // The brief example shape (mock loopback): env key ->
+        // Authorization header -> write state -> print args.
+        // Plus header validation (secret never echoed) and the
+        // v2.3.2 parser residuals (NUL cap bypass, CL wrap,
+        // NUL truncation, space-before-colon; TE params now ok).
+        let (stdout, code) = compile_and_run_http(
+            "http-headers",
+            "fn main() {\n \
+             key := env(\"API_KEY\")\n \
+             r := http_get_h(\"https://127.0.0.1:PORT/headers\", \
+             {\"Authorization\": concat(\"Bearer \", key), \"X-Test\": \"1\"})\n \
+             print(json_as_string(json_get(r, \"body\")))\n \
+             w := write_file(\"state.json\", json_stringify(r))\n \
+             print(json_as_bool(json_get(w, \"ok\")))\n \
+             print(contains(json_as_string(json_get(read_file(\"state.json\"), \"content\")), \"auth=yes\"))\n \
+             print(args())\n \
+             p := http_post_json_h(\"https://127.0.0.1:PORT/headers\", \"{}\", {\"X-Test\": \"1\"})\n \
+             print(json_as_string(json_get(p, \"body\")))\n \
+             d := http_get_h(\"https://127.0.0.1:PORT/headers-redirect\", \
+             {\"Authorization\": concat(\"Bearer \", key)})\n \
+             print(json_as_string(json_get(d, \"body\")))\n \
+             bad := http_get_h(\"https://127.0.0.1:PORT/headers\", {\"Bad Name\": key})\n \
+             print(json_has(bad, \"error\"))\n \
+             print(contains(json_stringify(bad), key))\n \
+             inj := http_get_h(\"https://127.0.0.1:PORT/headers\", \
+             {\"X-Test\": concat(\"a\rInjected: \", key)})\n \
+             print(json_has(inj, \"error\"))\n \
+             print(contains(json_stringify(inj), key))\n \
+             res := http_get_h(\"https://127.0.0.1:PORT/headers\", {\"Host\": \"evil\"})\n \
+             print(json_has(res, \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/nul-headers\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/cl-wrap\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/cl-wrap-dup\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/nul-cl\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/space-colon\"), \"error\"))\n \
+             t := http_get(\"https://127.0.0.1:PORT/te-param\")\n \
+             print(json_as_string(json_get(t, \"body\")))\n}\n",
+            10,
+            true,
+        );
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(
+            stdout,
+            "auth=yes|xt=yes\ntrue\ntrue\n[demo]\nauth=none|xt=yes\n\
+             auth=yes|xt=none\ntrue\nfalse\ntrue\nfalse\ntrue\n\
+             true\ntrue\ntrue\ntrue\ntrue\nnope\n"
+        );
     }
 
     // ---- audit v2.2.0 PASS-WITH-WARNINGS residuals (v2.2.1):

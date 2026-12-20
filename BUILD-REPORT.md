@@ -2674,3 +2674,81 @@ the built CLI — 6 compile (HTTP snippet compile-only, no network),
 5 run with the exact output shown in the README, the immutable
 snippet fails with the documented diagnostic. Version stays
 2.3.2 (docs-only). test.sh result recorded in the commit body.
+
+## 50. Usable pack — args/env/file/sleep/strings/headers (v2.4.0, 2026-12-20)
+
+Owner decision (2026-12-20 23:24 WIB): skip ahead to what
+can actually build something, without Sol (Xingchi
+policy_denied via OpenCode; brief
+grass-v24-usable-pack-brief.md, scope as-is). Base
+6d8a5ad (v2.3.2 + README rewrite; phone v2.3.2 GREEN
+2026-12-20, re-audit PASS WITH WARNINGS, no HIGH/MEDIUM).
+
+API (all keywords, type errors name the fix):
+- `args()` array of strings, no program name, fresh array
+  per call (wrapper records argc/argv for the runtime).
+- `env(name)` string or "" when unset; Grass cannot set
+  env vars; no error message echoes path/content/env.
+- `read_file(path)` JSON {"ok":true,"content":...} /
+  {"error":...}; 4 MiB cap (error, not truncation), valid
+  UTF-8 no NUL, content owned by the JSON tree, not
+  interned.
+- `write_file(path, content)` JSON {"ok":true} /
+  {"error":...}; 16 MiB cap, atomic temp-in-same-dir +
+  fsync + rename, existing permissions preserved, new
+  file 0600, rename replaces a symlink itself, no path
+  sandbox (user's own permissions, stated).
+- `sleep_ms(n)` clamps 0..=60000, returns clamped value.
+- `concat` (16 MiB result cap, clean exit), `contains`,
+  `starts_with`, `trim` (ASCII), `to_int` JSON
+  {"ok":true,"value":n} / {"error":...} (whitespace/sign
+  allowed, fraction/out-of-range error values,
+  pre-multiply bound, no wraparound).
+- `http_get_h(url, headers)` /
+  `http_post_json_h(url, body, headers)`, headers a map
+  of strings: <=64 headers, 16 KiB total, token names,
+  no CR/LF/control in values, reserved framing headers
+  refused, values never echoed in errors, Authorization
+  stripped on cross-origin (host or port) redirect.
+  https-only, verification always on, bounds unchanged.
+- No shell exec, no float, no insecure flag.
+String results (env/concat/trim/args elements) interned,
+bounded by distinct strings; container results (args
+array, JSON trees) exact RC. Embedded C runtime
+sys_runtime.c linked only for programs using it, libc
+only. Example examples/usable.grass (brief example;
+compile-verified here, loopback-run in tests).
+
+Residual v2.3.2 parser LOWs closed: header lines counted
+by raw length and NUL rejected (6 MB NUL shape now an
+error); Content-Length pre-multiply bound (2^64+4 and
+wrap-equivalent duplicates rejected); NUL truncation in
+CL/TE/status rejected with the line; space-before-colon
+and other malformed field shapes rejected instead of
+EOF framing; TE parameters ("chunked; x=1") accepted;
+chunk-size accumulation stops over cap. Redirect header
+cap is per response (documented). Phone v2.3.2 GREEN
+recorded in README/TERMUX/ROADMAP/OWNERSHIP §19.
+-fanalyzer claim corrected: the v2.3.2 commit claim of
+zero warnings does not reproduce; measured here with
+`gcc -fanalyzer -c` (gcc 13.3.0): json_runtime.c 4,
+http_runtime.c 9, sys_runtime.c 0 warnings (the
+xstrndup/buf_push false-positive family). `gcc -Wall
+-Wextra` is zero on all three runtimes.
+
+Tests first: 6 new tests (usable_args_env_and_string_
+builtins, usable_file_roundtrip_errors_and_caps,
+usable_sleep_and_to_int, usable_type_errors_name_the_
+fix, usable_rc_loop_does_not_leak,
+http_headers_brief_example_and_parser_residuals) all
+failed at base 6d8a5ad (0 passed / 6 failed), pass fixed.
+Harness +4 deterministic corpus programs (usable_*.grass,
+oracle-modelled string/to_int/sleep-clamp; args/env/file/
+HTTP host-dependent, outside the bound): 573 programs.
+
+Counts: 259 tests (238 Rust + 21 Go), harness 573/573
+VA (test.sh green quiet) and forced RSS, leak-allowed 0.
+clippy -D warnings / vet / gofmt / fmt clean.
+Phone v2.4.0 NOT VERIFIED: expect banner v2.4.0, Rust
+238, Go 21, harness 573/573 `rss`, OUT-OF-CLAIM at
+32 KiB, fallback asserted 2/3.

@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v2.3.2**. Repo:
+Current version: **v2.4.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -253,7 +253,9 @@ See `examples/json.grass`.
 
 ### HTTP that refuses to be unsafe
 
-`http_get(url)` and `http_post_json(url, body)` return a **JSON
+`http_get(url)`, `http_post_json(url, body)`, and the header forms
+`http_get_h(url, headers)` / `http_post_json_h(url, body, headers)`
+(headers a map of strings) return a **JSON
 value**: success is `{"status": 200, "body": "..."}`, any
 network/protocol failure is `{"error": "..."}` and the program
 keeps running — an agent script must be able to retry; network
@@ -264,8 +266,12 @@ error.
   https→http redirect downgrade is refused.
 - **Certificate verification is always on** (system CA bundle,
   hostname checked, SNI sent, TLS 1.2 minimum) and **cannot be
-  disabled from Grass** — no insecure flag, no custom-header API
-  in v1. Trust anchors come from OpenSSL's default verify paths
+  disabled from Grass** — no insecure flag. Custom headers are
+  validated before connecting (at most 64, 16 KiB total, token
+  names, no CR/LF/control in values, framing headers Grass sets
+  itself refused) and their values are never echoed into errors;
+  on a redirect to a different origin (host or port) the
+  `Authorization` header is stripped. Trust anchors come from OpenSSL's default verify paths
   (honoring `SSL_CERT_FILE`/`SSL_CERT_DIR` and OpenSSL config),
   unioned with `$PREFIX/etc/tls/cert.pem` on Termux: the
   environment can add or redirect anchors — the standard OpenSSL
@@ -276,15 +282,19 @@ error.
   all redirects (DNS itself is bounded by the resolver's own
   timeouts; the deadline is checked after it), 4 MiB response
   body cap, 64 KiB header cap (status line, interim 1xx blocks,
-  headers, and trailers counted together), at most 5 redirects
+  headers, and trailers counted together, per response), at most
+  5 redirects
   (301/302/303 turn a POST into a GET; 307/308 preserve method and
   body; relative `Location` is resolved; non-https redirect
   schemes rejected, never fetched as a relative path).
 - Chunked and Content-Length bodies, strict response parsing
   (HTTP/1.0 or 1.1 status line; one numeric Content-Length,
   differing duplicates rejected; Transfer-Encoding only as the
-  single token `chunked`; chunk sizes hex with optional
-  extensions, no trailing junk; scheme case-insensitive). A
+  single token `chunked`, transfer parameters accepted; chunk
+  sizes hex with optional extensions, no trailing junk; scheme
+  case-insensitive; NUL bytes and whitespace-before-colon in
+  header lines rejected; Content-Length accumulation bounded
+  before multiply, so no wraparound). A
   non-identity `Content-Encoding` (we never ask for gzip) is an
   error value.
 - The body must be valid UTF-8 text without NUL bytes, so binary
@@ -297,6 +307,51 @@ HTTP here is read-only by nature; anything that signs or sends a
 transaction stays behind the caller's preview + explicit yes.
 See `examples/http.grass`.
 
+### The usable pack: args, env, files, strings
+
+Automation needs the outside world, with the same discipline —
+bounds stated, failure as a value, secrets never echoed:
+
+```grass
+fn main() {
+    key := env("API_KEY")
+    r := http_get_h("https://api.example.com/v1/status", {"Authorization": concat("Bearer ", key)})
+    w := write_file("state.json", json_stringify(r))
+    print(args())
+}
+```
+
+- `args()` — program arguments (no program name) as a fresh array
+  of strings on every call; mutating it affects nothing else.
+- `env(name)` — the environment variable, or `""` when unset.
+  Grass code cannot set environment variables, and no error
+  message ever echoes a path, file content, or env value.
+- `read_file(path)` — `{"ok": true, "content": "..."}` or
+  `{"error": "..."}`, never an exit. At most 4 MiB (larger is an
+  error, not a truncation); content must be valid UTF-8 without
+  NUL bytes. The content lives in the JSON tree, not the intern
+  table, so a read loop does not grow it.
+- `write_file(path, content)` — `{"ok": true}` or `{"error": ...}`,
+  at most 16 MiB, **atomic**: temp file in the same directory,
+  fsync, rename — a crash mid-write leaves the old state intact.
+  An existing file's permissions are preserved; a new file is
+  0600. The rename replaces a symlink itself rather than
+  following it. There is no path sandbox: the program runs with
+  your own permissions, like the shell that launched it.
+- `sleep_ms(n)` — clamps to 0..=60000 per call, returns the
+  clamped value.
+- `concat(a, b)` (result over 16 MiB is a clean exit with a
+  message — a string has no error-value channel), `contains`,
+  `starts_with`, `trim` (ASCII whitespace), and `to_int(s)` —
+  `{"ok": true, "value": n}` or `{"error": ...}`; surrounding
+  whitespace and a sign are allowed, fractions and out-of-range
+  values are error values, never truncation or wraparound.
+- String results (`env`, `concat`, `trim`, `args` elements) are
+  interned, bounded by the distinct strings the program
+  produces — the same stated trade-off as `json_as_string`.
+
+See `examples/usable.grass`.
+
 ## What Grass refuses
 
 A language's character shows in what it will not do:
@@ -306,8 +361,10 @@ A language's character shows in what it will not do:
   server cannot prove who it is, you get an error value.
 - **No silent truncation.** A JSON number Grass cannot represent
   exactly is a parse error, not a rounded float. An oversized
-  response is an error, not a partial body. A too-deep program is
-  a diagnostic, not a compiler crash.
+  response or file is an error, not a partial body. A too-deep
+  program is a diagnostic, not a compiler crash. There is no
+  shell exec / subprocess builtin: running other programs is a
+  separate decision, not a convenience to slip in.
 - **No hidden cost.** Repeated `push` is O(n²) and the README says
   so. Map lookup is O(n) and the README says so. The compiler may
   make complex decisions on your behalf; it may not hide what they
@@ -385,13 +442,14 @@ miscompile:
   ways it is not: process exit, a runtime trap (div-by-zero,
   out-of-bounds, missing key), out-of-memory itself, and the
   intern tables (one copy per distinct iterated map key and per
-  distinct string returned by `json_stringify`/`json_as_string`,
-  bounded by distinct strings the program produces — a bound to
-  revisit when dynamic strings arrive). JSON object hash indexes
-  are freed with their node.
-- Not in v2.3.2: JSON constructors/mutation (parse is the only way
-  in), package manager, modules, imports, HTTP custom
-  headers/auth or methods beyond GET and POST-JSON, gzip bodies,
+  distinct string returned by `json_stringify`/`json_as_string`/
+  `env`/`concat`/`trim`/`args`, bounded by distinct strings the
+  program produces). JSON object hash indexes are freed with
+  their node; file content and HTTP bodies live in their JSON
+  tree and are freed with it, never interned.
+- Not in v2.4.0: JSON constructors/mutation (parse is the only way
+  in), package manager, modules, imports, shell exec/subprocess,
+  HTTP methods beyond GET and POST-JSON, gzip bodies,
   LSP, `grass test`, `main:` as an entry point (`fn main()`
   stays), a user-facing `clone()` (sharing is the semantics; copy
   explicitly if you need independence), codegen optimisations
@@ -466,17 +524,19 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **253 automated tests** (232 Rust + 21 Go) plus a
-  **569-program proof harness** (`harness/`): an independent
+- **259 automated tests** (238 Rust + 21 Go) plus a
+  **573-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  56-program trigger corpus from the audit rounds, and 39 leak
+  60-program corpus (audit triggers plus deterministic
+  usable-pack string shapes; args/env/file/HTTP depend on the
+  host and stay outside the harness bound), and 39 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 569/569
+  then-334 programs); under reference counting it passes 573/573
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -491,22 +551,25 @@ is bounded by the evidence:
   disclosed rather than rounded down. The full record, including
   every phone-gate red and what it taught, is in
   [BUILD-REPORT.md](BUILD-REPORT.md).
-- **Phone status:** v2.3.1 verified green on Termux ARM64
-  (2026-12-20: Rust 231/0/0, Go 21, harness RSS 569/569,
+- **Phone status:** v2.3.2 verified green on Termux ARM64
+  (2026-12-20: Rust 232/0/0, Go 21, harness RSS 569/569,
   OUT-OF-CLAIM at 32 KiB visible in quiet output, fallback
-  asserted 2/3). **Phone v2.3.2 NOT VERIFIED** until `test.sh`
-  runs green on the phone (expect banner v2.3.2, Rust 232, Go 21,
-  harness 569/569 `rss`).
+  asserted 2/3). **Phone v2.4.0 NOT VERIFIED** until `test.sh`
+  runs green on the phone (expect banner v2.4.0, Rust 238, Go 21,
+  harness 573/573 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
   grammar additions as minor bumps, each gated on the previous
-  surface passing independent audit.
+  surface passing independent audit. The usable pack (v2.4.0:
+  args/env/file/sleep/string builtins, custom HTTP headers)
+  follows the same pattern.
 
 ## Grammar
 
 The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in
-v2.1.0, JSON builtins in v2.2.0, HTTP builtins in v2.3.0) is
+v2.1.0, JSON builtins in v2.2.0, HTTP builtins in v2.3.0,
+usable-pack builtins and header forms in v2.4.0) is
 exactly this shape:
 
 ```text
@@ -538,7 +601,8 @@ primary     := number | string | "true" | "false" | ident | call
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
              | json_builtin "(" expr ["," expr] ")"   # json_parse etc.
-             | http_builtin "(" expr ["," expr] ")"   # http_get, http_post_json
+             | http_builtin "(" expr ["," expr ["," expr]] ")"  # http_get(_h), http_post_json(_h)
+             | sys_builtin "(" [expr ["," expr]] ")"  # args, env, read_file, concat, ...
              | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
 map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
@@ -546,8 +610,11 @@ call        := ident "(" [expr ("," expr)*] ")"
 ```
 
 Comments start with `#`. Keywords include `len`, `push`, `has`,
-`del`, `for`, `in`, `break`, `continue`, `return`, and the
-`json_*` / `http_*` builtins — variables cannot take those names.
+`del`, `for`, `in`, `break`, `continue`, `return`, the
+`json_*` / `http_*` builtins, and the usable-pack builtins
+(`args`, `env`, `read_file`, `write_file`, `sleep_ms`, `concat`,
+`contains`, `starts_with`, `trim`, `to_int`) — variables cannot
+take those names.
 
 ## How it's built
 
@@ -568,13 +635,13 @@ the identity itself:
   `-O2` but compiles 5–10x faster — the right trade for a first
   version on a phone. LLVM is a later opt-in backend, not a
   dependency.
-- JSON and HTTP each embed a small C runtime
-  (`compiler/src/json_runtime.c`, `compiler/src/http_runtime.c`)
-  compiled by the same system `cc` link step, **only for programs
-  that use them**; HTTP additionally links the system OpenSSL
-  (`-lssl -lcrypto`), with the TLS context and CA bundle built
-  once per process. Programs that use neither have no new
-  dependency.
+- JSON, HTTP, and the usable pack each embed a small C runtime
+  (`compiler/src/json_runtime.c`, `compiler/src/http_runtime.c`,
+  `compiler/src/sys_runtime.c`) compiled by the same system `cc`
+  link step, **only for programs that use them**; HTTP
+  additionally links the system OpenSSL (`-lssl -lcrypto`), with
+  the TLS context and CA bundle built once per process. Programs
+  that use none of them have no new dependency.
 
 ## Layout
 
@@ -585,11 +652,11 @@ grass/
 ├── ROADMAP.md           principles, pipeline, version plan
 ├── BUILD-REPORT.md      what was actually verified, and how
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
-├── examples/            proof programs (hello … sieve, maps, json, http)
+├── examples/            proof programs (hello … sieve, maps, json, http, usable)
 ├── cmd/grass/           Go CLI (module `grass`)
 ├── compiler/            Rust compiler core (crate `grassc`)
 │   └── src/             lexer, parser, types, rc, ir, codegen,
-│                        json_runtime.c, http_runtime.c, diag
+│                        json/http/sys_runtime.c, diag
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
@@ -603,7 +670,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-253 automated tests (232 Rust + 21 Go) plus the 569-program proof
+259 automated tests (238 Rust + 21 Go) plus the 573-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

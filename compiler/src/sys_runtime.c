@@ -1,0 +1,464 @@
+/* Grass usable-pack runtime (v2.4): args / env / read_file /
+ * write_file / sleep_ms / concat / contains / starts_with /
+ * trim / to_int.
+ *
+ * Linked into a Grass program only when it uses one of these
+ * builtins (codegen writes this file next to the object and
+ * the system cc compiles it with the link, like
+ * json_runtime.c). libc only; no new dependency on Termux.
+ *
+ * Failure discipline: read_file / write_file / to_int return
+ * a JSON value — {"ok": true, ...} on success, {"error": ...}
+ * on failure — and never exit the process, so an automation
+ * script can react and retry. Error messages never echo the
+ * path, the content, or any environment value: a secret read
+ * with env() must not leak into an error a script prints.
+ * env(name) returns "" when the variable is unset (or the
+ * name is empty / contains '='); Grass code cannot set
+ * environment variables.
+ *
+ * Bounds, stated rather than hidden:
+ * - read_file reads at most 4 MiB (same cap as the HTTP
+ *   body); a larger file is an error value, not a truncation.
+ *   The content must be valid UTF-8 text without NUL bytes
+ *   (the Grass string invariant); binary files are an error
+ *   value. The content string lives inside the JSON tree
+ *   (owned, freed with it), NOT interned, so a read loop
+ *   does not grow the intern table. Extracting it with
+ *   json_as_string follows the JSON rule: interned, bounded
+ *   by distinct strings.
+ * - write_file writes at most 16 MiB and is atomic: content
+ *   goes to a temp file in the same directory, is fsynced,
+ *   then renamed over the target, so a crash mid-write
+ *   leaves the old state file intact. The rename replaces a
+ *   symlink itself rather than following it. An existing
+ *   file's permission bits are preserved; a new file is
+ *   created 0600 (state files may hold secrets). There is no
+ *   path sandbox: the program runs with the user's own
+ *   permissions, exactly like the shell that launched it.
+ * - sleep_ms clamps to 0..=60000 per call and returns the
+ *   clamped value.
+ * - String results (env / concat / trim / args elements) are
+ *   interned in a process-lifetime table, bounded by the
+ *   number of distinct strings the program produces — the
+ *   same stated trade-off as json_as_string and map keys.
+ *   A concat result over 16 MiB is a clean exit with a
+ *   message (a string result has no error-value channel).
+ * - args() returns a fresh refcounted array of interned
+ *   strings on every call (mutating it does not affect the
+ *   next call), without the program name.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef int64_t word;
+
+#define KIND_BOOL 1
+#define KIND_INT 2
+#define KIND_STRING 3
+#define SHAPE_BRANCH 4
+#define SHAPE_LEAF 5
+
+#define READ_CAP (4u * 1024u * 1024u)
+#define WRITE_CAP (16u * 1024u * 1024u)
+#define CONCAT_CAP (16u * 1024u * 1024u)
+#define SLEEP_CAP_MS 60000
+
+/* Recorded by the main wrapper before grass.main runs. */
+extern word grass_sys_argc;
+extern char **grass_sys_argv;
+
+static void oom(void) {
+    puts("grass: out of memory");
+    exit(1);
+}
+
+static void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) oom();
+    return p;
+}
+
+static char *xstrndup(const char *s, size_t n) {
+    if (!s) oom();
+    char *copy = xmalloc(n + 1);
+    memcpy(copy, s, n);
+    copy[n] = '\0';
+    return copy;
+}
+
+static char *xstrdup(const char *s) { return xstrndup(s, strlen(s)); }
+
+/* ---- interned result strings (never freed; see header) ---- */
+
+struct intern_entry {
+    uint64_t hash;
+    const char *text;
+    size_t len;
+};
+
+static struct intern_entry *intern_table = NULL;
+static size_t intern_cap = 0;
+static size_t intern_count = 0;
+
+static uint64_t hash_bytes(const char *text, size_t len) {
+    /* FNV-1a; the table is process-local and keys are the
+     * program's own strings, so no seed is needed here. */
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)text[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void intern_grow(void) {
+    size_t cap = intern_cap ? intern_cap * 2 : 64;
+    struct intern_entry *table = xmalloc(cap * sizeof(*table));
+    memset(table, 0, cap * sizeof(*table));
+    for (size_t i = 0; i < intern_cap; i++) {
+        if (!intern_table[i].text) continue;
+        size_t j = (size_t)intern_table[i].hash & (cap - 1);
+        while (table[j].text) j = (j + 1) & (cap - 1);
+        table[j] = intern_table[i];
+    }
+    free(intern_table);
+    intern_table = table;
+    intern_cap = cap;
+}
+
+static const char *intern(const char *text, size_t len) {
+    uint64_t hash = hash_bytes(text, len);
+    if ((intern_count + 1) * 10 > intern_cap * 7) intern_grow();
+    size_t i = (size_t)hash & (intern_cap - 1);
+    while (intern_table[i].text) {
+        if (intern_table[i].hash == hash &&
+            intern_table[i].len == len &&
+            memcmp(intern_table[i].text, text, len) == 0)
+            return intern_table[i].text;
+        i = (i + 1) & (intern_cap - 1);
+    }
+    char *copy = xstrndup(text, len);
+    intern_table[i].hash = hash;
+    intern_table[i].text = copy;
+    intern_table[i].len = len;
+    intern_count++;
+    return copy;
+}
+
+/* ---- JSON result construction (layout: see json_runtime.c) ---- */
+
+static word *new_leaf(word kind, word payload, word len) {
+    word *node = xmalloc(5 * sizeof(word));
+    node[0] = 1; /* refcount */
+    node[1] = len;
+    node[2] = SHAPE_LEAF;
+    node[3] = kind;
+    node[4] = payload;
+    return node;
+}
+
+static word *result_error(const char *message) {
+    word *node = xmalloc((5 + 2) * sizeof(word));
+    node[0] = 1;
+    node[1] = 1; /* one entry */
+    node[2] = SHAPE_BRANCH;
+    node[3] = 5; /* object */
+    node[4] = 0; /* no hash index (small object) */
+    node[5] = (word)(intptr_t)xstrdup("error");
+    node[6] = (word)(intptr_t)new_leaf(
+        KIND_STRING, (word)(intptr_t)xstrdup(message),
+        (word)strlen(message));
+    return node;
+}
+
+/* {"ok": true} plus an optional second entry whose key and
+ * leaf the caller provides (content string / value int).
+ * Takes ownership of `second_leaf` and, for a string leaf,
+ * its payload. */
+static word *result_ok(const char *second_key, word *second_leaf) {
+    int entries = second_key ? 2 : 1;
+    word *node = xmalloc((5 + 2 * (size_t)entries) * sizeof(word));
+    node[0] = 1;
+    node[1] = entries;
+    node[2] = SHAPE_BRANCH;
+    node[3] = 5; /* object */
+    node[4] = 0;
+    node[5] = (word)(intptr_t)xstrdup("ok");
+    node[6] = (word)(intptr_t)new_leaf(KIND_BOOL, 1, 0);
+    if (second_key) {
+        node[7] = (word)(intptr_t)xstrdup(second_key);
+        node[8] = (word)(intptr_t)second_leaf;
+    }
+    return node;
+}
+
+/* "read_file failed: <strerror>" without echoing the path. */
+static word *result_errno(const char *what, int err) {
+    const char *reason = strerror(err);
+    size_t len = strlen(what) + 2 + strlen(reason);
+    char *message = xmalloc(len + 1);
+    snprintf(message, len + 1, "%s: %s", what, reason);
+    word *node = result_error(message);
+    free(message);
+    return node;
+}
+
+/* ---- UTF-8 validation (strict, no NUL; same rule as HTTP) ---- */
+
+static int valid_utf8_text(const unsigned char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = s[i];
+        if (c == 0) return 0;
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        int extra;
+        uint32_t cp, min_cp;
+        if ((c & 0xe0) == 0xc0) {
+            extra = 1; cp = c & 0x1f; min_cp = 0x80;
+        } else if ((c & 0xf0) == 0xe0) {
+            extra = 2; cp = c & 0x0f; min_cp = 0x800;
+        } else if ((c & 0xf8) == 0xf0) {
+            extra = 3; cp = c & 0x07; min_cp = 0x10000;
+        } else {
+            return 0;
+        }
+        if (i + (size_t)extra >= len) return 0;
+        for (int k = 1; k <= extra; k++) {
+            unsigned char cc = s[i + (size_t)k];
+            if ((cc & 0xc0) != 0x80) return 0;
+            cp = (cp << 6) | (cc & 0x3f);
+        }
+        if (cp < min_cp || cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff))
+            return 0;
+        i += (size_t)extra + 1;
+    }
+    return 1;
+}
+
+/* ---- args / env ---- */
+
+word *grass_args(void) {
+    word count = grass_sys_argc > 1 ? grass_sys_argc - 1 : 0;
+    /* Array block: [refcount][length][shape][elem...],
+     * shape 0 (scalar children), elements interned. */
+    word *block = xmalloc((3 + (size_t)count) * sizeof(word));
+    block[0] = 1;
+    block[1] = count;
+    block[2] = 0;
+    for (word i = 0; i < count; i++) {
+        const char *arg = grass_sys_argv[i + 1];
+        block[3 + i] = (word)(intptr_t)intern(arg, strlen(arg));
+    }
+    return block;
+}
+
+const char *grass_env(const char *name) {
+    if (!name[0] || strchr(name, '=')) return "";
+    const char *value = getenv(name);
+    if (!value) return "";
+    return intern(value, strlen(value));
+}
+
+/* ---- files ---- */
+
+word *grass_read_file(const char *path) {
+    if (!path[0])
+        return result_error("read_file failed: empty path");
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return result_errno("read_file failed", errno);
+    /* Stream up to READ_CAP + 1 so an oversized file (or a
+     * growing special file) is an error value, never a
+     * truncation and never an unbounded allocation. */
+    char *data = xmalloc(READ_CAP + 2);
+    size_t len = 0;
+    for (;;) {
+        if (len > READ_CAP) break;
+        ssize_t n = read(fd, data + len, READ_CAP + 1 - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            free(data);
+            close(fd);
+            return result_errno("read_file failed", err);
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    if (len > READ_CAP) {
+        free(data);
+        return result_error("file too large (limit 4 MiB)");
+    }
+    if (!valid_utf8_text((const unsigned char *)data, len)) {
+        free(data);
+        return result_error("file is not valid UTF-8 text");
+    }
+    data[len] = '\0';
+    /* Shrink to fit is not worth a realloc failure path; the
+     * 4 MiB buffer is freed with the JSON tree. */
+    return result_ok(
+        "content",
+        new_leaf(KIND_STRING, (word)(intptr_t)data, (word)len));
+}
+
+word *grass_write_file(const char *path, const char *content) {
+    if (!path[0])
+        return result_error("write_file failed: empty path");
+    size_t len = strlen(content);
+    if (len > WRITE_CAP)
+        return result_error("content too large (limit 16 MiB)");
+    /* Temp file in the same directory as the target, so the
+     * rename is atomic on the same filesystem. */
+    size_t path_len = strlen(path);
+    const char *suffix = ".grass-tmp-XXXXXX";
+    char *tmp = xmalloc(path_len + strlen(suffix) + 1);
+    memcpy(tmp, path, path_len);
+    strcpy(tmp + path_len, suffix);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        int err = errno;
+        free(tmp);
+        return result_errno("write_file failed", err);
+    }
+    /* Preserve an existing file's permission bits; a new
+     * file stays at mkstemp's 0600. */
+    struct stat st;
+    if (stat(path, &st) == 0)
+        (void)fchmod(fd, st.st_mode & 0777);
+    size_t sent = 0;
+    int failed = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, content + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            failed = errno;
+            break;
+        }
+        sent += (size_t)n;
+    }
+    if (!failed && fsync(fd) != 0) failed = errno;
+    if (close(fd) != 0 && !failed) failed = errno;
+    if (!failed && rename(tmp, path) != 0) failed = errno;
+    if (failed) {
+        unlink(tmp);
+        free(tmp);
+        return result_errno("write_file failed", failed);
+    }
+    free(tmp);
+    /* Best-effort directory fsync so the rename itself is
+     * durable; failure here does not undo the write. */
+    const char *slash = strrchr(path, '/');
+    char *dir = slash ? xstrndup(path, (size_t)(slash - path))
+                      : xstrdup(".");
+    if (dir[0] == '\0') {
+        free(dir);
+        dir = xstrdup("/");
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    free(dir);
+    return result_ok(NULL, NULL);
+}
+
+/* ---- sleep ---- */
+
+word grass_sleep_ms(word ms) {
+    word clamped = ms < 0 ? 0 : (ms > SLEEP_CAP_MS ? SLEEP_CAP_MS : ms);
+    struct timespec ts;
+    ts.tv_sec = (time_t)(clamped / 1000);
+    ts.tv_nsec = (long)(clamped % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+    return clamped;
+}
+
+/* ---- strings ---- */
+
+const char *grass_concat(const char *a, const char *b) {
+    size_t len_a = strlen(a);
+    size_t len_b = strlen(b);
+    if (len_a + len_b > CONCAT_CAP) {
+        puts("grass: concat result too large (limit 16 MiB)");
+        exit(1);
+    }
+    char *joined = xmalloc(len_a + len_b + 1);
+    memcpy(joined, a, len_a);
+    memcpy(joined + len_a, b, len_b + 1);
+    const char *result = intern(joined, len_a + len_b);
+    free(joined);
+    return result;
+}
+
+word grass_contains(const char *haystack, const char *needle) {
+    return strstr(haystack, needle) != NULL ? 1 : 0;
+}
+
+word grass_starts_with(const char *text, const char *prefix) {
+    return strncmp(text, prefix, strlen(prefix)) == 0 ? 1 : 0;
+}
+
+static int is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+const char *grass_trim(const char *text) {
+    const char *start = text;
+    while (is_space(*start)) start++;
+    const char *end = start + strlen(start);
+    while (end > start && is_space(end[-1])) end--;
+    return intern(start, (size_t)(end - start));
+}
+
+/* ---- to_int ---- */
+
+/* Optional surrounding whitespace, optional sign, digits
+ * only, 64-bit range. Anything else is an error value. */
+word *grass_to_int(const char *text) {
+    const char *p = text;
+    while (is_space(*p)) p++;
+    int negative = 0;
+    if (*p == '+' || *p == '-') {
+        negative = *p == '-';
+        p++;
+    }
+    if (*p < '0' || *p > '9')
+        return result_error("to_int failed: not an integer");
+    /* Accumulate the magnitude with a pre-multiply bound so
+     * no wraparound can sneak past (the v2.3.2 CL lesson). */
+    unsigned long long limit =
+        negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+    unsigned long long magnitude = 0;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        unsigned digit = (unsigned)(*p - '0');
+        if (magnitude > (limit - digit) / 10)
+            return result_error("to_int failed: out of range");
+        magnitude = magnitude * 10 + digit;
+    }
+    while (is_space(*p)) p++;
+    if (*p != '\0')
+        return result_error("to_int failed: not an integer");
+    word value;
+    if (negative)
+        value = magnitude == 9223372036854775808ULL
+                    ? INT64_MIN
+                    : -(word)magnitude;
+    else
+        value = (word)magnitude;
+    return result_ok("value", new_leaf(KIND_INT, value, 0));
+}

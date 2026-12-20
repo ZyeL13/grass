@@ -24,7 +24,16 @@
  * https->http redirect downgrade is refused), certificate
  * verification always on (system CA bundle; hostname checked
  * against the certificate, SNI sent), TLS 1.2 minimum. There
- * is no insecure flag and no custom-header API in v1.
+ * is no insecure flag. Custom headers (v2.4, http_get_h /
+ * http_post_json_h) come from a map of strings: at most 64
+ * headers, 16 KiB total, token names, no CR/LF/control in
+ * values, and the framing headers Grass sets itself (Host,
+ * Content-Length, Transfer-Encoding, Connection,
+ * Content-Type, User-Agent, Accept) are refused. Header
+ * values are never echoed into error messages. On a
+ * redirect to a different origin (host or port) the
+ * Authorization header is stripped; same-origin redirects
+ * keep all headers.
  * Trust anchors come from OpenSSL's default verify paths,
  * which honor the process environment (SSL_CERT_FILE /
  * SSL_CERT_DIR, and OpenSSL config generally), unioned with
@@ -693,9 +702,15 @@ static int reader_read_exact(struct reader *r, struct buf *out,
 
 /* Read one CRLF (or LF) terminated line, without terminator.
  * Returns malloc'd line, or NULL on EOF/error (*err set on
- * error, NULL with *err NULL on clean EOF before any byte). */
+ * error, NULL with *err NULL on clean EOF before any byte).
+ * *len_out is the raw byte length. A NUL byte anywhere in
+ * the line is an invalid response: before v2.4 the header
+ * cap counted strlen(line), so bytes after an embedded NUL
+ * were not counted and ~6 MB of NUL-padded headers passed
+ * the 64 KiB cap (v2.3.2 audit residual). Counting the raw
+ * length and rejecting NUL closes both halves. */
 static char *reader_read_line(struct reader *r, size_t cap,
-                              char **err) {
+                              char **err, size_t *len_out) {
     struct buf line = {0};
     for (;;) {
         int fill = reader_fill(r, err);
@@ -721,8 +736,119 @@ static char *reader_read_line(struct reader *r, size_t cap,
     }
     if (line.len > 0 && line.data[line.len - 1] == '\r')
         line.data[--line.len] = '\0';
-    if (!line.data) return xstrdup("");
+    if (!line.data) {
+        *len_out = 0;
+        return xstrdup("");
+    }
+    if (memchr(line.data, '\0', line.len)) {
+        free(line.data);
+        *err = xstrdup("invalid response from server");
+        return NULL;
+    }
+    *len_out = line.len;
     return line.data;
+}
+
+
+/* ---- custom headers (v2.4) ---- */
+
+/* The headers argument is a Grass map of strings:
+ * header [refcount][length][shape][capacity][entries],
+ * entries a buffer of [key][value] word pairs in insertion
+ * order (see ir.rs). The runtime only reads it. Validation
+ * happens once, before any connection: at most 64 headers,
+ * 16 KiB of name+value total, token names, values without
+ * CR/LF/control bytes (header injection), and none of the
+ * framing headers Grass sets itself. Error messages never
+ * echo a name or value (values may be secrets). Two blocks
+ * are built: the full block, and one without Authorization
+ * for cross-origin redirects. */
+#define MAX_CUSTOM_HEADERS 64
+#define CUSTOM_HEADERS_CAP (16u * 1024u)
+
+static int header_name_ok(const char *name) {
+    size_t len = strlen(name);
+    if (len == 0 || len > 128) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!isalnum(c) && !strchr("!#$%&'*+-.^_`|~", c)) return 0;
+    }
+    static const char *reserved[] = {
+        "host", "content-length", "transfer-encoding",
+        "connection", "content-type", "user-agent", "accept",
+        NULL,
+    };
+    for (int i = 0; reserved[i]; i++)
+        if (strcasecmp(name, reserved[i]) == 0) return 0;
+    return 1;
+}
+
+static int header_value_ok(const char *value) {
+    if (strlen(value) > 8192) return 0;
+    for (const unsigned char *v = (const unsigned char *)value;
+         *v; v++) {
+        if ((*v < 0x20 && *v != '\t') || *v == 0x7f) return 0;
+    }
+    return 1;
+}
+
+/* Build the two header blocks from the map (NULL map = no
+ * custom headers, both blocks empty). Returns 0, or -1 with
+ * *err set. Caller frees both blocks. */
+static int build_header_blocks(const word *map, char **full,
+                               char **no_auth, char **err) {
+    struct buf all = {0};
+    struct buf stripped = {0};
+    *full = NULL;
+    *no_auth = NULL;
+    if (map) {
+        word count = map[1];
+        const word *entries = (const word *)(intptr_t)map[4];
+        if (count < 0 || count > MAX_CUSTOM_HEADERS) {
+            *err = xstrdup("too many custom headers (limit 64)");
+            return -1;
+        }
+        size_t total = 0;
+        for (word i = 0; i < count; i++) {
+            const char *name = (const char *)(intptr_t)entries[2 * i];
+            const char *value =
+                (const char *)(intptr_t)entries[2 * i + 1];
+            if (!header_name_ok(name)) {
+                free(all.data);
+                free(stripped.data);
+                *err = xstrdup("invalid custom header name "
+                               "(or a reserved header Grass sets itself)");
+                return -1;
+            }
+            if (!header_value_ok(value)) {
+                free(all.data);
+                free(stripped.data);
+                *err = xstrdup("invalid custom header value");
+                return -1;
+            }
+            total += strlen(name) + strlen(value) + 4;
+            if (total > CUSTOM_HEADERS_CAP) {
+                free(all.data);
+                free(stripped.data);
+                *err = xstrdup("custom headers too large "
+                               "(limit 16 KiB)");
+                return -1;
+            }
+            buf_puts(&all, name);
+            buf_puts(&all, ": ");
+            buf_puts(&all, value);
+            buf_puts(&all, "\r\n");
+            if (strcasecmp(name, "authorization") != 0) {
+                buf_puts(&stripped, name);
+                buf_puts(&stripped, ": ");
+                buf_puts(&stripped, value);
+                buf_puts(&stripped, "\r\n");
+            }
+        }
+    }
+    *full = all.data ? all.data : xstrdup("");
+    *no_auth = stripped.data ? stripped.data : xstrdup("");
+    return 0;
 }
 
 /* ---- one request/response exchange ---- */
@@ -773,6 +899,7 @@ static int write_all(SSL *ssl, const char *data, size_t len,
  * status is a redirect we will follow), or -1 with *err. */
 static int exchange(SSL_CTX *ctx, const struct url *u,
                     const char *method, const char *post_body,
+                    const char *header_block,
                     int64_t deadline, struct response *resp,
                     char **err) {
     memset(resp, 0, sizeof(*resp));
@@ -830,7 +957,8 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
         return -1;
     }
 
-    /* Request. No custom headers in v1. */
+    /* Request. Custom headers (v2.4) were validated and
+     * built by build_header_blocks before connecting. */
     struct buf req = {0};
     buf_puts(&req, method);
     buf_puts(&req, " ");
@@ -847,6 +975,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
     buf_puts(&req, "\r\nUser-Agent: grass\r\n"
                    "Accept: */*\r\n"
                    "Connection: close\r\n");
+    buf_puts(&req, header_block);
     if (post_body) {
         char tmp[96];
         snprintf(tmp, sizeof(tmp),
@@ -878,14 +1007,15 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
     int chunked = 0;
     char *content_encoding = NULL;
     size_t header_total = 0;
+    size_t line_len = 0;
     for (;;) {
-        char *line = reader_read_line(&r, HEADER_CAP, err);
+        char *line = reader_read_line(&r, HEADER_CAP, err, &line_len);
         if (!line) {
             if (!*err)
                 *err = xstrdup("empty response from server");
             goto fail;
         }
-        header_total += strlen(line) + 2;
+        header_total += line_len + 2;
         if (header_total > HEADER_CAP) {
             free(line);
             *err = xstrdup("response headers too large "
@@ -924,13 +1054,13 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
         chunked = 0;
         int te_seen = 0, te_tokens = 0, te_bad = 0;
         for (;;) {
-            line = reader_read_line(&r, HEADER_CAP, err);
+            line = reader_read_line(&r, HEADER_CAP, err, &line_len);
             if (!line) {
                 if (!*err)
                     *err = xstrdup("connection lost in response headers");
                 goto fail;
             }
-            header_total += strlen(line) + 2;
+            header_total += line_len + 2;
             if (header_total > HEADER_CAP) {
                 free(line);
                 *err = xstrdup("response headers too large "
@@ -942,11 +1072,29 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                 break;
             }
             /* Strip trailing optional whitespace. */
-            size_t line_len = strlen(line);
+            line_len = strlen(line);
             while (line_len > 0 &&
                    (line[line_len - 1] == ' ' ||
                     line[line_len - 1] == '\t'))
                 line[--line_len] = '\0';
+            /* Field shape: token name, colon, value. A line
+             * without a colon, with whitespace before the
+             * colon ("Content-Length : 4" — unrecognized at
+             * v2.3.2, body fell back to EOF framing), or with
+             * leading whitespace (obs-fold) is an invalid
+             * response, never silently ignored. */
+            const char *colon = strchr(line, ':');
+            int shape_ok = colon != NULL && colon != line;
+            for (const char *n = line; shape_ok && n < colon; n++) {
+                unsigned char c = (unsigned char)*n;
+                if (!isalnum(c) && !strchr("!#$%&'*+-.^_`|~", c))
+                    shape_ok = 0;
+            }
+            if (!shape_ok) {
+                free(line);
+                *err = xstrdup("invalid response from server");
+                goto fail;
+            }
             const char *value = NULL;
             if (header_is(line, "location", &value)) {
                 free(location);
@@ -959,6 +1107,15 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                 int bad = value[0] == '\0';
                 for (const char *d = value; *d && !bad; d++) {
                     if (!isdigit((unsigned char)*d)) {
+                        bad = 1;
+                    } else if (n > (18446744073709551615ULL -
+                                      (unsigned long long)(*d - '0')) /
+                                         10) {
+                        /* Pre-multiply bound: at v2.3.2 the
+                         * >2^62 check ran after n*10+d, so
+                         * 2^64+4 wrapped to 4 and passed (and
+                         * wrap-equivalent duplicates defeated
+                         * differing-duplicate detection). */
                         bad = 1;
                     } else {
                         n = n * 10 + (unsigned long long)(*d - '0');
@@ -995,7 +1152,18 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                             tok[tok_len - 1] == '\t'))
                         tok_len--;
                     te_tokens++;
-                    if (tok_len == 7 &&
+                    /* Transfer parameters ("chunked; x=1",
+                     * RFC 9112) are accepted and ignored; the
+                     * coding itself must still be exactly the
+                     * single token "chunked". */
+                    size_t coding_len = tok_len;
+                    const char *semi = memchr(tok, ';', tok_len);
+                    if (semi) coding_len = (size_t)(semi - tok);
+                    while (coding_len > 0 &&
+                           (tok[coding_len - 1] == ' ' ||
+                            tok[coding_len - 1] == '\t'))
+                        coding_len--;
+                    if (coding_len == 7 &&
                         strncasecmp(tok, "chunked", 7) == 0)
                         chunked = 1;
                     else
@@ -1044,7 +1212,8 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
     if (!is_redirect && status != 204 && status != 304) {
         if (chunked) {
             for (;;) {
-                char *line = reader_read_line(&r, 1024, err);
+                size_t chunk_line_len = 0;
+                char *line = reader_read_line(&r, 1024, err, &chunk_line_len);
                 if (!line) {
                     if (!*err)
                         *err = xstrdup("connection lost in response body");
@@ -1065,9 +1234,10 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                                     ? *d - '0'
                                     : (tolower((unsigned char)*d) -
                                        'a' + 10);
-                    size = size * 16 + (unsigned long long)digit;
-                    if (size > BODY_CAP) too_large = 1;
-                    if (size > (1ULL << 62)) bad = 1;
+                    if (size <= BODY_CAP) {
+                        size = size * 16 + (unsigned long long)digit;
+                        if (size > BODY_CAP) too_large = 1;
+                    }
                 }
                 while (*d == ' ' || *d == '\t') d++;
                 if (*d == ';') {
@@ -1089,7 +1259,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                     /* Trailers until empty line, counted
                      * against the same header cap. */
                     for (;;) {
-                        line = reader_read_line(&r, HEADER_CAP, err);
+                        line = reader_read_line(&r, HEADER_CAP, err, &line_len);
                         if (!line) {
                             if (!*err)
                                 *err = xstrdup(
@@ -1097,7 +1267,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                             free(body.data);
                             goto fail_resp;
                         }
-                        header_total += strlen(line) + 2;
+                        header_total += line_len + 2;
                         int empty = line[0] == '\0';
                         free(line);
                         if (header_total > HEADER_CAP) {
@@ -1194,13 +1364,24 @@ fail:
 /* ---- entry points ---- */
 
 static word *http_request(const char *url_text, const char *method,
-                          const char *post_body) {
+                          const char *post_body,
+                          const word *headers_map) {
     signal(SIGPIPE, SIG_IGN);
     char *err = NULL;
+    char *headers_full = NULL;
+    char *headers_no_auth = NULL;
+    if (build_header_blocks(headers_map, &headers_full,
+                            &headers_no_auth, &err) != 0) {
+        word *node = result_error(err);
+        free(err);
+        return node;
+    }
     struct url *u = parse_url(url_text, &err);
     if (!u) {
         word *node = result_error(err);
         free(err);
+        free(headers_full);
+        free(headers_no_auth);
         return node;
     }
     SSL_CTX *ctx = shared_ctx(&err);
@@ -1208,16 +1389,27 @@ static word *http_request(const char *url_text, const char *method,
         free_url(u);
         word *node = result_error(err);
         free(err);
+        free(headers_full);
+        free(headers_no_auth);
         return node;
     }
+    /* The first origin: Authorization is stripped once a
+     * redirect leaves it (different host or port). */
+    char *origin_host = xstrdup(u->host);
+    int origin_port = u->port;
     int64_t deadline = now_ms() + TOTAL_TIMEOUT_MS;
     const char *cur_method = method;
     const char *cur_body = post_body;
     word *result = NULL;
     for (int redirects = 0;; redirects++) {
         struct response resp;
-        if (exchange(ctx, u, cur_method, cur_body, deadline,
-                     &resp, &err) != 0) {
+        const char *header_block =
+            (strcasecmp(u->host, origin_host) == 0 &&
+             u->port == origin_port)
+                ? headers_full
+                : headers_no_auth;
+        if (exchange(ctx, u, cur_method, cur_body, header_block,
+                     deadline, &resp, &err) != 0) {
             result = result_error(err);
             free(err);
             break;
@@ -1279,14 +1471,26 @@ static word *http_request(const char *url_text, const char *method,
         u = next;
     }
     free_url(u);
+    free(origin_host);
+    free(headers_full);
+    free(headers_no_auth);
     /* ctx is the shared process-lifetime context: not freed. */
     return result;
 }
 
 word *grass_http_get(const char *url) {
-    return http_request(url, "GET", NULL);
+    return http_request(url, "GET", NULL, NULL);
 }
 
 word *grass_http_post_json(const char *url, const char *body) {
-    return http_request(url, "POST", body);
+    return http_request(url, "POST", body, NULL);
+}
+
+word *grass_http_get_h(const char *url, const word *headers) {
+    return http_request(url, "GET", NULL, headers);
+}
+
+word *grass_http_post_json_h(const char *url, const char *body,
+                             const word *headers) {
+    return http_request(url, "POST", body, headers);
 }

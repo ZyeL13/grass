@@ -174,6 +174,8 @@ impl JsonOp {
 pub enum HttpOp {
     Get,
     PostJson,
+    GetH,
+    PostJsonH,
 }
 
 impl HttpOp {
@@ -181,12 +183,60 @@ impl HttpOp {
         match self {
             HttpOp::Get => "http_get",
             HttpOp::PostJson => "http_post_json",
+            HttpOp::GetH => "http_get_h",
+            HttpOp::PostJsonH => "http_post_json_h",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
             HttpOp::Get => 1,
-            HttpOp::PostJson => 2,
+            HttpOp::PostJson | HttpOp::GetH => 2,
+            HttpOp::PostJsonH => 3,
+        }
+    }
+}
+
+/// A usable-pack builtin (v2.4). Keywords, parsed here rather
+/// than as calls, like the JSON/HTTP builtins — they can never
+/// be shadowed. `args()` is the program arguments (no program
+/// name); `env(name)` is "" when unset; `read_file` /
+/// `write_file` / `to_int` return a JSON value ({"ok": ...} or
+/// {"error": ...}), never exit on failure; `sleep_ms` clamps
+/// to 0..=60000 and returns the clamped value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SysOp {
+    Args,
+    Env,
+    ReadFile,
+    WriteFile,
+    SleepMs,
+    Concat,
+    Contains,
+    StartsWith,
+    Trim,
+    ToInt,
+}
+
+impl SysOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SysOp::Args => "args",
+            SysOp::Env => "env",
+            SysOp::ReadFile => "read_file",
+            SysOp::WriteFile => "write_file",
+            SysOp::SleepMs => "sleep_ms",
+            SysOp::Concat => "concat",
+            SysOp::Contains => "contains",
+            SysOp::StartsWith => "starts_with",
+            SysOp::Trim => "trim",
+            SysOp::ToInt => "to_int",
+        }
+    }
+    pub fn arity(&self) -> usize {
+        match self {
+            SysOp::Args => 0,
+            SysOp::WriteFile | SysOp::Concat | SysOp::Contains | SysOp::StartsWith => 2,
+            _ => 1,
         }
     }
 }
@@ -331,6 +381,14 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// A usable-pack builtin call (v2.4): `args()`, `env(name)`,
+    /// `read_file(path)`, ... Arity fixed per op.
+    SysBuiltin {
+        op: SysOp,
+        args: Vec<Expr>,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// One statement.
@@ -449,6 +507,18 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonIsNull => "'json_is_null'".to_string(),
         TokenKind::HttpGet => "'http_get'".to_string(),
         TokenKind::HttpPostJson => "'http_post_json'".to_string(),
+        TokenKind::HttpGetH => "'http_get_h'".to_string(),
+        TokenKind::HttpPostJsonH => "'http_post_json_h'".to_string(),
+        TokenKind::Args => "'args'".to_string(),
+        TokenKind::Env => "'env'".to_string(),
+        TokenKind::ReadFile => "'read_file'".to_string(),
+        TokenKind::WriteFile => "'write_file'".to_string(),
+        TokenKind::SleepMs => "'sleep_ms'".to_string(),
+        TokenKind::Concat => "'concat'".to_string(),
+        TokenKind::Contains => "'contains'".to_string(),
+        TokenKind::StartsWith => "'starts_with'".to_string(),
+        TokenKind::Trim => "'trim'".to_string(),
+        TokenKind::ToInt => "'to_int'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1447,24 +1517,69 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
-            TokenKind::HttpGet | TokenKind::HttpPostJson => {
-                let op = if matches!(tok.kind, TokenKind::HttpGet) {
-                    HttpOp::Get
-                } else {
-                    HttpOp::PostJson
+            TokenKind::HttpGet
+            | TokenKind::HttpPostJson
+            | TokenKind::HttpGetH
+            | TokenKind::HttpPostJsonH => {
+                let op = match tok.kind {
+                    TokenKind::HttpGet => HttpOp::Get,
+                    TokenKind::HttpPostJson => HttpOp::PostJson,
+                    TokenKind::HttpGetH => HttpOp::GetH,
+                    _ => HttpOp::PostJsonH,
                 };
                 let name = op.name();
                 self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
                 let mut args = vec![self.parse_expr()?];
-                if op.arity() == 2 {
+                for _ in 1..op.arity() {
                     self.expect(
                         &TokenKind::Comma,
-                        &format!("',' between the two arguments in {}(...)", name),
+                        &format!("',' between the arguments in {}(...)", name),
                     )?;
                     args.push(self.parse_expr()?);
                 }
-                self.expect(&TokenKind::RParen, &format!("')' after the argument in {}(...)", name))?;
+                self.expect(&TokenKind::RParen, &format!("')' after the arguments in {}(...)", name))?;
                 Ok(Expr::HttpBuiltin {
+                    op,
+                    args,
+                    line: tok.line, column: tok.column,
+                })
+            }
+            TokenKind::Args
+            | TokenKind::Env
+            | TokenKind::ReadFile
+            | TokenKind::WriteFile
+            | TokenKind::SleepMs
+            | TokenKind::Concat
+            | TokenKind::Contains
+            | TokenKind::StartsWith
+            | TokenKind::Trim
+            | TokenKind::ToInt => {
+                let op = match tok.kind {
+                    TokenKind::Args => SysOp::Args,
+                    TokenKind::Env => SysOp::Env,
+                    TokenKind::ReadFile => SysOp::ReadFile,
+                    TokenKind::WriteFile => SysOp::WriteFile,
+                    TokenKind::SleepMs => SysOp::SleepMs,
+                    TokenKind::Concat => SysOp::Concat,
+                    TokenKind::Contains => SysOp::Contains,
+                    TokenKind::StartsWith => SysOp::StartsWith,
+                    TokenKind::Trim => SysOp::Trim,
+                    _ => SysOp::ToInt,
+                };
+                let name = op.name();
+                self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
+                let mut args = Vec::new();
+                for i in 0..op.arity() {
+                    if i > 0 {
+                        self.expect(
+                            &TokenKind::Comma,
+                            &format!("',' between the arguments in {}(...)", name),
+                        )?;
+                    }
+                    args.push(self.parse_expr()?);
+                }
+                self.expect(&TokenKind::RParen, &format!("')' after the arguments in {}(...)", name))?;
+                Ok(Expr::SysBuiltin {
                     op,
                     args,
                     line: tok.line, column: tok.column,
@@ -1499,7 +1614,7 @@ impl<'a> Parser<'a> {
                 tok.line,
                 tok.column,
                 format!(
-                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', 'json_parse(...)', 'http_get(...)', '(...)', 'if ...')",
+                    "expected a value but found {} (values: numbers, strings, true/false, variables, arrays '[...]', maps '{{...}}', 'len(...)', 'push(...)', 'has(...)', 'del(...)', 'json_parse(...)', 'http_get(...)', 'args()', 'env(...)', 'read_file(...)', 'concat(...)', '(...)', 'if ...')",
                     describe_token(&tok)
                 ),
             )),

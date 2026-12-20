@@ -1,0 +1,12 @@
+fn main() {
+    i := 0
+    s := ""
+    while i < 5 {
+        s = concat(s, "x")
+        i = i + 1
+    }
+    print(s)
+    print(contains(s, "xxx"))
+    r := to_int(concat("1", "2"))
+    print(json_as_int(json_get(r, "value")) + 1)
+}

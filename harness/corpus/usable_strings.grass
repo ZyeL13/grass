@@ -1,0 +1,9 @@
+fn main() {
+    s := concat("hello", " grass")
+    print(s)
+    print(contains(s, "grass"))
+    print(contains(s, "rust"))
+    print(starts_with(s, "hello"))
+    print(trim("  padded  "))
+    print(len(concat(s, s)))
+}

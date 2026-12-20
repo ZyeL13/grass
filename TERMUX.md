@@ -203,11 +203,16 @@ fallback asserted 2/3); its re-audit passed with
 warnings (seven HTTP LOWs, fixed in v2.3.2 — strict
 response parsing, header cap counting status/interim/
 trailers, RSS-enforced HTTP leak test, env trust-anchor
-surface documented; BUILD-REPORT §48). Phone v2.3.2 is
-NOT VERIFIED until `test.sh` runs green on the phone
-(253 tests + 569-program harness; expect banner v2.3.2,
-Rust 232, Go 21, harness
-569/569; leak enforcement should print `rss`; expect a
+surface documented; BUILD-REPORT §48). Phone v2.3.2 gate
+GREEN (2026-12-20 screenshot: banner v2.3.2, Rust 232/0/0,
+Go 21, harness RSS 569/569, asserted 2/3); its re-audit
+passed with warnings (residual parser LOWs, closed in
+v2.4.0 with the usable pack — args/env/file/sleep/string
+builtins + custom HTTP headers; BUILD-REPORT §50). Phone
+v2.4.0 is NOT VERIFIED until `test.sh` runs green on the
+phone (259 tests + 573-program harness; expect banner
+v2.4.0, Rust 238, Go 21, harness 573/573; leak enforcement
+should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit
 130, not orphan it). Note every program runs

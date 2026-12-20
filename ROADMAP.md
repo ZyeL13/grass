@@ -336,10 +336,24 @@ line/interim/trailer, parsing respons strict (status,
 CL, TE, chunk), static C LOW ditutup. Detail:
 BUILD-REPORT §48.
 
-**Yang belum:** re-audit independen atas v2.3.2; verifikasi HP
-v2.3.2 (butuh pkg install openssl ca-certificates); optimasi elisi
+**v2.4.0 — usable pack:** HP v2.3.2 GREEN (screenshot
+2026-12-20 18:39 WIB: Rust 232/0/0, Go 21, harness RSS
+569/569, asserted 2/3); re-audit v2.3.2 PASS WITH WARNINGS,
+nol HIGH/MEDIUM, residual LOW parser (NUL bypass cap
+header, CL wraparound). Keputusan user: lompat ke yang
+langsung bisa dipakai. `args`/`env`/`read_file` (cap
+4 MiB)/`write_file` (atomik temp+rename, cap 16 MiB)/
+`sleep_ms` (clamp 60 dtk)/string builtins/`to_int` +
+header HTTP custom (`http_get_h`/`http_post_json_h`,
+Authorization dicopot di redirect beda origin), residual
+LOW parser ditutup. Tanpa shell exec. Detail:
+BUILD-REPORT §50.
+
+**Yang belum:** re-audit independen atas v2.4.0 (permukaan
+file/env/header); verifikasi HP v2.4.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
-diputuskan); konstruktor/mutasi JSON; header HTTP custom/auth.
+diputuskan); konstruktor/mutasi JSON; shell exec
+(keputusan terpisah); verifier read-only.
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

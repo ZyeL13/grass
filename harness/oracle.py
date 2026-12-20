@@ -108,6 +108,15 @@ KEYWORDS = {
     "json_parse", "json_stringify", "json_kind", "json_get",
     "json_at", "json_len", "json_has", "json_as_int",
     "json_as_string", "json_as_bool", "json_is_null",
+    # Usable pack (v2.4): only the deterministic builtins are
+    # oracle-modelled; args/env/file/http depend on the host
+    # and stay out of the harness bound (stated in README).
+    "concat", "contains", "starts_with", "trim", "to_int",
+    "sleep_ms",
+}
+SYS_BUILTINS = {
+    "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
+    "to_int": 1, "sleep_ms": 1,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
@@ -424,6 +433,14 @@ class Parser:
                 args.append(self.parse_expr())
             self.expect(")")
             return ("json", t.kind, args)
+        if t.kind in SYS_BUILTINS:
+            self.expect("(")
+            args = [self.parse_expr()]
+            if SYS_BUILTINS[t.kind] == 2:
+                self.expect(",")
+                args.append(self.parse_expr())
+            self.expect(")")
+            return ("sys", t.kind, args)
         if t.kind in ("has", "del"):
             self.expect("(")
             m = self.parse_expr()
@@ -992,6 +1009,8 @@ class Oracle:
             return arr + [val]  # grown copy; elements shared
         if tag == "json":
             return self.eval_json(e[1], [self.eval(a, env) for a in e[2]])
+        if tag == "sys":
+            return self.eval_sys(e[1], [self.eval(a, env) for a in e[2]])
         if tag == "call":
             return self.call(e[1], [self.eval(a, env) for a in e[2]])
         if tag == "if_expr":
@@ -1012,6 +1031,39 @@ class Oracle:
     def json_error(self, msg):
         self.out(msg + "\n")
         raise Trap(1)
+
+    def eval_sys(self, op, args):
+        # Deterministic usable-pack builtins (v2.4), mirroring
+        # sys_runtime.c: byte-wise string ops, ASCII trim,
+        # to_int as a JSON {"ok": true, "value": n} /
+        # {"error": ...} value, sleep_ms clamped (not slept:
+        # corpus shapes use 0/negative, and the oracle must
+        # stay fast; the clamp return is what is modelled).
+        if op == "sleep_ms":
+            if not is_int(args[0]):
+                raise GrassError("sleep_ms of non-int")
+            return max(0, min(60000, args[0]))
+        for a in args:
+            if not isinstance(a, str):
+                raise GrassError(f"{op} of non-string")
+        if op == "concat":
+            return args[0] + args[1]
+        if op == "contains":
+            return args[1] in args[0]
+        if op == "starts_with":
+            return args[0].startswith(args[1])
+        if op == "trim":
+            return args[0].strip(" \t\n\r")
+        if op == "to_int":
+            text = args[0].strip(" \t\n\r")
+            body = text[1:] if text[:1] in "+-" else text
+            if not body or not body.isdigit():
+                return JsonVal({"error": JsonVal("to_int failed: not an integer")})
+            value = int(text)
+            if value < I64_MIN or value > -I64_MIN - 1:
+                return JsonVal({"error": JsonVal("to_int failed: out of range")})
+            return JsonVal({"ok": JsonVal(True), "value": JsonVal(value)})
+        raise GrassError(f"unknown sys builtin {op}")
 
     def eval_json(self, op, args):
         if op == "json_parse":

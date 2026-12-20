@@ -31,7 +31,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use crate::ir::{HttpOp, IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec};
+use crate::ir::{HttpOp, IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec, SysOp};
 
 fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
@@ -70,6 +70,9 @@ struct Emitter {
     /// HTTP runtime helpers by op (v2.3), imported from the
     /// embedded C runtime linked in when a program uses http_*.
     http_refs: HashMap<HttpOp, FuncRef>,
+    /// Usable-pack runtime helpers by op (v2.4), imported
+    /// from the embedded C runtime (sys_runtime.c).
+    sys_refs: HashMap<SysOp, FuncRef>,
     json_stringify_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
@@ -292,6 +295,15 @@ impl Emitter {
                     .map(|slot| self.load_slot(builder, *slot))
                     .collect();
                 let func_ref = self.http_refs[op];
+                let call = builder.ins().call(func_ref, &arg_vals);
+                builder.inst_results(call)[0]
+            }
+            IrExpr::SysCall { op, args, .. } => {
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|slot| self.load_slot(builder, *slot))
+                    .collect();
+                let func_ref = self.sys_refs[op];
                 let call = builder.ins().call(func_ref, &arg_vals);
                 builder.inst_results(call)[0]
             }
@@ -1033,6 +1045,9 @@ struct Needs {
     /// Any http_* builtin: the embedded C HTTP runtime is
     /// written out and linked with -lssl -lcrypto.
     http: bool,
+    /// Any usable-pack builtin: the embedded C sys runtime
+    /// is written out and linked in (libc only).
+    sys: bool,
 }
 
 fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
@@ -1068,6 +1083,11 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
         }
         IrExpr::HttpCall { .. } => {
             needs.http = true;
+            needs.malloc = true;
+            needs.release = true;
+        }
+        IrExpr::SysCall { .. } => {
+            needs.sys = true;
             needs.malloc = true;
             needs.release = true;
         }
@@ -1236,7 +1256,9 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
             | IrExpr::MapDel { map_slot, key_slot } => {
                 *max = (*max).max(map_slot + 1).max(key_slot + 1);
             }
-            IrExpr::JsonCall { args, .. } | IrExpr::HttpCall { args, .. } => {
+            IrExpr::JsonCall { args, .. }
+            | IrExpr::HttpCall { args, .. }
+            | IrExpr::SysCall { args, .. } => {
                 for slot in args {
                     *max = (*max).max(slot + 1);
                 }
@@ -1453,7 +1475,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let free_id = if needs.release || needs.map || needs.json {
+    let free_id = if needs.release || needs.map || needs.json || needs.sys {
         Some(declare_libc(&mut module, "free", &[pointer_ty], &[])?)
     } else {
         None
@@ -1720,6 +1742,16 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 "grass_http_post_json",
                 vec![pointer_ty, pointer_ty],
             ),
+            (
+                HttpOp::GetH,
+                "grass_http_get_h",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (
+                HttpOp::PostJsonH,
+                "grass_http_post_json_h",
+                vec![pointer_ty, pointer_ty, pointer_ty],
+            ),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);
@@ -1727,6 +1759,70 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         ids
     } else {
         HashMap::new()
+    };
+    // Usable-pack runtime helpers (v2.4): same embedded-C
+    // pattern, libc only, only for programs using them.
+    let sys_ids: HashMap<SysOp, cranelift_module::FuncId> = if needs.sys {
+        let mut ids = HashMap::new();
+        for (op, symbol, params) in [
+            (SysOp::Args, "grass_args", vec![]),
+            (SysOp::Env, "grass_env", vec![pointer_ty]),
+            (SysOp::ReadFile, "grass_read_file", vec![pointer_ty]),
+            (
+                SysOp::WriteFile,
+                "grass_write_file",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (SysOp::SleepMs, "grass_sleep_ms", vec![types::I64]),
+            (SysOp::Concat, "grass_concat", vec![pointer_ty, pointer_ty]),
+            (
+                SysOp::Contains,
+                "grass_contains",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (
+                SysOp::StartsWith,
+                "grass_starts_with",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (SysOp::Trim, "grass_trim", vec![pointer_ty]),
+            (SysOp::ToInt, "grass_to_int", vec![pointer_ty]),
+        ] {
+            let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
+            ids.insert(op, id);
+        }
+        ids
+    } else {
+        HashMap::new()
+    };
+    // Program arguments for args() (v2.4): the wrapper stores
+    // argc/argv here before grass.main runs; sys_runtime.c
+    // reads them. Only declared for sys programs.
+    let sys_argc_id = if needs.sys {
+        let data_id = module
+            .declare_data("grass_sys_argc", Linkage::Export, true, false)
+            .map_err(|e| format!("declare sys argc: {}", e))?;
+        let mut data_desc = DataDescription::new();
+        data_desc.define(vec![0u8; 8].into_boxed_slice());
+        module
+            .define_data(data_id, &data_desc)
+            .map_err(|e| format!("define sys argc: {}", e))?;
+        Some(data_id)
+    } else {
+        None
+    };
+    let sys_argv_id = if needs.sys {
+        let data_id = module
+            .declare_data("grass_sys_argv", Linkage::Export, true, false)
+            .map_err(|e| format!("declare sys argv: {}", e))?;
+        let mut data_desc = DataDescription::new();
+        data_desc.define(vec![0u8; 8].into_boxed_slice());
+        module
+            .define_data(data_id, &data_desc)
+            .map_err(|e| format!("define sys argv: {}", e))?;
+        Some(data_id)
+    } else {
+        None
     };
     // Head of the interned-key list, zero-initialized writable data.
     let intern_head_id = if needs.intern {
@@ -1781,6 +1877,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // Wrapper + pthread imports for the dedicated-stack main.
     let (main_wrapper_id, main_thread_id, pthread_ids) = if guarded {
         let mut wrapper_sig = Signature::new(call_conv);
+        wrapper_sig.params.push(AbiParam::new(types::I32));
+        wrapper_sig.params.push(AbiParam::new(pointer_ty));
         wrapper_sig.returns.push(AbiParam::new(types::I32));
         let wrapper_id = module
             .declare_function("main", Linkage::Export, &wrapper_sig)
@@ -2902,6 +3000,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                     .iter()
                     .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
                     .collect(),
+                sys_refs: sys_ids
+                    .iter()
+                    .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
+                    .collect(),
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),
@@ -3073,6 +3175,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
 
         let mut wrapper_sig = Signature::new(call_conv);
+        wrapper_sig.params.push(AbiParam::new(types::I32));
+        wrapper_sig.params.push(AbiParam::new(pointer_ty));
         wrapper_sig.returns.push(AbiParam::new(types::I32));
         ctx.func.signature = wrapper_sig;
         let mut func_ctx = FunctionBuilderContext::new();
@@ -3106,8 +3210,25 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 builder.func,
             );
             let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
             builder.seal_block(entry);
+            // args() (v2.4): record argc/argv for the sys
+            // runtime before anything runs grass.main.
+            if let (Some(argc_id), Some(argv_id)) = (sys_argc_id, sys_argv_id) {
+                let params = builder.block_params(entry).to_vec();
+                let argc64 = builder.ins().sextend(types::I64, params[0]);
+                let argc_local = module.declare_data_in_func(argc_id, builder.func);
+                let argc_ptr = builder.ins().symbol_value(pointer_ty, argc_local);
+                builder
+                    .ins()
+                    .store(MemFlagsData::new(), argc64, argc_ptr, 0);
+                let argv_local = module.declare_data_in_func(argv_id, builder.func);
+                let argv_ptr = builder.ins().symbol_value(pointer_ty, argv_local);
+                builder
+                    .ins()
+                    .store(MemFlagsData::new(), params[1], argv_ptr, 0);
+            }
             // pthread_attr_t is opaque; 256 bytes covers glibc
             // (56) and bionic with room to spare. align_shift 4
             // (16 bytes): pthread_attr_t/pthread_t require at
@@ -3363,6 +3484,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         std::fs::write(&runtime_path, include_str!("http_runtime.c"))
             .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
     }
+    if needs.sys {
+        // Embedded usable-pack runtime source (v2.4), same
+        // pattern; libc only, no new dependency.
+        let runtime_path = obj_path.with_extension("sys_runtime.c");
+        std::fs::write(&runtime_path, include_str!("sys_runtime.c"))
+            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
+    }
     let product = module.finish();
     let obj_bytes = product
         .emit()
@@ -3387,8 +3515,10 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not clone linker log handle: {}", e))?;
     let json_runtime = obj_path.with_extension("json_runtime.c");
     let http_runtime = obj_path.with_extension("http_runtime.c");
+    let sys_runtime = obj_path.with_extension("sys_runtime.c");
     let has_json_runtime = json_runtime.exists();
     let has_http_runtime = http_runtime.exists();
+    let has_sys_runtime = sys_runtime.exists();
     let mut cmd = Command::new(&cc);
     cmd.arg(obj_path);
     if has_json_runtime {
@@ -3396,6 +3526,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     }
     if has_http_runtime {
         cmd.arg(&http_runtime);
+    }
+    if has_sys_runtime {
+        cmd.arg(&sys_runtime);
     }
     cmd.arg("-o").arg(output);
     if has_http_runtime {
@@ -3422,6 +3555,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     if has_http_runtime {
                         let _ = std::fs::remove_file(&http_runtime);
                     }
+                    if has_sys_runtime {
+                        let _ = std::fs::remove_file(&sys_runtime);
+                    }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3436,6 +3572,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     }
     if has_http_runtime {
         let _ = std::fs::remove_file(&http_runtime);
+    }
+    if has_sys_runtime {
+        let _ = std::fs::remove_file(&sys_runtime);
     }
     if !status.success() {
         let hint = if has_http_runtime {
