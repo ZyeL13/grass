@@ -213,9 +213,15 @@ v2.4.0 gate GREEN (2026-12-21 screenshot: banner v2.4.0,
 Rust 238/0/0, Go 21, harness RSS 573/573, asserted 2/3);
 its audit passed with warnings (two file MEDIUMs + LOWs,
 fixed in v2.4.1 with the test-speed package; BUILD-REPORT
-§51). Phone v2.4.1 is NOT VERIFIED until `test.sh` runs
-green on the phone (264 tests + 573-program harness;
-expect banner v2.4.1, Rust 243, Go 21, harness 573/573;
+§51). Phone v2.4.1 gate RED (2026-12-21 screenshot: Rust
+242/243, fallback near-floor flake at 32 KiB under default
+threads=4 — probe started once, deep run died by signal).
+v3.0.0 declares the usable-pack surface stable (breaking
+changes only as a new major; honest limits unchanged) and
+makes that probe consistency-based. Phone v3.0.0 is NOT
+VERIFIED until `test.sh` runs green on the phone (265 tests
++ 573-program harness; expect banner v3.0.0, Rust 244, Go
+21, harness 573/573;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -993,4 +993,10 @@ WARNINGS, two file MEDIUMs + LOWs fixed in v2.4.1
 Proxy-Authorization stripping, TE parameter validation)
 plus the phone-measured test-speed package. No
 ownership-shape change. Detail: BUILD-REPORT §51.
-Phone v2.4.1 NOT VERIFIED.
+Phone v2.4.1 gate RED (2026-12-21: Rust 242/243, fallback
+near-floor probe flake at 32 KiB under default threads=4).
+v3.0.0: probe-consistency fix in the fallback test plus its
+unit test, and a stable-usable declaration over the v2.4.0
+surface (breaking changes only as a new major). No
+ownership-shape change. Detail: BUILD-REPORT §52.
+Phone v3.0.0 NOT VERIFIED.

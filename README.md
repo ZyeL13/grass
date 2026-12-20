@@ -35,9 +35,20 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v2.4.1**. Repo:
+Current version: **v3.0.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
+
+**v3.0.0 declares the current surface stable and usable.** The
+grammar and builtin set as of the usable pack (v2.4.0: args/env/
+file/sleep/string builtins, custom HTTP headers, on top of maps,
+JSON, and HTTP) are the stable surface: programs written against
+v3.0.0 keep compiling and meaning the same thing across the 3.x
+line, and any breaking change to grammar, builtin signatures, or
+semantics ships only as a new major version. Additions (new
+builtins, new syntax) may land in minor versions. The honest
+limits below are unchanged by this declaration — stable means
+the surface stops moving under you, not that the limits vanished.
 
 ## Why Grass exists
 
@@ -455,8 +466,12 @@ miscompile:
   depends on the platform (Bionic's is higher than glibc's) and
   environment size — the process may not start at all, which no
   in-program guard can report. That region is outside the claim;
-  the test suite probes it and reports OUT-OF-CLAIM in the quiet
-  gate summary instead of skipping silently.
+  the test suite probes it for consistency (5/5 trivial starts
+  before a near-floor size is asserted; a deep-run death there
+  re-probes and retries once, and only inconsistent probes are
+  reported OUT-OF-CLAIM in the quiet gate summary — reliable
+  probes with repeated death still fail the gate) instead of
+  skipping silently. 512 KiB is always asserted.
   `GRASS_NO_DEDICATED_STACK=1` forces the inline path.
 - Memory is reclaimed exactly when the last reference goes away,
   nested elements/values and map key copies included. The only
@@ -468,7 +483,7 @@ miscompile:
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
-- Not in v2.4.1: JSON constructors/mutation (JSON values come
+- Not in v3.0.0: JSON constructors/mutation (JSON values come
   from `json_parse`, HTTP, `read_file`/`write_file`, and
   `to_int`; there is no constructor or mutation API), package manager, modules, imports, shell exec/subprocess,
   HTTP methods beyond GET and POST-JSON, gzip bodies,
@@ -546,7 +561,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **264 automated tests** (243 Rust + 21 Go) plus a
+- **265 automated tests** (244 Rust + 21 Go) plus a
   **573-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
@@ -578,8 +593,14 @@ is bounded by the evidence:
   573/573 in 139.0s, OUT-OF-CLAIM at 32 KiB visible in quiet
   output, fallback asserted 2/3); its independent audit passed
   with warnings (two file MEDIUMs, fixed in v2.4.1).
-  **Phone v2.4.1 NOT VERIFIED** until `test.sh` runs green on
-  the phone (expect banner v2.4.1, Rust 243, Go 21, harness
+  Phone v2.4.1 gate went RED (2026-12-21 screenshot: Rust
+  242/243 — the fallback test's single trivial probe started
+  at 32 KiB but the deep run died by signal with no output
+  under the new default threads=4; near-floor nondeterminism,
+  one sample each side); v3.0.0 makes that probe
+  consistency-based (above) without weakening the claim.
+  **Phone v3.0.0 NOT VERIFIED** until `test.sh` runs green on
+  the phone (expect banner v3.0.0, Rust 244, Go 21, harness
   573/573 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
@@ -587,7 +608,10 @@ is bounded by the evidence:
   grammar additions as minor bumps, each gated on the previous
   surface passing independent audit. The usable pack (v2.4.0:
   args/env/file/sleep/string builtins, custom HTTP headers)
-  follows the same pattern.
+  follows the same pattern. v3.0.0 is a stability declaration
+  over that surface, not a semantics change: the only code
+  change from v2.4.1 is the fallback test's near-floor probe
+  consistency (plus its unit test).
 
 ## Grammar
 
@@ -694,7 +718,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-264 automated tests (243 Rust + 21 Go) plus the 573-program proof
+265 automated tests (244 Rust + 21 Go) plus the 573-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

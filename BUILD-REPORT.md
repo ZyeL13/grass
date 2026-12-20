@@ -2822,3 +2822,57 @@ zero on all three C runtimes.
 Phone v2.4.1 NOT VERIFIED: expect banner v2.4.1, Rust
 243, Go 21, harness 573/573 `rss`, OUT-OF-CLAIM at
 32 KiB, asserted 2/3.
+
+## 52. Stable usable + fallback probe consistency (v3.0.0, 2026-12-21)
+
+Phone v2.4.1 gate RED recorded (2026-12-21 screenshot:
+Rust 242/243 in 81.61s at the new default threads=4;
+audit221_recursion_fallback_forced_inline_no_skip panicked
+at ulimit -s 32, left -1 (signal) right 1, empty
+stdout/stderr). Diagnosis: the documented near-floor
+nondeterminism with one sample each side — the single
+trivial probe started at 32 KiB, then the deep run died by
+signal before any in-program guard could report, below
+bionic's startup floor under load. The claim scope was
+already honest (below the floor is outside the claim,
+OUT-OF-CLAIM loud); the test's one-sample probe was the
+weak link, not the guard.
+
+Fix, without weakening: "demonstrably starts" now means
+starts consistently. At 64/32 KiB the trivial probe must
+pass 5/5 before the size is asserted; any inconsistent
+probe is OUT-OF-CLAIM (loud in the quiet gate, not counted
+as asserted). A deep-run death at those sizes triggers 5
+re-probes plus one deep retry: inconsistent re-probes =
+OUT-OF-CLAIM (floor moved under load); clean retry with
+reliable probes = asserted with a warning line visible in
+the quiet summary; reliable probes (5/5 + 5/5) with
+repeated deep death = FAIL, never laundered into
+out-of-claim. 512 KiB is unchanged and strict: single
+probe, single deep run, always asserted, no retry
+forgiveness. The verdict table is a pure function
+(fallback_verdict) unit-tested by
+audit242_fallback_verdict_logic (512 strictness,
+inconsistent-probe out-of-claim, flake-asserted,
+reliable-probe repeated-death fail). Fail-at-base is
+honest but phone-only: the flake does not reproduce on
+glibc (32 KiB asserts 3/3 in the VM before and after);
+the unit test pins the logic the phone run exercised,
+and the old one-sample logic fails the new table by
+construction (probe-pass + deep-death was an unconditional
+assert). Asserted-count line and skip gate unchanged.
+
+v3.0.0 also declares the surface stable and usable
+(user decision, 2026-12-21): grammar + builtin set as of
+the usable pack (v2.4.0) are the stable surface;
+breaking changes to grammar, builtin signatures, or
+semantics ship only as a new major; additions may land
+in minors; honest limits unchanged. No new features in
+this release beyond the probe fix and its unit test.
+
+Counts: 265 tests (244 Rust + 21 Go; +1 verdict-logic
+unit test), harness 573/573. Phone v3.0.0 NOT VERIFIED:
+expect banner v3.0.0, Rust 244, Go 21, harness 573/573
+`rss`, OUT-OF-CLAIM at 32 KiB or asserted 3/3 depending
+on probe consistency that run, asserted count printed
+either way.

@@ -358,8 +358,19 @@ TE params, trim). Fix semua + paket speed terukur HP
 (default thread/jobs 4, harness LPT, big-frame 20k,
 sentinels shard x5). Detail: BUILD-REPORT §51.
 
-**Yang belum:** re-audit independen atas v2.4.1;
-verifikasi HP v2.4.1; optimasi elisi
+**v3.0.0 — stable usable:** HP v2.4.1 MERAH (2026-12-21:
+Rust 242/243, fallback near-floor flake 32 KiB di default
+threads=4). Fix probe consistency (5/5 trivial sebelum size
+near-floor di-assert; deep death re-probe + retry sekali;
+probe inkonsisten = OUT-OF-CLAIM loud tidak terhitung,
+probe reliable + death berulang = FAIL; 512 KiB selalu
+assert) + deklarasi permukaan usable-pack stabil: grammar
++ builtin v2.4.0 adalah permukaan stabil, breaking change
+hanya major baru, limit jujur tidak berubah. Tanpa fitur
+baru. Detail: BUILD-REPORT §52.
+
+**Yang belum:** re-audit independen atas v3.0.0;
+verifikasi HP v3.0.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

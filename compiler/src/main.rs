@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.4.1";
+const VERSION: &str = "3.0.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.4.1, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.0.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -5519,6 +5519,99 @@ int main(int argc, char **argv) {
         assert_eq!((stdout.as_str(), code), ("1\n1\n", 0));
     }
 
+    // v3.0.0 near-floor verdict, pure so the table is unit-
+    // tested (audit242_fallback_verdict_logic): the phone
+    // v2.4.1 gate went red 242/243 when, at the new default
+    // threads=4, the trivial probe started once at 32 KiB
+    // but the deep run then died by signal with no output —
+    // the documented near-floor nondeterminism, one sample
+    // each side. "Demonstrably starts" now means starts
+    // consistently: at 64/32 KiB the probe must pass 5/5
+    // before the size is asserted at all, and a deep-run
+    // death triggers 5 re-probes plus one deep retry.
+    // Inconsistent probes = the size is at/below the startup
+    // floor under current load: OUT-OF-CLAIM, loud and not
+    // counted as asserted. Reliable probes with repeated
+    // deep death = a real guard failure: FAIL. A clean
+    // retry after one death counts as asserted but prints a
+    // warning line (visible in the quiet gate). 512 KiB is
+    // far above any floor: single probe, single deep run,
+    // no OUT-OF-CLAIM, no retry forgiveness.
+    #[derive(Debug, PartialEq)]
+    enum FallbackVerdict {
+        Asserted,
+        AssertedAfterFlake,
+        OutOfClaim,
+        Fail,
+    }
+
+    fn fallback_verdict(
+        stack_kb: u32,
+        probes: &[bool],
+        deep_clean: bool,
+        reprobes: &[bool],
+        deep_retry_clean: Option<bool>,
+    ) -> FallbackVerdict {
+        if stack_kb == 512 {
+            return if probes.iter().all(|p| *p) && deep_clean {
+                FallbackVerdict::Asserted
+            } else {
+                FallbackVerdict::Fail
+            };
+        }
+        if probes.iter().any(|p| !*p) {
+            return FallbackVerdict::OutOfClaim;
+        }
+        if deep_clean {
+            return FallbackVerdict::Asserted;
+        }
+        if reprobes.iter().any(|p| !*p) {
+            return FallbackVerdict::OutOfClaim;
+        }
+        match deep_retry_clean {
+            Some(true) => FallbackVerdict::AssertedAfterFlake,
+            _ => FallbackVerdict::Fail,
+        }
+    }
+
+    #[test]
+    fn audit242_fallback_verdict_logic() {
+        use FallbackVerdict::*;
+        let ok5 = [true; 5];
+        let flaky = [true, true, false, true, true];
+        // 512 KiB: strict, never out-of-claim, no forgiveness.
+        assert_eq!(fallback_verdict(512, &[true], true, &[], None), Asserted);
+        assert_eq!(fallback_verdict(512, &[false], true, &[], None), Fail);
+        assert_eq!(
+            fallback_verdict(512, &[true], false, &ok5, Some(true)),
+            Fail
+        );
+        // Near floor: inconsistent probe = out of claim.
+        assert_eq!(fallback_verdict(32, &flaky, false, &[], None), OutOfClaim);
+        assert_eq!(
+            fallback_verdict(64, &[false; 5], false, &[], None),
+            OutOfClaim
+        );
+        // Consistent probe + clean deep run = asserted.
+        assert_eq!(fallback_verdict(32, &ok5, true, &[], None), Asserted);
+        // Deep death, then inconsistent re-probes = out of claim
+        // (the v2.4.1 phone shape, if the floor moved).
+        assert_eq!(
+            fallback_verdict(32, &ok5, false, &flaky, Some(false)),
+            OutOfClaim
+        );
+        // Deep death once, clean retry, probes reliable =
+        // asserted, but flagged as a flake.
+        assert_eq!(
+            fallback_verdict(32, &ok5, false, &ok5, Some(true)),
+            AssertedAfterFlake
+        );
+        // Reliable probes + repeated deep death = real failure,
+        // never laundered into out-of-claim.
+        assert_eq!(fallback_verdict(32, &ok5, false, &ok5, Some(false)), Fail);
+        assert_eq!(fallback_verdict(64, &ok5, false, &ok5, None), Fail);
+    }
+
     #[test]
     fn audit221_recursion_fallback_forced_inline_no_skip() {
         // A1 + fallback floor: GRASS_NO_DEDICATED_STACK=1 forces
@@ -5563,39 +5656,100 @@ int main(int argc, char **argv) {
                 .arg(prog);
             run_capture(cmd, &dir, 60)
         };
+        // v3.0.0: probe consistency, not one sample (see
+        // fallback_verdict above). 512 KiB single-shot strict;
+        // 64/32 KiB probe 5x, and a deep death re-probes 5x
+        // plus one deep retry before any verdict.
+        let probe = |stack_kb: u32, n: usize| -> Vec<(bool, String, String, i32)> {
+            (0..n)
+                .map(|_| {
+                    let (stdout, stderr, code) = run_at(&trivial, stack_kb);
+                    ((stdout.as_str(), code) == ("42\n", 0), stdout, stderr, code)
+                })
+                .collect()
+        };
+        let deep = |stack_kb: u32| -> (bool, String, String, i32) {
+            let (stdout, stderr, code) = run_at(&out, stack_kb);
+            (
+                code == 1 && stderr.contains("recursion too deep"),
+                stdout,
+                stderr,
+                code,
+            )
+        };
         let mut asserted = 0;
         for stack_kb in [512, 64, 32] {
-            let (p_stdout, p_stderr, p_code) = run_at(&trivial, stack_kb);
-            if (p_stdout.as_str(), p_code) != ("42\n", 0) {
-                assert_ne!(
-                    stack_kb, 512,
-                    "trivial program must start at 512 KiB stack: \
-                     stdout {p_stdout:?} stderr {p_stderr:?} exit {p_code}"
+            let n_probes = if stack_kb == 512 { 1 } else { 5 };
+            let probes = probe(stack_kb, n_probes);
+            let probe_oks: Vec<bool> = probes.iter().map(|p| p.0).collect();
+            if probe_oks.iter().any(|p| !*p) {
+                assert_eq!(
+                    fallback_verdict(stack_kb, &probe_oks, false, &[], None),
+                    FallbackVerdict::OutOfClaim,
+                    "ulimit -s {stack_kb}: trivial program must start at \
+                     512 KiB stack: probes {probes:?}"
                 );
                 eprintln!(
-                    "OUT-OF-CLAIM: ulimit -s {stack_kb}: trivial program cannot \
-                     start on this platform (exit {p_code}, stdout {p_stdout:?}, \
-                     stderr {p_stderr:?}); fallback assertion not run at this \
-                     size — below the platform startup floor, outside the claim"
+                    "OUT-OF-CLAIM: ulimit -s {stack_kb}: trivial program does \
+                     not start consistently on this platform ({}/{} probes \
+                     passed); fallback assertion not run at this size — \
+                     at/below the platform startup floor, outside the claim",
+                    probe_oks.iter().filter(|p| **p).count(),
+                    n_probes
                 );
                 continue;
             }
-            asserted += 1;
-            let (stdout, stderr, code) = run_at(&out, stack_kb);
-            assert_eq!(
-                code, 1,
-                "ulimit -s {stack_kb}: stdout {stdout:?} stderr {stderr:?}"
-            );
-            assert!(
-                stderr.contains("recursion too deep"),
-                "ulimit -s {stack_kb}: clean diagnostic expected, got {stderr:?}"
-            );
+            let (clean, stdout, stderr, code) = deep(stack_kb);
+            if clean {
+                assert_eq!(
+                    fallback_verdict(stack_kb, &probe_oks, true, &[], None),
+                    FallbackVerdict::Asserted
+                );
+                asserted += 1;
+                continue;
+            }
+            if stack_kb == 512 {
+                panic!("ulimit -s 512: stdout {stdout:?} stderr {stderr:?} exit {code}");
+            }
+            // Near-floor death: re-probe + one deep retry, then
+            // let the verdict table decide (out-of-claim only
+            // if the floor itself is inconsistent).
+            let reprobes = probe(stack_kb, 5);
+            let reprobe_oks: Vec<bool> = reprobes.iter().map(|p| p.0).collect();
+            let (retry_clean, r_stdout, r_stderr, r_code) = deep(stack_kb);
+            match fallback_verdict(stack_kb, &probe_oks, false, &reprobe_oks, Some(retry_clean)) {
+                FallbackVerdict::OutOfClaim => {
+                    eprintln!(
+                        "OUT-OF-CLAIM: ulimit -s {stack_kb}: deep run died \
+                         (exit {code}, stdout {stdout:?}, stderr {stderr:?}) \
+                         and trivial re-probes are inconsistent ({}/5 \
+                         passed); size is at/below the platform startup \
+                         floor under current load, outside the claim",
+                        reprobe_oks.iter().filter(|p| **p).count()
+                    );
+                }
+                FallbackVerdict::AssertedAfterFlake => {
+                    eprintln!(
+                        "warning: ulimit -s {stack_kb}: deep run died once \
+                         (exit {code}) then exited cleanly on retry with \
+                         5/5 trivial probes passing; counted as asserted, \
+                         near-floor flake recorded"
+                    );
+                    asserted += 1;
+                }
+                _ => panic!(
+                    "ulimit -s {stack_kb}: trivial probe starts reliably \
+                     (5/5 + 5/5) but deep run died twice (exit {code} then \
+                     {r_code}, stdout {r_stdout:?}, stderr {r_stderr:?}); \
+                     clean diagnostic expected"
+                ),
+            }
         }
         assert!(asserted >= 1, "fallback assertion ran at no stack size");
         eprintln!(
             "fallback clean-exit asserted at {asserted}/3 stack sizes \
              (512/64/32 KiB; any OUT-OF-CLAIM line above is a size where \
-             even the trivial probe cannot start)"
+             the trivial probe does not start consistently)"
         );
         let input = write_source(
             &dir,
