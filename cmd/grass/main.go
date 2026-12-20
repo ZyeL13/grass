@@ -14,11 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
 
-const version = "3.0.0"
+const version = "3.1.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -45,38 +46,51 @@ type decision struct {
 	Source string  `json:"source"`
 }
 
-func usage() string {
-	return `grass ` + version + ` — Grass toolchain
+// usage is the welcome/identity surface: wordmark frame, then
+// commands, then the grammar sketch. Lines stay short enough
+// for a 360px Termux screen. Plain when piped (theme disabled);
+// exit codes are the caller's, unchanged.
+func usage() string { return usageFor(theme{}) }
 
-Usage:
-  grass run <file.grass>            compile and run the program
-  grass build <file.grass> [-o out] compile to a native executable
-  grass check <file.grass>          check only, do not leave a binary behind
-  grass fmt [--check] <file.grass>   format a source file in place
-  grass version                      show versions of grass and grassc
+func usageFor(t theme) string {
+	return t.identity() + `
+` + t.sage("Usage:") + `
+  grass run <file.grass>
+      compile and run the program
+  grass build <file.grass> [-o out]
+      compile to a native executable
+  grass check <file.grass>
+      check only; leave no binary behind
+  grass fmt [--check] <file.grass>
+      format a source file in place
+  grass version
+      versions and environment
 
-Ownership is reference counting (v2.0.0): arrays and maps are shared, writes
-alias, and the last reference frees. --interactive / --strict and
-grass.policy are accepted for compatibility but inert — there is no
+Ownership is reference counting
+(v2.0.0): arrays and maps are shared,
+writes alias, and the last reference
+frees. --interactive / --strict and
+grass.policy are accepted for
+compatibility but inert: there is no
 ownership trade-off left to decide.
 
-Grammar sketch (full grammar in README):
-  fn square(x) => x * x     // a function: no types, body is one expression
+` + t.sage("Grammar sketch (full grammar in README):") + `
+  fn square(x) => x * x  # a function
   fn main() {
-      x := 40 + 2            // declare mutable (64-bit integer)
-      let y = 7              // declare immutable
-      print(square(x))       // call a function, print its result
+      x := 40 + 2       # mutable
+      let y = 7         # immutable
+      print(square(x))
       if x >= 42 {
           print("yes")
       } else {
           print("no")
       }
-      s := if x == 42 { "ok" } else { "meh" }  // if as a value
-      a := [5, 2, 8]         // an array (heap-allocated, bounds-checked)
-      print(a[0] + len(a))  // index and measure it
-      m := {"ana": 10}       // a map: string keys, one value type
-      m["budi"] = 7          // insert or update; has/del test/remove
-      while x > 0 { x = x - 1 }  // '=' assigns to a mutable variable
+      s := if x == 42 { "ok" } else { "meh" }
+      a := [5, 2, 8]    # array
+      print(a[0] + len(a))
+      m := {"ana": 10}  # map
+      m["budi"] = 7     # insert/update
+      while x > 0 { x = x - 1 }
   }
 `
 }
@@ -449,7 +463,7 @@ func cmdBuild(args []string) int {
 	if !compile(input, output, mode) {
 		return 1
 	}
-	fmt.Printf("Built %s\n", output)
+	fmt.Printf("%s %s\n", stdoutTheme().pass("Built"), output)
 	return 0
 }
 
@@ -471,7 +485,7 @@ func cmdCheck(args []string) int {
 	if !compile(input, filepath.Join(dir, "program"), mode) {
 		return 1
 	}
-	fmt.Printf("OK: %s compiles\n", input)
+	fmt.Printf("%s %s compiles\n", stdoutTheme().pass("OK:"), input)
 	return 0
 }
 
@@ -481,20 +495,29 @@ func cmdVersion(extra []string) int {
 	// everything were fine (audit I1). run/build/check already reject
 	// wrong arg counts; version was the only command that didn't.
 	if len(extra) > 0 {
-		fmt.Fprintf(os.Stderr, "grass: 'version' takes no arguments (got %q)\n\n%s", extra[0], usage())
+		fmt.Fprintf(os.Stderr, "grass: 'version' takes no arguments (got %q)\n\n%s", extra[0], usageFor(stderrTheme()))
 		return 2
 	}
-	fmt.Printf("grass %s\n", version)
-	if grassc, err := findGrassc(); err == nil {
-		out, err := exec.Command(grassc, "--version").Output()
-		if err == nil {
-			fmt.Printf("%s", out)
-			return 0
-		}
-		fmt.Printf("grassc: found at %s but --version failed: %v\n", grassc, err)
+	// Environment information (v3.1.0), after the two version
+	// lines: build-termux.sh parses those first lines by field,
+	// so they keep their exact plain shape (color only on tty,
+	// and its capture is a pipe, hence plain).
+	t := stdoutTheme()
+	fmt.Printf("%s %s\n", t.wordmark("grass"), version)
+	grassc, err := findGrassc()
+	if err != nil {
+		fmt.Println("grassc: not found (run `cargo build --release` in compiler/)")
+		fmt.Printf("%s  %s/%s\n", t.muted("platform"), runtime.GOOS, runtime.GOARCH)
 		return 0
 	}
-	fmt.Println("grassc: not found (run `cargo build --release` in compiler/)")
+	out, err := exec.Command(grassc, "--version").Output()
+	if err == nil {
+		fmt.Printf("%s", out)
+	} else {
+		fmt.Printf("grassc: found at %s but --version failed: %v\n", grassc, err)
+	}
+	fmt.Printf("%s  %s/%s\n", t.muted("platform"), runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("%s  %s\n", t.muted("compiler"), grassc)
 	return 0
 }
 
@@ -506,7 +529,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprint(os.Stderr, usage())
+		fmt.Fprint(os.Stderr, usageFor(stderrTheme()))
 		return 2
 	}
 	switch args[0] {
@@ -522,13 +545,13 @@ func run(args []string) int {
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":
 		if len(args) > 1 {
-			fmt.Fprintf(os.Stderr, "grass: '%s' takes no arguments (got %q)\n\n%s", args[0], args[1], usage())
+			fmt.Fprintf(os.Stderr, "grass: '%s' takes no arguments (got %q)\n\n%s", args[0], args[1], usageFor(stderrTheme()))
 			return 2
 		}
-		fmt.Print(usage())
+		fmt.Print(usageFor(stdoutTheme()))
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "grass: unknown command %q\n\n%s", args[0], usage())
+		fmt.Fprintf(os.Stderr, "grass: unknown command %q\n\n%s", args[0], usageFor(stderrTheme()))
 		return 2
 	}
 }

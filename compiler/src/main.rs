@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.0.0";
+const VERSION: &str = "3.1.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.0.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.1.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -37,22 +37,22 @@ fn usage() -> String {
          \x20 grassc --help\n\
          \n\
          grammar (untyped functions, let/mut, arrays, maps, push/for, block functions):\n\
-         \x20 fn square(x) => x * x     // a function: no types, body is one expression\n\
+         \x20 fn square(x) => x * x     # a function: no types, one expression\n\
          \x20 fn main() {{\n\
-         \x20     x := 40 + 2            // declare mutable (64-bit integer)\n\
-         \x20     let y = 7              // declare immutable\n\
-         \x20     print(square(x))       // call a function, print its result\n\
+         \x20     x := 40 + 2            # declare mutable (64-bit integer)\n\
+         \x20     let y = 7              # declare immutable\n\
+         \x20     print(square(x))       # call a function, print its result\n\
          \x20     if x >= 42 {{\n\
          \x20         print(\"yes\")\n\
          \x20     }} else {{\n\
          \x20         print(\"no\")\n\
          \x20     }}\n\
-         \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  // if as a value\n\
-         \x20     a := [5, 2, 8]         // an array on the heap; the compiler frees it\n\
-         \x20     print(a[0] + len(a))   // indexing is bounds-checked\n\
-         \x20     m := {{\"ana\": 10}}       // a map: string keys, one value type\n\
-         \x20     m[\"budi\"] = 7          // insert or update; has/del test/remove\n\
-         \x20     while x > 0 {{ x = x - 1 }}  // '=' assigns to a mutable variable\n\
+         \x20     s := if x == 42 {{ \"ok\" }} else {{ \"meh\" }}  # if as a value\n\
+         \x20     a := [5, 2, 8]         # an array; the compiler frees it\n\
+         \x20     print(a[0] + len(a))   # indexing is bounds-checked\n\
+         \x20     m := {{\"ana\": 10}}       # a map: string keys, one value type\n\
+         \x20     m[\"budi\"] = 7          # insert or update; has/del test/remove\n\
+         \x20     while x > 0 {{ x = x - 1 }}  # '=' assigns to a mutable variable\n\
          \x20 }}\n"
     )
 }

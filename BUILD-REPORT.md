@@ -2876,3 +2876,56 @@ expect banner v3.0.0, Rust 244, Go 21, harness 573/573
 `rss`, OUT-OF-CLAIM at 32 KiB or asserted 3/3 depending
 on probe consistency that run, asserted count printed
 either way.
+
+## 53. Terminal identity / CLI design system (v3.1.0, 2026-12-21)
+
+User decision (2026-12-21): Grass gets its own terminal
+identity, minimalist developer tool, calm/precise/
+trustworthy — not a prettier log. One shared visual
+language across the Go CLI (`cmd/grass/theme.go`),
+`scripts/build-termux.sh`, and `scripts/test.sh`: the
+`grass.` wordmark, a 36-cell plain rule, `[0x/04]` stage
+headers, and one palette — grass green `#8FCB91`, soft sage
+`#B6D9A5`, muted gray `#819887`, soft red `#E08A8A` for
+failure; deep forest `#111B16` is the brand background and
+is never forced on the user's terminal. No big ASCII art,
+no animation, no emoji.
+
+Per-command character: help/bare `grass` is the welcome
+(identity frame, commands, grammar sketch, lines fit a
+360px Termux screen; bare `grass` still exits 2 on stderr);
+`run` is minimal and program stdout/stderr are never
+decorated; `build`/`check` keep their one exact line
+(`Built <path>` / `OK: <file> compiles`); `version` keeps
+its two parseable first lines (`grass X` / `grassc X`,
+build-termux.sh parses them by field) and adds environment
+info after them (`platform`, `compiler` path); `test.sh`
+is the verification report with headers restyled in place
+(no added lines). `build-termux.sh` failure still names the
+stage and never prints ALL CHECKS PASSED (verified by a
+forced COMPILE failure).
+
+Hard constraints held: color only on a tty, `NO_COLOR`
+(presence, any value) and `TERM=dumb` disable it in the CLI
+and both scripts, and the scripts export
+`CARGO_TERM_COLOR=never` when color is off so cargo does
+not color against the user's setting. Piped/redirected
+output is plain text with identical meaning; diagnostics
+are never colored (golden messages exact); exit codes
+unchanged; auditor-parsed formats unchanged in meaning
+(test counts, OUT-OF-CLAIM, SKIP gate, harness summary —
+quiet test.sh is the same line count as before, heartbeats
+aside). Presentation only: no grammar, builtin, semantics,
+or diagnostic change. The usage grammar sketch now uses
+`#` comments (Grass comments), not `//`.
+
+Tests: +3 Go (color policy table incl. empty NO_COLOR and
+TERM=dumb; help/version plain shape under capture,
+NO_COLOR, and TERM=dumb with exact version lines; run
+output untouched by identity). Counts: 268 tests (244 Rust
++ 24 Go), harness 573/573 VA (test.sh green quiet) and
+forced RSS 573/573, leak-allowed 0; clippy `-D warnings`,
+vet, gofmt, fmt clean. The v3.0.0 re-audit was sent by the
+user on 2026-12-21; phone green was not explicitly stated
+and is not claimed. Phone v3.1.0 NOT VERIFIED: expect
+banner v3.1.0, Rust 244, Go 24, harness 573/573 `rss`.

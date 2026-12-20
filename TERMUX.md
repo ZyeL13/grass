@@ -55,14 +55,30 @@ What it does:
 3. Copies both binaries to `$PREFIX/bin` (`grass` and `grassc`).
 4. Runs `grass run examples/hello.grass`.
 
-Expected output (the last lines):
+Expected output (identity header, then the last lines):
 
 ```text
+grass.
+Native toolchain
+------------------------------------
+Growing something reliable.
+
+[01/04] COMPILE
+...
 Hello, Grass
 
 ------------------------------------
 RESULT: ALL CHECKS PASSED
+
+Grass v3.1.0 | Termux ARM64
+Toolchain ready.
 ```
+
+The terminal identity (v3.1.0) is shared by the CLI, this
+script, and `test.sh`: `grass.` wordmark, plain rule,
+`[0x/04]` stages, calm green/sage/muted palette. Color only
+on a tty; `NO_COLOR=1` or `TERM=dumb` turns it off, and
+piped output stays plain with identical meaning.
 
 ## 4. Use it
 
@@ -218,10 +234,13 @@ fixed in v2.4.1 with the test-speed package; BUILD-REPORT
 threads=4 — probe started once, deep run died by signal).
 v3.0.0 declares the usable-pack surface stable (breaking
 changes only as a new major; honest limits unchanged) and
-makes that probe consistency-based. Phone v3.0.0 is NOT
-VERIFIED until `test.sh` runs green on the phone (265 tests
-+ 573-program harness; expect banner v3.0.0, Rust 244, Go
-21, harness 573/573;
+makes that probe consistency-based. The v3.0.0 re-audit was
+sent by the user on 2026-12-21 (phone green not explicitly
+stated, not claimed). v3.1.0 adds the terminal identity
+(presentation only). Phone v3.1.0 is NOT VERIFIED until
+`test.sh` runs green on the phone (268 tests + 573-program
+harness; expect banner v3.1.0, Rust 244, Go 24, harness
+573/573;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

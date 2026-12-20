@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.0.0**. Repo:
+Current version: **v3.1.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -546,8 +546,24 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass run <file>` | Compile to a temp dir, run the binary, stream its output, exit with its exit code. No binary left behind. |
 | `grass build <file> [-o out]` | Compile to `out` (default: file name without `.grass`). Prints `Built <path>`. |
 | `grass check <file>` | Compile to a temp dir and discard it. Prints `OK: <file> compiles` or diagnostics. |
-| `grass version` | Versions of `grass` and of the `grassc` it found. |
+| `grass version` | Versions of `grass` and `grassc`, plus platform and compiler path. |
+| `grass --help` | Welcome/identity frame, commands, grammar sketch. |
 | `grass fmt [--check] <file>` | Conservative formatter (reindent by brace depth, trim, collapse blank lines); `--check` verifies without writing. |
+
+**Terminal identity (v3.1.0).** One visual language across the
+CLI, `build-termux.sh`, and `test.sh`: the `grass.` wordmark, a
+plain rule, `[0x/04]` stage headers, and a calm palette (grass
+green `#8FCB91`, soft sage `#B6D9A5`, muted gray `#819887`, soft
+red `#E08A8A`; deep forest `#111B16` is the brand background and
+is never forced on your terminal). Each command keeps its
+character: help is the welcome, `run` is minimal (program output
+is never decorated), `build`/`check` print one exact line,
+`version` shows environment, `test.sh` is the verification
+report. Color appears only on a tty and honors `NO_COLOR` and
+`TERM=dumb`; piped output is plain text with identical meaning,
+diagnostics are never colored, and lines fit a 360px Termux
+screen. Calm, precise, trustworthy — decoration is never
+information.
 
 `run` / `build` / `check` accept `--interactive` and `--strict`
 for compatibility; both are inert since v2.0.0 (one-line note), as
@@ -561,7 +577,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **265 automated tests** (244 Rust + 21 Go) plus a
+- **268 automated tests** (244 Rust + 24 Go) plus a
   **573-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
@@ -599,9 +615,11 @@ is bounded by the evidence:
   under the new default threads=4; near-floor nondeterminism,
   one sample each side); v3.0.0 makes that probe
   consistency-based (above) without weakening the claim.
-  **Phone v3.0.0 NOT VERIFIED** until `test.sh` runs green on
-  the phone (expect banner v3.0.0, Rust 244, Go 21, harness
-  573/573 `rss`).
+  The v3.0.0 re-audit was sent by the user on 2026-12-21
+  (phone green was not explicitly stated, so it is not
+  claimed here). **Phone v3.1.0 NOT VERIFIED** until
+  `test.sh` runs green on the phone (expect banner v3.1.0,
+  Rust 244, Go 24, harness 573/573 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -718,7 +736,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-265 automated tests (244 Rust + 21 Go) plus the 573-program proof
+268 automated tests (244 Rust + 24 Go) plus the 573-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

@@ -37,26 +37,66 @@ export CARGO_NET_OFFLINE=false
 
 BIN_DIR="${PREFIX:-$HOME/.local}/bin"
 
-echo "Grass Toolchain"
-echo "------------------------------------"
+# Grass terminal identity (v3.1.0), shared with the Go CLI
+# (cmd/grass/theme.go): wordmark, rule, palette (grass green
+# #8FCB91, sage #B6D9A5, muted #819887, soft red #E08A8A;
+# deep forest #111B16 is the brand background, never forced).
+# Color only on a tty; NO_COLOR (any value) and TERM=dumb
+# disable it, and cargo is told the same so its output does
+# not color against the user's setting. Piped output is
+# plain text with identical meaning; stage names and the
+# RESULT lines keep their exact wording.
+grass_color=0
+if [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != "dumb" ]; then
+    grass_color=1
+fi
+if [ "$grass_color" = 0 ]; then
+    export CARGO_TERM_COLOR=never
+fi
+C_GREEN="143;203;145"; C_SAGE="182;217;165"
+C_MUTED="129;152;135"; C_RED="224;138;138"
+# paint <rgb> <text> — decoration only, never information.
+paint() {
+    if [ "$grass_color" = 1 ]; then
+        printf '\033[38;2;%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+wordmark() {
+    if [ "$grass_color" = 1 ]; then
+        printf '\033[1;38;2;%sm%s\033[0m' "$C_GREEN" "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+printf '%s\n' "$(wordmark "grass.")"
+echo "Native toolchain"
+printf '%s\n' "$(paint "$C_MUTED" "------------------------------------")"
+echo "Growing something reliable."
 echo
 
 # status <label> <PASS|FAIL> — one aligned check line.
 status() {
-    printf '       %-30s %s\n' "$1" "$2"
+    if [ "$2" = "PASS" ]; then
+        printf '       %-30s %s\n' "$1" "$(paint "$C_GREEN" "$2")"
+    else
+        printf '       %-30s %s\n' "$1" "$(paint "$C_RED" "$2")"
+    fi
 }
 
 # fail <stage> <label> <message> — report and exit non-zero.
 fail() {
     status "$2" "FAIL"
     echo
-    echo "------------------------------------"
-    echo "RESULT: FAILED at $1"
+    printf '%s\n' "$(paint "$C_MUTED" "------------------------------------")"
+    printf '%s\n' "$(paint "$C_RED" "RESULT: FAILED at $1")"
     echo "$3"
     exit 1
 }
 
-echo "[01/04] COMPILE"
+printf '%s\n' "$(paint "$C_SAGE" "[01/04] COMPILE")"
 if cargo build --release --manifest-path compiler/Cargo.toml; then
     status "grassc (Rust / Release) ........" "PASS"
 else
@@ -65,7 +105,7 @@ else
 fi
 echo
 
-echo "[02/04] BUILD"
+printf '%s\n' "$(paint "$C_SAGE" "[02/04] BUILD")"
 if (cd cmd/grass && go build -o grass .); then
     status "grass (Go CLI) ................." "PASS"
 else
@@ -74,7 +114,7 @@ else
 fi
 echo
 
-echo "[03/04] INSTALL"
+printf '%s\n' "$(paint "$C_SAGE" "[03/04] INSTALL")"
 mkdir -p "$BIN_DIR" || fail "INSTALL" "Termux binaries ................" \
     "Could not create $BIN_DIR."
 # Locate the built grassc: plain release, CARGO_TARGET_DIR, or a
@@ -130,7 +170,7 @@ else
 fi
 echo
 
-echo "[04/04] VERIFY"
+printf '%s\n' "$(paint "$C_SAGE" "[04/04] VERIFY")"
 version_out="$(env -u GRASS_GRASSC "$BIN_DIR/grass" version)" || \
     fail "VERIFY" "Version consistency ..........." \
     "'grass version' failed to run."
@@ -161,8 +201,8 @@ case "$arch" in
 esac
 
 echo
-echo "------------------------------------"
-echo "RESULT: ALL CHECKS PASSED"
+printf '%s\n' "$(paint "$C_MUTED" "------------------------------------")"
+printf '%s\n' "$(paint "$C_GREEN" "RESULT: ALL CHECKS PASSED")"
 echo
 echo "Grass v$grass_version | $arch_label"
 echo "Toolchain ready."

@@ -369,8 +369,18 @@ assert) + deklarasi permukaan usable-pack stabil: grammar
 hanya major baru, limit jujur tidak berubah. Tanpa fitur
 baru. Detail: BUILD-REPORT §52.
 
-**Yang belum:** re-audit independen atas v3.0.0;
-verifikasi HP v3.0.0; optimasi elisi
+**v3.1.0 — terminal identity:** satu bahasa visual (wordmark
+`grass.`, rule, `[0x/04]` stage, palette calm green/sage/
+muted/soft-red) di CLI + build-termux.sh + test.sh; warna
+hanya tty, `NO_COLOR`/`TERM=dumb` dihormati, output pipe
+plain identik makna, diagnostic dan output program tidak
+pernah didekorasi, exit code tidak berubah. Presentasi
+saja, tanpa perubahan grammar/builtin/semantik. Audit
+v3.0.0 dikirim user 2026-12-21 (HP hijau tidak dinyatakan
+eksplisit, tidak diklaim). Detail: BUILD-REPORT §53.
+
+**Yang belum:** hasil re-audit v3.0.0;
+verifikasi HP v3.1.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

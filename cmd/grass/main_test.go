@@ -551,13 +551,113 @@ func TestStrictFlagInertUnderRC(t *testing.T) {
 	}
 }
 
-// TestVersionIs240 — current release version.
-func TestVersionIs240(t *testing.T) {
+// TestVersionIs310 — current release version.
+func TestVersionIs310(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.0.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.0.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.1.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.1.0", code, stdout)
+	}
+}
+
+// TestColorPolicy — v3.1.0 design system: color only on a
+// tty, NO_COLOR (any value, even empty) and TERM=dumb win.
+func TestColorPolicy(t *testing.T) {
+	env := func(pairs map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := pairs[k]; return v, ok }
+	}
+	cases := []struct {
+		tty  bool
+		env  map[string]string
+		want bool
+	}{
+		{true, nil, true},
+		{true, map[string]string{"TERM": "xterm-256color"}, true},
+		{false, nil, false},
+		{false, map[string]string{"TERM": "xterm-256color"}, false},
+		{true, map[string]string{"NO_COLOR": "1"}, false},
+		{true, map[string]string{"NO_COLOR": ""}, false},
+		{true, map[string]string{"TERM": "dumb"}, false},
+	}
+	for i, c := range cases {
+		if got := colorEnabled(c.tty, env(c.env)); got != c.want {
+			t.Errorf("case %d: colorEnabled(%v, %v) = %v, want %v",
+				i, c.tty, c.env, got, c.want)
+		}
+	}
+	// Disabled theme is byte-identical plain text.
+	if got := (theme{}).wordmark("grass."); got != "grass." {
+		t.Errorf("plain wordmark = %q", got)
+	}
+	if strings.Contains(usage(), "\x1b") {
+		t.Errorf("plain usage carries escapes:\n%q", usage())
+	}
+	// Identity lines fit a 360px Termux screen (~44 cells).
+	for _, line := range strings.Split(usage(), "\n") {
+		if len(line) > 48 {
+			t.Errorf("usage line too wide (%d): %q", len(line), line)
+		}
+	}
+}
+
+// TestHelpAndVersionPlainShape — v3.1.0: captured (non-tty)
+// help/version are plain, no escapes under NO_COLOR or
+// TERM=dumb either; version keeps its parseable first lines
+// and adds environment info after them.
+func TestHelpAndVersionPlainShape(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	grassc := findGrasscForTest(t)
+	for _, extra := range [][]string{
+		{"GRASS_GRASSC=" + grassc},
+		{"GRASS_GRASSC=" + grassc, "NO_COLOR=1"},
+		{"GRASS_GRASSC=" + grassc, "TERM=dumb"},
+	} {
+		code, stdout, _ := runGrass(t, bin, extra, "--help")
+		if code != 0 || strings.Contains(stdout, "\x1b") {
+			t.Fatalf("help code=%d escapes=%v:\n%q", code,
+				strings.Contains(stdout, "\x1b"), stdout)
+		}
+		for _, want := range []string{
+			"grass.\n", "Native toolchain v3.1.0\n", rule + "\n",
+			"Memory safe. Developer sane.\n", "Touch grass.\n",
+			"grass run <file.grass>", "grass version",
+		} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("help missing %q:\n%s", want, stdout)
+			}
+		}
+		code, stdout, _ = runGrass(t, bin, extra, "version")
+		if code != 0 || strings.Contains(stdout, "\x1b") {
+			t.Fatalf("version code=%d:\n%q", code, stdout)
+		}
+		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+		if len(lines) != 4 || lines[0] != "grass 3.1.0" ||
+			lines[1] != "grassc 3.1.0" ||
+			!strings.HasPrefix(lines[2], "platform  ") ||
+			lines[3] != "compiler  "+grassc {
+			t.Fatalf("version shape changed:\n%q", stdout)
+		}
+	}
+	// No command: same welcome, stderr, exit 2 (unchanged).
+	code, stdout, stderr := runGrass(t, bin, nil)
+	if code != 2 || stdout != "" || !strings.HasPrefix(stderr, "grass.\n") {
+		t.Fatalf("bare grass code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+// TestRunOutputUntouchedByIdentity — v3.1.0: identity never
+// pollutes program output; run stays minimal and exact.
+func TestRunOutputUntouchedByIdentity(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	grassc := findGrasscForTest(t)
+	hello := writeFile(t, dir, "hello.grass", helloSource)
+	code, stdout, stderr := runGrass(t, bin,
+		[]string{"GRASS_GRASSC=" + grassc, "NO_COLOR=1"}, "run", hello)
+	if code != 0 || stdout != "Hello, Grass\n" || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 

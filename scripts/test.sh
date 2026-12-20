@@ -77,6 +77,31 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# Grass terminal identity (v3.1.0), shared with the Go CLI
+# (cmd/grass/theme.go) and build-termux.sh: [0x/04] stage
+# headers in sage, palette grass green #8FCB91 / sage
+# #B6D9A5 / muted #819887 / soft red #E08A8A. Color only on
+# a tty; NO_COLOR (any value) and TERM=dumb disable it, and
+# cargo is told the same. Quiet output gains no lines: the
+# headers restyle in place, counts / OUT-OF-CLAIM / SKIP
+# gate / harness summary are byte-identical plain text.
+grass_color=0
+if [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != "dumb" ]; then
+    grass_color=1
+fi
+if [ "$grass_color" = 0 ]; then
+    CARGO_TERM_COLOR=never; export CARGO_TERM_COLOR
+fi
+C_GREEN="143;203;145"; C_SAGE="182;217;165"
+# paint <rgb> <text> — decoration only, never information.
+paint() {
+    if [ "$grass_color" = 1 ]; then
+        printf '\033[38;2;%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+
 verbose="${GRASS_TEST_VERBOSE:-}"
 for arg in "$@"; do
     case "$arg" in
@@ -232,7 +257,7 @@ run_stage() {
     stage_pid=""
 }
 
-echo "== Rust tests (grassc) =="
+printf '%s\n' "$(paint "$C_SAGE" "[01/04] Rust tests (grassc)")"
 # Always captured, quiet and verbose alike (audit221), so the
 # ignored/SKIP gates below cannot diverge by mode; verbose
 # prints the full capture at stage end (heartbeat covers the
@@ -280,7 +305,7 @@ else
     grep -E '^(warning|test result:|OUT-OF-CLAIM|fallback clean-exit asserted)' "$tmp_out" || true
 fi
 
-echo "== Building release grassc (the Go tests exercise it) =="
+printf '%s\n' "$(paint "$C_SAGE" "[02/04] Release grassc for Go tests")"
 if [ -n "$verbose" ]; then
     run_stage "release build" verbose env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo build --release --manifest-path compiler/Cargo.toml
@@ -299,7 +324,7 @@ else
     grep -E '^warning' "$tmp_out" || true
 fi
 
-echo "== Go tests (grass CLI) =="
+printf '%s\n' "$(paint "$C_SAGE" "[03/04] Go tests (grass CLI)")"
 # Point the Go tests at the grassc just built, wherever cargo put
 # it (CARGO_TARGET_DIR redirect used to make them skip silently).
 # A relative CARGO_TARGET_DIR is absolutised (SA7-7); a user-set
@@ -348,7 +373,7 @@ else
     echo "ok  grass  ($go_passed passed)"
 fi
 
-echo "== Proof harness (oracle + enumeration + corpus + leak) =="
+printf '%s\n' "$(paint "$C_SAGE" "[04/04] Proof harness (oracle, corpus, leak)")"
 # Acceptance gate: 573 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
@@ -375,4 +400,4 @@ else
     fi
 fi
 
-echo "== All tests passed =="
+printf '%s\n' "$(paint "$C_GREEN" "== All tests passed ==")"
