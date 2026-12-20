@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.3.0";
+const VERSION: &str = "2.3.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.3.0, maps + JSON + HTTP + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.3.1, maps + JSON + HTTP + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -4667,9 +4667,19 @@ int main(int argc, char **argv) {
     fn http_repeated_fetch_does_not_leak() {
         // 1000 fetches of a 64 KiB body, each result dropped
         // by reassignment: a leaked body per fetch would grow
-        // RSS by ~64 MB, far over the capped allowance. The
-        // body string is owned by the JSON tree (not
-        // interned), so dropping the tree frees it.
+        // RSS by ~64 MB. The body string is owned by the JSON
+        // tree (not interned), so dropping the tree frees it.
+        // Cap 32768 KB (allowance 16384 KB in RSS mode): the
+        // RSS baseline is sampled at exec, before OpenSSL is
+        // touched, so one-time TLS init + CA store + allocator
+        // arenas count as "growth" — a bounded plateau, not a
+        // leak. Measured: phone (bionic) growth 9620 KB at
+        // v2.3.0 (gate red against the old 8192 KB allowance,
+        // BUILD-REPORT §47); Linux ctx probe flat from fetch
+        // 100 to 1000 (8312 -> 8316 KB) and exactly flat to
+        // 5000 with the shared context. The 16 MB allowance
+        // covers the plateau with margin and is still 4x
+        // under the 64 MB leak signal.
         let dir = test_dir("http-leak-fixture");
         std::fs::write(dir.join("ca.pem"), HTTP_TEST_CA).expect("write ca");
         std::fs::write(dir.join("server.pem"), HTTP_TEST_CERT).expect("write cert");
@@ -4723,7 +4733,7 @@ int main(int argc, char **argv) {
              i = i + 1\n }}\n \
              print(s + json_as_int(json_get(r, \"status\")))\n}}\n"
         );
-        let (stdout, code) = compile_and_run_capped("http-leak", &src, 16384);
+        let (stdout, code) = compile_and_run_capped("http-leak", &src, 32768);
         std::env::remove_var("SSL_CERT_FILE");
         let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

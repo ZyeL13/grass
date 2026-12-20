@@ -46,6 +46,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -511,8 +512,13 @@ static int connect_host(const char *host, int port, int64_t deadline,
     return fd;
 }
 
-/* Build the TLS context once per http_* call. Verification is
- * always on; there is no Grass-visible way to disable it. */
+/* Build the TLS context. Verification is always on; there is
+ * no Grass-visible way to disable it. The context is built
+ * ONCE per process (shared_ctx below), not per http_* call:
+ * building it parses the whole CA bundle, and doing that per
+ * fetch cost ~70ms and arena growth per call on the phone
+ * (v2.3.0 gate red, BUILD-REPORT §47). The CA bundle is
+ * therefore read once, at the first fetch. */
 static SSL_CTX *make_ctx(char **err) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
@@ -521,6 +527,10 @@ static SSL_CTX *make_ctx(char **err) {
     }
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    /* The context now lives for the process; bound its
+     * session cache (default 10240 entries) so a fetch loop
+     * over many hosts cannot grow it without limit. */
+    SSL_CTX_sess_set_cache_size(ctx, 32);
     int loaded = SSL_CTX_set_default_verify_paths(ctx);
     /* Termux keeps the bundle under $PREFIX/etc/tls; the
      * packaged OpenSSL usually finds it by default, but check
@@ -556,6 +566,25 @@ static SSL_CTX *make_ctx(char **err) {
         return NULL;
     }
     return ctx;
+}
+
+static SSL_CTX *shared_ctx_value;
+static char *shared_ctx_err;
+static pthread_once_t shared_ctx_once = PTHREAD_ONCE_INIT;
+
+static void init_shared_ctx(void) {
+    shared_ctx_value = make_ctx(&shared_ctx_err);
+}
+
+/* Process-lifetime context (never freed; the OS reclaims it
+ * at exit, like the intern table). On failure *err is a
+ * malloc'd copy of the setup error. */
+static SSL_CTX *shared_ctx(char **err) {
+    pthread_once(&shared_ctx_once, init_shared_ctx);
+    if (!shared_ctx_value)
+        *err = xstrdup(shared_ctx_err ? shared_ctx_err
+                                      : "tls setup failed");
+    return shared_ctx_value;
 }
 
 /* ---- buffered TLS reader ---- */
@@ -994,7 +1023,7 @@ static word *http_request(const char *url_text, const char *method,
         free(err);
         return node;
     }
-    SSL_CTX *ctx = make_ctx(&err);
+    SSL_CTX *ctx = shared_ctx(&err);
     if (!ctx) {
         free_url(u);
         word *node = result_error(err);
@@ -1070,7 +1099,7 @@ static word *http_request(const char *url_text, const char *method,
         u = next;
     }
     free_url(u);
-    SSL_CTX_free(ctx);
+    /* ctx is the shared process-lifetime context: not freed. */
     return result;
 }
 

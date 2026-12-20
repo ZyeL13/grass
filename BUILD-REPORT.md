@@ -2525,3 +2525,43 @@ Counts: 252 tests (231 Rust + 21 Go), harness
 openssl ca-certificates first, then expect banner
 v2.3.0, Rust 231, Go 21, harness 569/569 `rss`,
 OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3.
+
+## 47. Phone v2.3.0 gate red — shared TLS context (v2.3.1, 2026-12-20)
+
+Phone screenshot 2026-12-20 16:44 WIB: 230/231 Rust,
+sole failure http_repeated_fetch_does_not_leak — RSS grew
+9620 KB (min 836 KB, peak 10456 KB, 30591 samples),
+allowance 8192 KB (cap 16384 KB).
+
+Diagnosis, by measurement, not assumption. The RSS
+runner's baseline is the minimum sample, taken at exec
+before OpenSSL is touched, so one-time TLS init + CA
+store + allocator arenas count as growth. A C probe
+replicating make_ctx with a full CA bundle under
+$PREFIX/etc/tls/cert.pem (the phone shape; Linux tests
+set SSL_CERT_FILE to a one-cert test CA and have no
+PREFIX, which is why Linux passed): per-fetch context
+RSS 3116 KB at start, 8216 after 1, 8312 after 100,
+8316 after 1000 — a bounded plateau, flat, not an
+unbounded leak. But rebuilding the context per fetch
+re-parses the whole CA bundle every call: 200 fetches
+14.0s per-fetch vs 5000 in 0.25s shared. Phone-shape
+leak test locally (PREFIX=bundle fixture, forced RSS):
+base code did not finish in 35s; fixed code 2.67s.
+
+Fix: one SSL_CTX per process (pthread_once; CA bundle
+read once at first fetch; context never freed, like the
+intern table; session cache bounded to 32 entries since
+the context now lives for the process). Per-connection
+SSL objects still freed per fetch; bodies still owned by
+their JSON trees. Leak-test cap 16384 -> 32768 KB:
+allowance 16 MB covers the measured 9.6 MB phone plateau
+with margin and stays 4x under the 64 MB signal a
+per-fetch body leak would produce (1000 x 64 KiB). This
+is a stated bound, not a blind bump: the plateau is
+measured flat, and an unbounded leak still fails.
+
+Counts unchanged: 252 tests (231 Rust + 21 Go), harness
+569/569. Phone v2.3.1 NOT VERIFIED: expect banner
+v2.3.1, Rust 231, Go 21, harness 569/569 `rss`,
+OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3.

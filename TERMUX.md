@@ -192,9 +192,13 @@ https only, system OpenSSL): first run
 `pkg install openssl ca-certificates` on the phone —
 the HTTP tests compile a loopback TLS server and link
 `-lssl -lcrypto`, and verification uses the
-ca-certificates bundle. Phone v2.3.0 is NOT VERIFIED
+ca-certificates bundle. Phone v2.3.0 gate was RED
+(230/231: http leak test RSS growth 9620 KB vs 8192 KB
+allowance — bounded TLS-init plateau + per-fetch CA
+reparse, fixed in v2.3.1 by a shared per-process TLS
+context; BUILD-REPORT §47). Phone v2.3.1 is NOT VERIFIED
 until `test.sh` runs green on the phone
-(252 tests + 569-program harness; expect banner v2.3.0,
+(252 tests + 569-program harness; expect banner v2.3.1,
 Rust 231, Go 21, harness
 569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

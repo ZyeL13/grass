@@ -1,4 +1,4 @@
-# Grass v2.3.0 — Memory safe. Developer sane. Touch grass.
+# Grass v2.3.1 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -189,7 +189,10 @@ above). Implementation, stated plainly: a small embedded C
 runtime (`compiler/src/http_runtime.c`) compiled by the same
 system `cc` link step, only for programs that use `http_*`,
 linking the **system OpenSSL** (`-lssl -lcrypto`; Termux:
-`pkg install openssl ca-certificates`). Non-HTTP programs
+`pkg install openssl ca-certificates`). The TLS context and
+CA bundle are built **once per process** (first fetch), not
+per call — v2.3.0 rebuilt them per fetch, which the phone
+gate caught (BUILD-REPORT §47). Non-HTTP programs
 have no new dependency. HTTP is read-only by nature here;
 anything that signs or sends a transaction stays behind the
 caller's preview + explicit yes. See `examples/http.grass`.
@@ -374,9 +377,16 @@ type containing another variable, and assigns the cached
 chain to it) and adds HTTP (above), the first external
 input surface, gated on that audit pass by the owner's
 choice of system OpenSSL over vendored TLS. Phone
-v2.3.0 NOT VERIFIED until test.sh runs green on the
-phone (needs `pkg install openssl ca-certificates`).
-Detail: BUILD-REPORT §40-46).
+v2.3.0 gate RED (2026-12-20 screenshot: 230/231,
+http_repeated_fetch_does_not_leak RSS growth 9620 KB vs
+8192 KB allowance — a bounded OpenSSL-init/CA-store
+plateau counted from the pre-TLS exec baseline, plus a
+per-fetch CA-bundle reparse; not an unbounded leak).
+v2.3.1 shares one TLS context per process and sizes the
+leak-test cap to the measured plateau (16 MB allowance,
+still 4x under the 64 MB leak signal). Phone v2.3.1 NOT
+VERIFIED until test.sh runs green on the phone.
+Detail: BUILD-REPORT §40-47).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by

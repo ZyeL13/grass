@@ -943,4 +943,24 @@ frees each body with its tree; only explicit
 json_as_string extraction interns, bounded by distinct
 strings). No new shape, no cycles (runtime-built tree,
 no mutation API), invariant untouched. Detail:
-BUILD-REPORT §46. Phone v2.3.0 + re-audit pending.
+BUILD-REPORT §46. Phone v2.3.0 gate RED (see §18).
+
+## 18. Shared TLS context (v2.3.1, 2026-12-20)
+
+Phone v2.3.0 gate RED: http_repeated_fetch_does_not_leak
+RSS growth 9620 KB vs 8192 KB allowance (230/231). Root
+cause is not the ownership invariant: the RSS baseline is
+sampled at exec, before OpenSSL loads, so one-time TLS
+init + CA store + allocator arenas register as growth — a
+bounded plateau (Linux probe: flat 8312 -> 8316 KB from
+fetch 100 to 1000 with a per-fetch context; exactly flat
+to 5000 shared). The real defect was rebuilding the
+SSL_CTX per fetch, re-parsing the whole CA bundle every
+call (~70ms/fetch; phone-shape test >35s at base vs 2.7s
+fixed). v2.3.1 builds one context per process
+(pthread_once, never freed like the intern table, session
+cache bounded to 32); per-connection SSL objects are
+still freed per fetch, bodies still freed with their
+trees. Leak-test cap resized to the measured plateau
+(32768 KB cap / 16 MB allowance vs 64 MB leak signal).
+Detail: BUILD-REPORT §47. Phone v2.3.1 + re-audit pending.

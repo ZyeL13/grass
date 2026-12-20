@@ -315,8 +315,17 @@ JSON {status,body}/{error}, bound 30 dtk/4 MiB/5 redirect,
 body owned tidak di-intern, verifikasi sertifikat tidak
 bisa dimatikan. Detail: BUILD-REPORT §46.
 
-**Yang belum:** re-audit independen atas v2.3.0; verifikasi HP
-v2.3.0 (butuh pkg install openssl ca-certificates); optimasi elisi
+**v2.3.1 — fix gate HP v2.3.0:** gate merah 230/231
+(http leak test RSS +9620 KB vs allowance 8192 KB).
+Diagnosis: plateau bounded init OpenSSL/CA store dari
+baseline pre-TLS + reparse bundle CA per fetch; bukan
+leak unbounded (probe Linux flat fetch 100->1000).
+Fix: satu SSL_CTX per proses (CA parse sekali, session
+cache dibound 32), cap test leak 32768 KB (allowance
+16 MB, sinyal leak 64 MB). Detail: BUILD-REPORT §47.
+
+**Yang belum:** re-audit independen atas v2.3.1; verifikasi HP
+v2.3.1 (butuh pkg install openssl ca-certificates); optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; header HTTP custom/auth.
 
