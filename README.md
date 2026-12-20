@@ -1,4 +1,4 @@
-# Grass v2.3.1 — Memory safe. Developer sane. Touch grass.
+# Grass v2.3.2 — Memory safe. Developer sane. Touch grass.
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -169,15 +169,31 @@ only**: plain `http://` is an error value, and an https->http
 redirect downgrade is refused. Certificate verification is
 always on (system CA bundle, hostname checked, SNI sent, TLS
 1.2 minimum) and **cannot be disabled from Grass** — there is
-no insecure flag and no custom-header API in v1
+no insecure flag and no custom-header API in v1. Trust
+anchors come from OpenSSL's default verify paths, which
+honor the process environment (`SSL_CERT_FILE` /
+`SSL_CERT_DIR` and OpenSSL config generally), unioned with
+`$PREFIX/etc/tls/cert.pem` when `PREFIX` is set (Termux):
+the environment can add or redirect anchors — the standard
+OpenSSL surface — but cannot disable verification, Grass
+code cannot set environment variables, and empty/garbage
+anchor sources fail closed
 (`http_post_json` sends `Content-Type: application/json`).
 Hard bounds: **30s total deadline** across DNS/connect/TLS and
 all redirects (DNS itself is bounded by the resolver's own
 timeouts; the deadline is checked after it), **4 MiB response
-body cap**, 64 KiB header cap, **at most 5 redirects**
+body cap**, 64 KiB header cap (status line, interim 1xx
+blocks, headers, and trailers counted together), **at most
+5 redirects**
 (301/302/303 turn a POST into a GET; 307/308 preserve method
 and body; relative `Location` is resolved). Chunked and
-Content-Length bodies are supported; a non-identity
+Content-Length bodies are supported, with strict response
+parsing (HTTP/1.0 or 1.1 status line; one numeric
+Content-Length, differing duplicates rejected;
+Transfer-Encoding only as the single token `chunked`;
+chunk sizes hex with optional extensions, no trailing
+junk; scheme case-insensitive, non-https redirect schemes
+rejected, never fetched as a relative path); a non-identity
 `Content-Encoding` (we never ask for gzip) is an error value.
 The body must be valid UTF-8 text without NUL bytes — the
 JSON string invariant — so binary bodies are an error value
@@ -254,10 +270,10 @@ only ownership semantics (sharing everywhere, use-after-move errors
 gone, dialog inert) — hence the major bump. v2.1.0 is the first
 grammar change since the freeze (maps), hence the minor bump;
 v2.2.0 adds the JSON value type the same way. What
-exists is tested (252 automated tests + the 569-program proof
+exists is tested (253 automated tests + the 569-program proof
 harness). `examples/sieve.grass` is a whole program in the
-language. Future candidates: package manager, LSP, LLVM backend,
-HTTP arc — parked behind the independent audit of v2.2.0
+language. Future candidates: package manager, LSP, LLVM backend
+(the HTTP arc shipped in v2.3.0, below)
 (the v2.1 audit rejected RC as shipped in v2.1.1 on
 F1/RC-1/F2/RC-3; v2.1.2 fixed those and its re-audit passed
 with warnings — compile-time polynomial on statement-chained
@@ -384,9 +400,23 @@ plateau counted from the pre-TLS exec baseline, plus a
 per-fetch CA-bundle reparse; not an unbounded leak).
 v2.3.1 shares one TLS context per process and sizes the
 leak-test cap to the measured plateau (16 MB allowance,
-still 4x under the 64 MB leak signal). Phone v2.3.1 NOT
-VERIFIED until test.sh runs green on the phone.
-Detail: BUILD-REPORT §40-47).
+still 4x under the 64 MB leak signal). Phone v2.3.1 gate
+GREEN (2026-12-20 screenshot 17:15 WIB: banner v2.3.1,
+Rust 231/0/0, Go 21, harness RSS 569/569, OUT-OF-CLAIM at
+32 KiB, fallback asserted 2/3) and its re-audit — the
+first HTTP-surface audit — passed with warnings, no HIGH
+or MEDIUM: seven LOWs (env trust-anchor surface wider
+than claimed, VA-mode leak detection floor 20-24 MB on
+Linux, uppercase-scheme redirect fetched as a relative
+path, header cap excluding status line/trailers/interim,
+lax numeric/TE/status parsing, docs staleness, C static
+LOWs). v2.3.2 fixes them: env surface stated above, the
+HTTP leak test enforces RSS on every platform, scheme
+handling case-insensitive with non-https schemes
+rejected, the header cap counts everything header-shaped,
+response parsing strict, C static items closed. Phone
+v2.3.2 NOT VERIFIED until test.sh runs green on the phone.
+Detail: BUILD-REPORT §40-48).
 
 Diagnostics & formatter (v0.10): errors show the source line
 with a caret under the column. `grass fmt file.grass` reindents by
@@ -638,7 +668,7 @@ ignored).
 → on `PATH` → `../compiler/target/release/grassc` (fresh checkout) →
 `./grassc`.
 
-## What is deliberately NOT in v2.3.0
+## What is deliberately NOT in v2.3.2
 
 - JSON constructors/mutation (parse is the only way in), floats,
   package manager, modules, imports
@@ -738,7 +768,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-252 automated tests (231 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
+253 automated tests (232 Rust + 21 Go) plus the 569-program proof harness, run by that script (which builds the release `grassc` first, so no Go test silently skips; a missing `python3` fails loudly — Termux: `pkg install python`):
 
 - **Rust** (`compiler/src/`): parser/lexer unit tests (including
   operator/keyword lexing, precedence, `else if` chains, if
@@ -806,7 +836,7 @@ grass/
   `grass.policy` inert under RC (note printed, no dialog, no policy
   written, sharing semantics); dangling `grass.policy` symlinks
   still erroring; no decision notes under RC; `grass version`
-  reporting 2.2.6; and a directory `$GRASS_GRASSC` rejected clearly.
+  reporting 2.3.2; and a directory `$GRASS_GRASSC` rejected clearly.
 
 - **Proof harness** (`harness/`): oracle-checked enumeration +
   corpus + leak gate described above; `V106-RESULTS.md` records it

@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.3.1";
+const VERSION: &str = "2.3.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.3.1, maps + JSON + HTTP + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.3.2, maps + JSON + HTTP + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -2589,11 +2589,29 @@ mod tests {
     }
 
     fn compile_and_run_capped(name: &str, src: &str, cap_kb: u64) -> (String, i32) {
+        compile_and_run_capped_mode(name, src, cap_kb, None)
+    }
+
+    /// `force` pins the enforcement mechanism instead of
+    /// probing. The HTTP leak test forces RSS: in VA mode
+    /// the 32 MiB RLIMIT_AS floor lets a ~20 KiB/fetch leak
+    /// (~20 MB over 1000 fetches) pass on Linux, while the
+    /// RSS allowance (cap/2 = 16 MB) catches it — the
+    /// v2.3.1 audit bisected the VA detection floor to
+    /// 20-24 MB cumulative. RSS is also what the phone
+    /// enforces, so the gate now measures the same thing
+    /// on both platforms.
+    fn compile_and_run_capped_mode(
+        name: &str,
+        src: &str,
+        cap_kb: u64,
+        force: Option<CapMode>,
+    ) -> (String, i32) {
         let dir = test_dir(name);
         let input = write_source(&dir, "prog.grass", src);
         let out = dir.join("prog");
         compile_file(&input, &out, false).expect("program must compile");
-        let result = match cap_mode(cap_kb) {
+        let result = match force.unwrap_or_else(|| cap_mode(cap_kb)) {
             CapMode::Va => {
                 let script = format!("ulimit -v {cap_kb} && exec {}", out.display());
                 let mut cmd = Command::new("sh");
@@ -4435,6 +4453,104 @@ int main(int argc, char **argv) {
                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
                      "Connection: close\r\n\r\n", sizeof(pad));
             respond(ssl, head, pad, sizeof(pad));
+        } else if (strcmp(path, "/upper-redirect") == 0) {
+            snprintf(head, sizeof(head),
+                     "HTTP/1.1 302 Found\r\n"
+                     "Location: HTTPS://127.0.0.1:%d/ok\r\n"
+                     "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                     port_no);
+            respond(ssl, head, NULL, 0);
+        } else if (strcmp(path, "/scheme-redirect") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 302 Found\r\n"
+                    "Location: ftp://127.0.0.1/ok\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/dup-cl") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+                    "Content-Length: 5\r\nConnection: close\r\n\r\n",
+                    "nope!", 5);
+        } else if (strcmp(path, "/cl-junk") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4junk\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/te-junk") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n"
+                    "Content-Length: 4\r\nConnection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/te-gzip") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Transfer-Encoding: gzip, chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4\r\nnope\r\n0\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/chunk-junk") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4junk\r\nnope\r\n0\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/bad-status") == 0) {
+            respond(ssl,
+                    "HTTP/999.999 200 OK\r\nContent-Length: 4\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/bad-status2") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200OK\r\nContent-Length: 4\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/big-headers") == 0) {
+            /* 60 KiB reason phrase + 60 KiB header: each line
+             * under the per-line cap, the block over 64 KiB. */
+            static char big[130000];
+            int n = snprintf(big, sizeof(big), "HTTP/1.1 200 ");
+            memset(big + n, 'r', 60000);
+            n += 60000;
+            n += snprintf(big + n, sizeof(big) - (size_t)n,
+                          "\r\nX-Pad: ");
+            memset(big + n, 'p', 60000);
+            n += 60000;
+            n += snprintf(big + n, sizeof(big) - (size_t)n,
+                          "\r\nContent-Length: 4\r\n"
+                          "Connection: close\r\n\r\nnope");
+            SSL_write(ssl, big, n);
+        } else if (strcmp(path, "/interim-flood") == 0) {
+            /* Twenty interim 103 blocks, ~4 KiB of headers
+             * each: total header bytes over the 64 KiB cap. */
+            static char pad[4096];
+            memset(pad, 'p', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            for (int i = 0; i < 20; i++) {
+                snprintf(head, sizeof(head),
+                         "HTTP/1.1 103 Early Hints\r\nX-Pad: ");
+                SSL_write(ssl, head, (int)strlen(head));
+                SSL_write(ssl, pad, (int)strlen(pad));
+                SSL_write(ssl, "\r\n\r\n", 4);
+            }
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+                    "Connection: close\r\n\r\n",
+                    "nope", 4);
+        } else if (strcmp(path, "/big-trailers") == 0) {
+            static char pad[4096];
+            memset(pad, 'p', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4\r\nnope\r\n0\r\n",
+                    NULL, 0);
+            for (int i = 0; i < 20; i++) {
+                SSL_write(ssl, "X-Trailer: ", 11);
+                SSL_write(ssl, pad, (int)strlen(pad));
+                SSL_write(ssl, "\r\n", 2);
+            }
+            SSL_write(ssl, "\r\n", 2);
         } else if (strcmp(path, "/gzip") == 0) {
             respond(ssl,
                     "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
@@ -4608,6 +4724,46 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn audit232_http_strict_parsing_and_redirects() {
+        // v2.3.1 audit LOWs (3)(4)(5): uppercase scheme was
+        // fetched as a relative path on the original host;
+        // the 64 KiB header cap excluded the status line,
+        // interim 1xx blocks, and trailers (~128 KiB
+        // effective); duplicate differing Content-Length,
+        // trailing junk in CL/chunk-size, substring
+        // Transfer-Encoding, non-chunked TE, and lax status
+        // lines were all accepted. Each reject below is an
+        // {error} value; the two uppercase-scheme fetches
+        // succeed against the verified host.
+        let (stdout, code) = compile_and_run_http(
+            "http-strict",
+            "fn main() {\n \
+             print(json_as_string(json_get(http_get(\"HTTPS://127.0.0.1:PORT/ok\"), \"body\")))\n \
+             print(json_as_string(json_get(http_get(\"https://127.0.0.1:PORT/upper-redirect\"), \"body\")))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/scheme-redirect\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/dup-cl\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/cl-junk\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/te-junk\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/te-gzip\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/chunk-junk\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/bad-status\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/bad-status2\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/big-headers\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/interim-flood\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/big-trailers\"), \"error\"))\n}\n",
+            14,
+            true,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "{\"hello\":\"grass\"}\n{\"hello\":\"grass\"}\n\
+             true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n\
+             true\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
     fn http_untrusted_certificate_is_error_value() {
         // Self-signed server cert, CA bundle is the test CA:
         // verification must fail as a value, never crash and
@@ -4679,7 +4835,11 @@ int main(int argc, char **argv) {
         // 100 to 1000 (8312 -> 8316 KB) and exactly flat to
         // 5000 with the shared context. The 16 MB allowance
         // covers the plateau with margin and is still 4x
-        // under the 64 MB leak signal.
+        // under the 64 MB leak signal. Enforcement is RSS
+        // on every platform (forced, not probed): VA mode's
+        // detection floor on Linux is 20-24 MB cumulative
+        // (v2.3.1 audit injection), so a ~20 KiB/fetch leak
+        // passed there while RSS caught it.
         let dir = test_dir("http-leak-fixture");
         std::fs::write(dir.join("ca.pem"), HTTP_TEST_CA).expect("write ca");
         std::fs::write(dir.join("server.pem"), HTTP_TEST_CERT).expect("write cert");
@@ -4733,7 +4893,8 @@ int main(int argc, char **argv) {
              i = i + 1\n }}\n \
              print(s + json_as_int(json_get(r, \"status\")))\n}}\n"
         );
-        let (stdout, code) = compile_and_run_capped("http-leak", &src, 32768);
+        let (stdout, code) =
+            compile_and_run_capped_mode("http-leak", &src, 32768, Some(CapMode::Rss));
         std::env::remove_var("SSL_CERT_FILE");
         let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

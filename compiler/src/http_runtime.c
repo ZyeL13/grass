@@ -25,10 +25,27 @@
  * verification always on (system CA bundle; hostname checked
  * against the certificate, SNI sent), TLS 1.2 minimum. There
  * is no insecure flag and no custom-header API in v1.
+ * Trust anchors come from OpenSSL's default verify paths,
+ * which honor the process environment (SSL_CERT_FILE /
+ * SSL_CERT_DIR, and OpenSSL config generally), unioned with
+ * $PREFIX/etc/tls/cert.pem when PREFIX is set (Termux). The
+ * environment can therefore add or redirect anchors — the
+ * standard OpenSSL surface, stated here because the v2.3.1
+ * audit found it wider than the docs claimed — but it
+ * cannot disable verification, and Grass code has no way to
+ * set environment variables. Empty/garbage anchor sources
+ * fail closed.
  *
  * Hard bounds: 30s total deadline across DNS/connect/TLS/all
- * redirects, 4 MiB response body cap, 64 KiB header cap,
- * at most 5 redirects. Oversized/slow/hostile responses are
+ * redirects, 4 MiB response body cap, 64 KiB header cap
+ * counting the status line, interim 1xx blocks, headers,
+ * and trailers together, at most 5 redirects. Response
+ * parsing is strict: HTTP/1.0 or 1.1 status line, exactly
+ * one numeric Content-Length value (identical duplicates
+ * tolerated, differing rejected), Transfer-Encoding only
+ * as the single token "chunked", chunk sizes hex with
+ * optional extensions and no trailing junk. Oversized/
+ * slow/hostile responses are
  * error values, never OOM or a hang. The body must be valid
  * UTF-8 text without NUL bytes (the JSON string invariant);
  * binary bodies are an error value naming the limit.
@@ -87,6 +104,7 @@ static void *xrealloc(void *p, size_t n) {
 }
 
 static char *xstrndup(const char *s, size_t n) {
+    if (!s) oom();
     char *copy = xmalloc(n + 1);
     memcpy(copy, s, n);
     copy[n] = '\0';
@@ -189,11 +207,13 @@ struct url {
  * rejected by design, not by accident. */
 static struct url *parse_url(const char *text, char **err) {
     *err = NULL;
-    if (strncmp(text, "http://", 7) == 0) {
+    /* Scheme is case-insensitive (RFC 3986): HTTPS:// is
+     * https, HTTP:// is the plain-http refusal. */
+    if (strncasecmp(text, "http://", 7) == 0) {
         *err = xstrdup("plain http:// is not supported (https only)");
         return NULL;
     }
-    if (strncmp(text, "https://", 8) != 0) {
+    if (strncasecmp(text, "https://", 8) != 0) {
         *err = xstrdup("invalid URL: only https:// URLs are supported");
         return NULL;
     }
@@ -322,9 +342,21 @@ static void free_url(struct url *u) {
 static char *resolve_location(const struct url *base,
                               const char *location, char **err) {
     *err = NULL;
-    if (strncmp(location, "https://", 8) == 0 ||
-        strncmp(location, "http://", 7) == 0)
+    if (strncasecmp(location, "https://", 8) == 0 ||
+        strncasecmp(location, "http://", 7) == 0)
         return xstrdup(location); /* parse_url judges the scheme */
+    /* Any other scheme-like Location (ftp:, file:, ...) is
+     * absolute, never a relative path on the original host:
+     * hand it to parse_url, which rejects it fail-closed.
+     * A relative reference's first segment cannot contain
+     * ':' (RFC 3986), so this cannot misfire on one. */
+    if (isalpha((unsigned char)location[0])) {
+        const char *s = location + 1;
+        while (isalnum((unsigned char)*s) || *s == '+' ||
+               *s == '-' || *s == '.')
+            s++;
+        if (*s == ':') return xstrdup(location);
+    }
     struct buf out = {0};
     buf_puts(&out, "https://");
     if (base->is_ipv6) buf_puts(&out, "[");
@@ -372,9 +404,12 @@ static char *resolve_location(const struct url *base,
     char *query = strchr(merged.data, '?');
     char *query_copy = query ? xstrdup(query) : NULL;
     if (query) *query = '\0';
-    /* Segment stack over the merged path. */
-    char *segments[256];
-    int count = 0;
+    /* Segment stack over the merged path, grown as needed:
+     * a fixed 256-entry stack silently truncated deeper
+     * paths (v2.3.1 audit static LOW). The merged path is
+     * bounded by the header cap, so this stays small. */
+    char **segments = NULL;
+    size_t count = 0, segments_cap = 0;
     char *save = NULL;
     for (char *tok = strtok_r(merged.data, "/", &save); tok;
          tok = strtok_r(NULL, "/", &save)) {
@@ -383,12 +418,18 @@ static char *resolve_location(const struct url *base,
             if (count > 0) count--;
             continue;
         }
-        if (count < 256) segments[count++] = tok;
+        if (count == segments_cap) {
+            segments_cap = segments_cap ? segments_cap * 2 : 16;
+            segments = xrealloc(segments,
+                                segments_cap * sizeof(*segments));
+        }
+        segments[count++] = tok;
     }
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < count; i++) {
         buf_puts(&out, "/");
         buf_puts(&out, segments[i]);
     }
+    free(segments);
     if (count == 0) buf_puts(&out, "/");
     if (query_copy) {
         buf_puts(&out, query_copy);
@@ -520,8 +561,10 @@ static int connect_host(const char *host, int port, int64_t deadline,
  * (v2.3.0 gate red, BUILD-REPORT §47). The CA bundle is
  * therefore read once, at the first fetch. */
 static SSL_CTX *make_ctx(char **err) {
+    ERR_clear_error();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
+        ERR_clear_error();
         *err = xstrdup("tls setup failed");
         return NULL;
     }
@@ -561,10 +604,15 @@ static SSL_CTX *make_ctx(char **err) {
     }
     if (!loaded) {
         SSL_CTX_free(ctx);
+        ERR_clear_error();
         *err = xstrdup("no CA bundle found (Termux: pkg install "
                        "ca-certificates)");
         return NULL;
     }
+    /* Failed optional loads above (e.g. a missing $PREFIX
+     * bundle) leave entries on the error queue; do not let
+     * them leak into a later handshake's diagnostics. */
+    ERR_clear_error();
     return ctx;
 }
 
@@ -728,22 +776,32 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                     int64_t deadline, struct response *resp,
                     char **err) {
     memset(resp, 0, sizeof(*resp));
+    ERR_clear_error();
     int fd = connect_host(u->host, u->port, deadline, err);
     if (fd < 0) return -1;
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
+        ERR_clear_error();
         close(fd);
         *err = xstrdup("tls setup failed");
         return -1;
     }
     SSL_set_fd(ssl, fd);
-    /* SNI for names, hostname verification for names and IPs. */
+    /* SNI for names, hostname verification for names and IPs.
+     * Setter returns are checked: a failed hostname setter
+     * must never degrade into an unverified-name handshake. */
     struct in_addr a4;
     struct in6_addr a6;
     int is_ip = inet_pton(AF_INET, u->host, &a4) == 1 ||
                 inet_pton(AF_INET6, u->host, &a6) == 1;
-    if (!is_ip) SSL_set_tlsext_host_name(ssl, u->host);
-    SSL_set1_host(ssl, u->host);
+    if ((!is_ip && SSL_set_tlsext_host_name(ssl, u->host) != 1) ||
+        SSL_set1_host(ssl, u->host) != 1) {
+        ERR_clear_error();
+        SSL_free(ssl);
+        close(fd);
+        *err = xstrdup("tls setup failed");
+        return -1;
+    }
     if (set_socket_timeout(fd, deadline) != 0 ||
         SSL_connect(ssl) != 1) {
         if (remaining_ms(deadline) <= 0) {
@@ -765,6 +823,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
         return -1;
     }
     if (SSL_get_verify_result(ssl) != X509_V_OK) {
+        ERR_clear_error();
         *err = xstrdup("tls certificate verification failed");
         SSL_free(ssl);
         close(fd);
@@ -807,12 +866,18 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
     }
 
     struct reader r = {.ssl = ssl, .deadline = deadline};
-    /* Status line + headers; skip interim 1xx (except 101). */
+    /* Status line + headers; skip interim 1xx (except 101).
+     * header_total counts EVERYTHING header-shaped in this
+     * response — status lines, interim blocks, headers, and
+     * (below) trailers — against the one 64 KiB cap. Before
+     * v2.3.2 only the final block's header lines counted,
+     * for an effective ~128 KiB bound (v2.3.1 audit LOW). */
     int status = 0;
     char *location = NULL;
     long long content_length = -1;
     int chunked = 0;
     char *content_encoding = NULL;
+    size_t header_total = 0;
     for (;;) {
         char *line = reader_read_line(&r, HEADER_CAP, err);
         if (!line) {
@@ -820,14 +885,36 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                 *err = xstrdup("empty response from server");
             goto fail;
         }
-        int major = 0, minor = 0, code = 0;
-        if (sscanf(line, "HTTP/%d.%d %d", &major, &minor, &code) != 3 ||
-            code < 100 || code > 999) {
+        header_total += strlen(line) + 2;
+        if (header_total > HEADER_CAP) {
             free(line);
+            *err = xstrdup("response headers too large "
+                           "(limit 64 KiB)");
+            goto fail;
+        }
+        /* Strict status line: HTTP/1.0 or HTTP/1.1, one
+         * space, exactly three digits, then end-of-line or
+         * space + reason. No sscanf (its %d overflow on a
+         * huge number was formal UB) and no "HTTP/999.999"
+         * or "200OK" laxness. */
+        int code = 0;
+        int status_ok =
+            strncmp(line, "HTTP/1.", 7) == 0 &&
+            (line[7] == '0' || line[7] == '1') && line[8] == ' ' &&
+            isdigit((unsigned char)line[9]) &&
+            isdigit((unsigned char)line[10]) &&
+            isdigit((unsigned char)line[11]) &&
+            (line[12] == '\0' || line[12] == ' ');
+        if (status_ok) {
+            code = (line[9] - '0') * 100 + (line[10] - '0') * 10 +
+                   (line[11] - '0');
+            status_ok = code >= 100;
+        }
+        free(line);
+        if (!status_ok) {
             *err = xstrdup("invalid response from server");
             goto fail;
         }
-        free(line);
         status = code;
         free(location);
         location = NULL;
@@ -835,7 +922,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
         content_encoding = NULL;
         content_length = -1;
         chunked = 0;
-        size_t header_bytes = 0;
+        int te_seen = 0, te_tokens = 0, te_bad = 0;
         for (;;) {
             line = reader_read_line(&r, HEADER_CAP, err);
             if (!line) {
@@ -843,37 +930,88 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                     *err = xstrdup("connection lost in response headers");
                 goto fail;
             }
-            if (line[0] == '\0') {
-                free(line);
-                break;
-            }
-            header_bytes += strlen(line) + 2;
-            if (header_bytes > HEADER_CAP) {
+            header_total += strlen(line) + 2;
+            if (header_total > HEADER_CAP) {
                 free(line);
                 *err = xstrdup("response headers too large "
                                "(limit 64 KiB)");
                 goto fail;
             }
+            if (line[0] == '\0') {
+                free(line);
+                break;
+            }
+            /* Strip trailing optional whitespace. */
+            size_t line_len = strlen(line);
+            while (line_len > 0 &&
+                   (line[line_len - 1] == ' ' ||
+                    line[line_len - 1] == '\t'))
+                line[--line_len] = '\0';
             const char *value = NULL;
             if (header_is(line, "location", &value)) {
                 free(location);
                 location = xstrdup(value);
             } else if (header_is(line, "content-length", &value)) {
-                char *end = NULL;
-                long long n = strtoll(value, &end, 10);
-                if (end == value || n < 0) {
+                /* Digits only, no sign, no trailing junk.
+                 * Identical duplicates tolerated; differing
+                 * duplicates rejected (RFC 9112). */
+                unsigned long long n = 0;
+                int bad = value[0] == '\0';
+                for (const char *d = value; *d && !bad; d++) {
+                    if (!isdigit((unsigned char)*d)) {
+                        bad = 1;
+                    } else {
+                        n = n * 10 + (unsigned long long)(*d - '0');
+                        if (n > (1ULL << 62)) bad = 1;
+                    }
+                }
+                if (bad ||
+                    (content_length >= 0 &&
+                     (unsigned long long)content_length != n)) {
                     free(line);
                     *err = xstrdup("invalid response from server");
                     goto fail;
                 }
-                content_length = n;
+                content_length = (long long)n;
             } else if (header_is(line, "transfer-encoding", &value)) {
-                if (strcasestr(value, "chunked")) chunked = 1;
+                /* Token-exact: the only supported coding is a
+                 * single "chunked". Substring matches
+                 * ("xchunked") and other codings ("gzip,
+                 * chunked" — we cannot decode gzip) are
+                 * rejected below, never silently ignored. */
+                te_seen = 1;
+                const char *tok = value;
+                for (;;) {
+                    const char *comma = strchr(tok, ',');
+                    size_t tok_len =
+                        comma ? (size_t)(comma - tok) : strlen(tok);
+                    while (tok_len > 0 &&
+                           (tok[0] == ' ' || tok[0] == '\t')) {
+                        tok++;
+                        tok_len--;
+                    }
+                    while (tok_len > 0 &&
+                           (tok[tok_len - 1] == ' ' ||
+                            tok[tok_len - 1] == '\t'))
+                        tok_len--;
+                    te_tokens++;
+                    if (tok_len == 7 &&
+                        strncasecmp(tok, "chunked", 7) == 0)
+                        chunked = 1;
+                    else
+                        te_bad = 1;
+                    if (!comma) break;
+                    tok = comma + 1;
+                }
             } else if (header_is(line, "content-encoding", &value)) {
                 free(content_encoding);
                 content_encoding = xstrdup(value);
             }
             free(line);
+        }
+        if (te_seen && (te_bad || te_tokens != 1 || !chunked)) {
+            *err = xstrdup("unsupported transfer-encoding");
+            goto fail;
         }
         if (status >= 100 && status < 200 && status != 101)
             continue; /* interim response; read the real one */
@@ -913,22 +1051,62 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                     free(body.data);
                     goto fail_resp;
                 }
-                char *end = NULL;
-                long size = strtol(line, &end, 16);
-                int bad = end == line || size < 0;
+                /* Chunk size: hex digits, then optional
+                 * whitespace and/or ";extension", nothing
+                 * else. Parsed in 64-bit with an early cap
+                 * check, so no 32-bit size_t wrap and no
+                 * strtol saturation games. */
+                unsigned long long size = 0;
+                const char *d = line;
+                int bad = !isxdigit((unsigned char)*d);
+                int too_large = 0;
+                for (; isxdigit((unsigned char)*d); d++) {
+                    int digit = isdigit((unsigned char)*d)
+                                    ? *d - '0'
+                                    : (tolower((unsigned char)*d) -
+                                       'a' + 10);
+                    size = size * 16 + (unsigned long long)digit;
+                    if (size > BODY_CAP) too_large = 1;
+                    if (size > (1ULL << 62)) bad = 1;
+                }
+                while (*d == ' ' || *d == '\t') d++;
+                if (*d == ';') {
+                    while (*d && *d != '\r' && *d != '\n') d++;
+                }
+                if (*d != '\0') bad = 1;
                 free(line);
                 if (bad) {
                     *err = xstrdup("invalid response from server");
                     free(body.data);
                     goto fail_resp;
                 }
+                if (too_large) {
+                    *err = xstrdup("response too large (limit 4 MiB)");
+                    free(body.data);
+                    goto fail_resp;
+                }
                 if (size == 0) {
-                    /* Trailers until empty line. */
+                    /* Trailers until empty line, counted
+                     * against the same header cap. */
                     for (;;) {
                         line = reader_read_line(&r, HEADER_CAP, err);
-                        if (!line) break;
+                        if (!line) {
+                            if (!*err)
+                                *err = xstrdup(
+                                    "connection lost in response body");
+                            free(body.data);
+                            goto fail_resp;
+                        }
+                        header_total += strlen(line) + 2;
                         int empty = line[0] == '\0';
                         free(line);
+                        if (header_total > HEADER_CAP) {
+                            *err = xstrdup(
+                                "response headers too large "
+                                "(limit 64 KiB)");
+                            free(body.data);
+                            goto fail_resp;
+                        }
                         if (empty) break;
                     }
                     break;
@@ -996,6 +1174,7 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
     resp->body = body.data;
     resp->body_len = body.len;
     SSL_shutdown(ssl);
+    ERR_clear_error();
     SSL_free(ssl);
     close(fd);
     return 0;
@@ -1004,6 +1183,7 @@ fail_resp:
     free(resp->location);
     resp->location = NULL;
 fail:
+    ERR_clear_error();
     free(location);
     free(content_encoding);
     SSL_free(ssl);

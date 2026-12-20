@@ -963,4 +963,12 @@ cache bounded to 32); per-connection SSL objects are
 still freed per fetch, bodies still freed with their
 trees. Leak-test cap resized to the measured plateau
 (32768 KB cap / 16 MB allowance vs 64 MB leak signal).
-Detail: BUILD-REPORT §47. Phone v2.3.1 + re-audit pending.
+Detail: BUILD-REPORT §47. Phone v2.3.1 gate GREEN
+(2026-12-20: Rust 231/0/0, Go 21, harness RSS 569/569,
+asserted 2/3); first HTTP-surface re-audit PASS WITH
+WARNINGS, no HIGH/MEDIUM, seven LOWs fixed in v2.3.2
+(strict response parsing, cumulative header cap,
+case-insensitive scheme, RSS-enforced HTTP leak test,
+env trust-anchor surface documented; BUILD-REPORT §48).
+No ownership-shape change: bodies still freed with
+their trees, ctx still process-lifetime bounded.

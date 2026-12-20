@@ -2565,3 +2565,77 @@ Counts unchanged: 252 tests (231 Rust + 21 Go), harness
 569/569. Phone v2.3.1 NOT VERIFIED: expect banner
 v2.3.1, Rust 231, Go 21, harness 569/569 `rss`,
 OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3.
+
+## 48. HTTP audit LOWs — strict parsing, cumulative header cap (v2.3.2, 2026-12-20)
+
+Phone v2.3.1 gate GREEN (screenshot 2026-12-20 17:15 WIB:
+banner v2.3.1, Rust 231/0/0, Go 21, harness RSS 569/569,
+OUT-OF-CLAIM at 32 KiB, fallback asserted 2/3). The first
+HTTP-surface re-audit passed with warnings, no HIGH or
+MEDIUM, seven LOWs. Disposition of each:
+
+1. Env trust-anchor surface wider than claimed (CONFIRMED):
+   documented, behavior kept. Anchors come from OpenSSL
+   default verify paths (SSL_CERT_FILE / SSL_CERT_DIR and
+   OpenSSL config honored) unioned with
+   $PREFIX/etc/tls/cert.pem. Pinning anchors would break
+   the Termux bundle discovery and the test-CA injection
+   the loopback tests rely on; the audit's accepted
+   alternative was stating the surface, now in README and
+   the runtime header. Env can add/redirect anchors, never
+   disable verification; Grass cannot set env; empty or
+   garbage sources fail closed (auditor-executed).
+2. VA-mode leak detection floor 20-24 MB on Linux
+   (CONFIRMED by injection): closed for the HTTP leak
+   test, which now forces RSS enforcement on every
+   platform (allowance 16 MB catches the ~20 KiB/fetch
+   leak VA passed; RSS is also what the phone enforces,
+   so both platforms measure the same thing). Other leak
+   tests keep probed VA/RSS: their 52 MB signal is far
+   above either floor.
+3. Uppercase-scheme redirect fetched as a relative path
+   (CONFIRMED): scheme is case-insensitive in parse_url
+   and resolve_location (HTTPS:// works, HTTP:// gets the
+   plain-http refusal), and any other scheme-like
+   Location (ftp:, file:) is handed to parse_url and
+   rejected, never fetched relative to the original host.
+4. Header cap excluded status line, interim 1xx blocks,
+   and trailers (~128 KiB effective, CONFIRMED): one
+   cumulative counter now counts all of them against the
+   64 KiB cap.
+5. Lax numeric/TE/status parsing (CONFIRMED): strict
+   status line (HTTP/1.0 or 1.1, one space, three digits,
+   optional reason; no sscanf), Content-Length digits-only
+   with differing duplicates rejected (identical
+   tolerated), Transfer-Encoding token-exact single
+   "chunked" (substring matches and other codings rejected
+   as unsupported, never ignored), chunk sizes hex with
+   optional extensions and no trailing junk.
+6. Docs staleness (CONFIRMED): phone v2.3.1 GREEN recorded
+   in README/TERMUX/ROADMAP/OWNERSHIP; README stale
+   "reporting 2.2.6", v2.3.0 present-tense, and
+   HTTP-parked lines fixed; counts 253.
+7. C static LOWs (LIKELY): error queue cleared on setup,
+   handshake, verify, success, and failure paths; sscanf
+   removed (its %d overflow was formal UB); chunk size
+   parsed in 64-bit with early cap check (no 32-bit
+   size_t wrap); SSL_set_tlsext_host_name / SSL_set1_host
+   returns checked (a failed hostname setter can no
+   longer degrade the handshake); redirect segment stack
+   is dynamic (no silent truncation past 256 segments).
+
+Tests first: audit232_http_strict_parsing_and_redirects
+(loopback routes for uppercase direct + redirect, scheme
+redirect, differing duplicate CL, CL junk, TE substring,
+TE gzip+chunked, chunk junk, HTTP/999.999, 200OK, 60+60
+KiB header block, interim flood, trailer flood) failed
+at v2.3.1 (exit 1: uppercase fetch returned an error value
+where the body was asserted) and passes fixed. The
+VA-floor item's fail-at-base is the auditor's injection
+evidence (20 KiB/fetch passed VA, failed RSS); the fix
+is the enforcement-mode change above.
+
+Counts: 253 tests (232 Rust + 21 Go), harness 569/569.
+Phone v2.3.2 NOT VERIFIED: expect banner v2.3.2, Rust
+232, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM at
+32 KiB, fallback asserted 2/3.

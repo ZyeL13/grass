@@ -324,8 +324,20 @@ Fix: satu SSL_CTX per proses (CA parse sekali, session
 cache dibound 32), cap test leak 32768 KB (allowance
 16 MB, sinyal leak 64 MB). Detail: BUILD-REPORT §47.
 
-**Yang belum:** re-audit independen atas v2.3.1; verifikasi HP
-v2.3.1 (butuh pkg install openssl ca-certificates); optimasi elisi
+**v2.3.2 — fix LOW audit HTTP:** HP v2.3.1 GREEN
+(screenshot 2026-12-20 17:15 WIB: Rust 231/0/0, Go 21,
+harness RSS 569/569, asserted 2/3); re-audit permukaan
+HTTP pertama PASS WITH WARNINGS, nol HIGH/MEDIUM, tujuh
+LOW. Fix: permukaan env trust-anchor dinyatakan di
+README, test leak HTTP enforce RSS di semua platform
+(floor deteksi VA 20-24 MB), skema case-insensitive +
+skema non-https ditolak, cap header menghitung status
+line/interim/trailer, parsing respons strict (status,
+CL, TE, chunk), static C LOW ditutup. Detail:
+BUILD-REPORT §48.
+
+**Yang belum:** re-audit independen atas v2.3.2; verifikasi HP
+v2.3.2 (butuh pkg install openssl ca-certificates); optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; header HTTP custom/auth.
 

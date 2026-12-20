@@ -196,10 +196,17 @@ ca-certificates bundle. Phone v2.3.0 gate was RED
 (230/231: http leak test RSS growth 9620 KB vs 8192 KB
 allowance — bounded TLS-init plateau + per-fetch CA
 reparse, fixed in v2.3.1 by a shared per-process TLS
-context; BUILD-REPORT §47). Phone v2.3.1 is NOT VERIFIED
-until `test.sh` runs green on the phone
-(252 tests + 569-program harness; expect banner v2.3.1,
-Rust 231, Go 21, harness
+context; BUILD-REPORT §47). Phone v2.3.1 gate GREEN
+(2026-12-20 screenshot: banner v2.3.1, Rust 231/0/0,
+Go 21, harness RSS 569/569, OUT-OF-CLAIM at 32 KiB,
+fallback asserted 2/3); its re-audit passed with
+warnings (seven HTTP LOWs, fixed in v2.3.2 — strict
+response parsing, header cap counting status/interim/
+trailers, RSS-enforced HTTP leak test, env trust-anchor
+surface documented; BUILD-REPORT §48). Phone v2.3.2 is
+NOT VERIFIED until `test.sh` runs green on the phone
+(253 tests + 569-program harness; expect banner v2.3.2,
+Rust 232, Go 21, harness
 569/569; leak enforcement should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit
