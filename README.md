@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v2.4.0**. Repo:
+Current version: **v2.4.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -271,7 +271,11 @@ error.
   names, no CR/LF/control in values, framing headers Grass sets
   itself refused) and their values are never echoed into errors;
   on a redirect to a different origin (host or port) the
-  `Authorization` header is stripped. Trust anchors come from OpenSSL's default verify paths
+  `Authorization` and `Proxy-Authorization` headers are
+  stripped. Other credential headers (`X-Api-Key` and friends)
+  are **not** stripped — Grass cannot know which custom header
+  carries your secret, so do not send one to a URL that may
+  redirect cross-origin. Trust anchors come from OpenSSL's default verify paths
   (honoring `SSL_CERT_FILE`/`SSL_CERT_DIR` and OpenSSL config),
   unioned with `$PREFIX/etc/tls/cert.pem` on Termux: the
   environment can add or redirect anchors — the standard OpenSSL
@@ -290,7 +294,7 @@ error.
 - Chunked and Content-Length bodies, strict response parsing
   (HTTP/1.0 or 1.1 status line; one numeric Content-Length,
   differing duplicates rejected; Transfer-Encoding only as the
-  single token `chunked`, transfer parameters accepted; chunk
+  single token `chunked`, transfer parameters validated; chunk
   sizes hex with optional extensions, no trailing junk; scheme
   case-insensitive; NUL bytes and whitespace-before-colon in
   header lines rejected; Content-Length accumulation bounded
@@ -322,26 +326,42 @@ fn main() {
 ```
 
 - `args()` — program arguments (no program name) as a fresh array
-  of strings on every call; mutating it affects nothing else.
-- `env(name)` — the environment variable, or `""` when unset.
+  of strings on every call; mutating it affects nothing else. A
+  non-UTF-8 argument reads as `""`.
+- `env(name)` — the environment variable, or `""` when unset or
+  when its value is not valid UTF-8.
   Grass code cannot set environment variables, and no error
   message ever echoes a path, file content, or env value.
 - `read_file(path)` — `{"ok": true, "content": "..."}` or
   `{"error": "..."}`, never an exit. At most 4 MiB (larger is an
   error, not a truncation); content must be valid UTF-8 without
   NUL bytes. The content lives in the JSON tree, not the intern
-  table, so a read loop does not grow it.
+  table, so a read loop does not grow it. A non-regular target
+  (FIFO, device, directory) is an error value — a FIFO read
+  never blocks forever. A kept result pins its 4 MiB buffer
+  until the tree is released.
 - `write_file(path, content)` — `{"ok": true}` or `{"error": ...}`,
   at most 16 MiB, **atomic**: temp file in the same directory,
   fsync, rename — a crash mid-write leaves the old state intact.
-  An existing file's permissions are preserved; a new file is
-  0600. The rename replaces a symlink itself rather than
-  following it. There is no path sandbox: the program runs with
-  your own permissions, like the shell that launched it.
+  An existing regular file's permissions are preserved; a new
+  file is 0600. The rename replaces a symlink itself rather
+  than following it (at 0600, never inheriting the target's
+  mode), and an existing non-regular target (FIFO, device,
+  directory) is refused with an error value — a rename never
+  replaces a device node. Atomic rename breaks hardlinks and
+  drops xattrs/setuid bits; directory fsync is best-effort, so
+  power-loss durability of the rename itself is not guaranteed;
+  a SIGKILL mid-write can leave the temp file behind. There is
+  no path sandbox: the program runs with your own permissions,
+  like the shell that launched it.
 - `sleep_ms(n)` — clamps to 0..=60000 per call, returns the
   clamped value.
 - `concat(a, b)` (result over 16 MiB is a clean exit with a
-  message — a string has no error-value channel), `contains`,
+  message — a string has no error-value channel, which also
+  means the `write_file` 16 MiB cap is only reachable via
+  file/HTTP-sourced content; building a string by repeated
+  concat in a loop is O(n²) in total length, like repeated
+  `push`), `contains`,
   `starts_with`, `trim` (ASCII whitespace), and `to_int(s)` —
   `{"ok": true, "value": n}` or `{"error": ...}`; surrounding
   whitespace and a sign are allowed, fractions and out-of-range
@@ -366,7 +386,8 @@ A language's character shows in what it will not do:
   shell exec / subprocess builtin: running other programs is a
   separate decision, not a convenience to slip in.
 - **No hidden cost.** Repeated `push` is O(n²) and the README says
-  so. Map lookup is O(n) and the README says so. The compiler may
+  so. Repeated `concat` in a loop is O(n²) too. Map lookup is
+  O(n) and the README says so. The compiler may
   make complex decisions on your behalf; it may not hide what they
   cost.
 - **No guessing at ownership.** Sharing aliases truthfully, the
@@ -447,8 +468,9 @@ miscompile:
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
-- Not in v2.4.0: JSON constructors/mutation (parse is the only way
-  in), package manager, modules, imports, shell exec/subprocess,
+- Not in v2.4.1: JSON constructors/mutation (JSON values come
+  from `json_parse`, HTTP, `read_file`/`write_file`, and
+  `to_int`; there is no constructor or mutation API), package manager, modules, imports, shell exec/subprocess,
   HTTP methods beyond GET and POST-JSON, gzip bodies,
   LSP, `grass test`, `main:` as an entry point (`fn main()`
   stays), a user-facing `clone()` (sharing is the semantics; copy
@@ -524,7 +546,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **259 automated tests** (238 Rust + 21 Go) plus a
+- **264 automated tests** (243 Rust + 21 Go) plus a
   **573-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
@@ -551,12 +573,14 @@ is bounded by the evidence:
   disclosed rather than rounded down. The full record, including
   every phone-gate red and what it taught, is in
   [BUILD-REPORT.md](BUILD-REPORT.md).
-- **Phone status:** v2.3.2 verified green on Termux ARM64
-  (2026-12-20: Rust 232/0/0, Go 21, harness RSS 569/569,
-  OUT-OF-CLAIM at 32 KiB visible in quiet output, fallback
-  asserted 2/3). **Phone v2.4.0 NOT VERIFIED** until `test.sh`
-  runs green on the phone (expect banner v2.4.0, Rust 238, Go 21,
-  harness 573/573 `rss`).
+- **Phone status:** v2.4.0 verified green on Termux ARM64
+  (2026-12-21: Rust 238/0/0 in 135.92s, Go 21, harness RSS
+  573/573 in 139.0s, OUT-OF-CLAIM at 32 KiB visible in quiet
+  output, fallback asserted 2/3); its independent audit passed
+  with warnings (two file MEDIUMs, fixed in v2.4.1).
+  **Phone v2.4.1 NOT VERIFIED** until `test.sh` runs green on
+  the phone (expect banner v2.4.1, Rust 243, Go 21, harness
+  573/573 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -670,7 +694,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-259 automated tests (238 Rust + 21 Go) plus the 573-program proof
+264 automated tests (243 Rust + 21 Go) plus the 573-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

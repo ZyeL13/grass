@@ -349,8 +349,17 @@ Authorization dicopot di redirect beda origin), residual
 LOW parser ditutup. Tanpa shell exec. Detail:
 BUILD-REPORT §50.
 
-**Yang belum:** re-audit independen atas v2.4.0 (permukaan
-file/env/header); verifikasi HP v2.4.0; optimasi elisi
+**v2.4.1 — audit fix + speed:** HP v2.4.0 GREEN
+(2026-12-21: Rust 238/0/0, Go 21, harness RSS 573/573,
+asserted 2/3); audit PASS WITH WARNINGS, nol HIGH, dua
+MEDIUM file (rename mengganti special file, FIFO read
+block selamanya) + LOW (env/args UTF-8, Proxy-Authorization,
+TE params, trim). Fix semua + paket speed terukur HP
+(default thread/jobs 4, harness LPT, big-frame 20k,
+sentinels shard x5). Detail: BUILD-REPORT §51.
+
+**Yang belum:** re-audit independen atas v2.4.1;
+verifikasi HP v2.4.1; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

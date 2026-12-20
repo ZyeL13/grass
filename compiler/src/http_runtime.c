@@ -762,7 +762,9 @@ static char *reader_read_line(struct reader *r, size_t cap,
  * framing headers Grass sets itself. Error messages never
  * echo a name or value (values may be secrets). Two blocks
  * are built: the full block, and one without Authorization
- * for cross-origin redirects. */
+ * / Proxy-Authorization for cross-origin redirects. Other
+ * credential headers (X-Api-Key and friends) are the
+ * caller's responsibility and are forwarded; see README. */
 #define MAX_CUSTOM_HEADERS 64
 #define CUSTOM_HEADERS_CAP (16u * 1024u)
 
@@ -838,7 +840,8 @@ static int build_header_blocks(const word *map, char **full,
             buf_puts(&all, ": ");
             buf_puts(&all, value);
             buf_puts(&all, "\r\n");
-            if (strcasecmp(name, "authorization") != 0) {
+            if (strcasecmp(name, "authorization") != 0 &&
+                strcasecmp(name, "proxy-authorization") != 0) {
                 buf_puts(&stripped, name);
                 buf_puts(&stripped, ": ");
                 buf_puts(&stripped, value);
@@ -859,6 +862,50 @@ struct response {
     char *body;     /* malloc'd or NULL on redirect/error */
     size_t body_len;
 };
+
+
+/* Validate transfer-parameter tail ("; x=1; y=\"a b\""):
+ * each parameter is token, optionally = token or
+ * quoted-string. Garbage parameters are a differential-
+ * parsing risk, so they reject like any other bad TE. */
+static int te_params_ok(const char *p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
+        if (i >= len) return 1;
+        if (p[i] != ';') return 0;
+        i++;
+        while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
+        size_t start = i;
+        while (i < len && (isalnum((unsigned char)p[i]) ||
+                           strchr("!#$%&'*+-.^_`|~", p[i])))
+            i++;
+        if (i == start) return 0;
+        while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
+        if (i < len && p[i] == '=') {
+            i++;
+            while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
+            if (i < len && p[i] == '"') {
+                i++;
+                int closed = 0;
+                while (i < len) {
+                    if (p[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                    if (p[i] == '"') { closed = 1; i++; break; }
+                    if ((unsigned char)p[i] < 0x20) return 0;
+                    i++;
+                }
+                if (!closed) return 0;
+            } else {
+                start = i;
+                while (i < len && (isalnum((unsigned char)p[i]) ||
+                                   strchr("!#$%&'*+-.^_`|~", p[i])))
+                    i++;
+                if (i == start) return 0;
+            }
+        }
+    }
+    return 1;
+}
 
 /* Case-insensitive header-name compare against a line. */
 static int header_is(const char *line, const char *name,
@@ -1164,7 +1211,9 @@ static int exchange(SSL_CTX *ctx, const struct url *u,
                             tok[coding_len - 1] == '\t'))
                         coding_len--;
                     if (coding_len == 7 &&
-                        strncasecmp(tok, "chunked", 7) == 0)
+                        strncasecmp(tok, "chunked", 7) == 0 &&
+                        te_params_ok(tok + coding_len,
+                                     tok_len - coding_len))
                         chunked = 1;
                     else
                         te_bad = 1;

@@ -1081,11 +1081,10 @@ def main(argv=None):
     ap.add_argument("--allow-leak", default=None,
                     help="file listing leak program names allowed to fail")
     ap.add_argument("--leak-cap-kb", type=int, default=DEFAULT_LEAK_CAP_KB)
-    ap.add_argument("--jobs", type=int, default=2,
-                    help="parallel workers (default 2: the gate must "
-                         "be reliable on a 1.5-CPU VM and Termux-class "
-                         "phones; jobs=4 made deep leak shapes "
-                         "timeout-flaky under contention)")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="parallel workers (default 4 since v2.4.1, "
+                         "phone-measured; the 60s leak timeout "
+                         "leaves margin under contention)")
     ap.add_argument("--list", action="store_true",
                     help="list generated programs and exit")
     args = ap.parse_args(argv)
@@ -1163,6 +1162,15 @@ def main(argv=None):
               f"(cap {args.leak_cap_kb} KB"
               + (f", RSS growth allowance {args.leak_cap_kb // 2} KB)"
                  if leak_mode == "rss" else " RLIMIT_AS)"))
+    # LPT scheduling (v2.4.1): longest kinds first (leak,
+    # then corpus, negative, enum) so the pool tail is short
+    # programs, not the slowest leak shapes starting last.
+    # Scheduling only: same programs, same count assertion,
+    # results still reported per kind. --limit keeps its
+    # deterministic first-N order above.
+    if not args.limit:
+        rank = {"leak": 0, "corpus": 1, "negative": 2, "enum": 3}
+        progs = sorted(progs, key=lambda p: rank.get(p.kind, 4))
     start = time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(

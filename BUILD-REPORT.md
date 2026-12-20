@@ -2752,3 +2752,73 @@ clippy -D warnings / vet / gofmt / fmt clean.
 Phone v2.4.0 NOT VERIFIED: expect banner v2.4.0, Rust
 238, Go 21, harness 573/573 `rss`, OUT-OF-CLAIM at
 32 KiB, fallback asserted 2/3.
+
+## 51. Audit v2.4.0 fix + test-speed package (v2.4.1, 2026-12-21)
+
+Phone v2.4.0 GREEN recorded (2026-12-21 screenshot: banner
+v2.4.0, Rust 238/0/0 in 135.92s, Go 21, harness RSS
+573/573 in 139.0s, OUT-OF-CLAIM at 32 KiB, asserted 2/3).
+Independent audit PASS WITH WARNINGS, no HIGH, two MEDIUM
++ LOWs. Dispositions:
+- MEDIUM F-file-1 FIXED: write_file lstat-gates the target
+  before any temp file exists; an existing non-regular,
+  non-symlink target (FIFO/device/directory/socket) is an
+  error value, so rename never replaces a device node.
+  Symlinks are still replaced themselves, now at 0600
+  (target mode no longer inherited, closing the LOW).
+  Residual race (path swapped between check and rename by
+  another process) stated in sys_runtime.c header.
+- MEDIUM FIFO read FIXED: read_file opens O_NONBLOCK and
+  fstat-gates S_ISREG; special files are an error value,
+  never a block.
+- LOW env/args non-UTF8 FIXED: invalid UTF-8 reads as ""
+  at ingress; the string invariant holds for external
+  bytes.
+- LOW credential headers: Proxy-Authorization now stripped
+  cross-origin like Authorization; X-Api-Key-class headers
+  documented in README as caller responsibility, forwarded.
+- LOW TE parameters FIXED: "chunked; <garbage>" rejects;
+  parameters validated as token[=token|quoted-string].
+- LOW trim/to_int FIXED: \v and \f are whitespace, matching
+  the README's "ASCII whitespace".
+- LOW 239-255-char names FIXED: temp name is short and
+  target-independent (same directory), 250-char name
+  writable in test.
+- LOW docs FIXED: JSON producers stated (parse/HTTP/file/
+  to_int, no constructors), test.sh harness comment 573,
+  durability wording (dir fsync best-effort, power-loss
+  rename not guaranteed), concat-in-loop O(n^2) stated,
+  write-cap-via-concat unreachability stated, hardlink/
+  xattr/setuid/temp-litter/4MiB-retention stated.
+- Kept by design, documented: no path sandbox, intern
+  bounds, concat >16MiB clean exit.
+
+Speed package 1+2+3+4 (user-approved, phone-measured
+2026-12-21: Rust thread2 135.9s -> thread4 111.5s,
+harness jobs2 139.0s -> jobs4 103.3s): test.sh defaults
+GRASS_TEST_THREADS=4 and harness --jobs 4 (enumerate.py
+default 4 too); harness LPT scheduling (leak/corpus/
+negative/enum) so the pool tail is short programs;
+big-frame tests 40k/60k -> 20k/20k locals (frame 160 KiB
+still 2.5x the 64 KiB fallback budget at ulimit -s 512,
+same assertions); property_ownership_sentinels sharded
+x5 (same 115 cases/seed/shapes, RNG replay per shard).
+No gate weakened: skip/ignored/leak/timing gates intact,
+exact counts asserted. VM: Rust stage 33.49s (was ~50s
+thread4 pre-package in the bottleneck analysis), harness
+VA 39.6s (was 46.6s jobs4), forced RSS 47.2s.
+
+Tests first: audit241_special_files_and_utf8_ingress
+failed at base 81cf7a5 (FIFO read hung, killed at the 15s
+capture deadline), passes fixed; http_headers test
+extended (TE garbage-param error, Proxy-Authorization
+echo same-origin; cross-origin strip shares the
+Authorization code path, auditor matrix re-checks it).
+Counts: 264 tests (243 Rust + 21 Go; +1 audit241, +4
+sentinel shards), harness 573/573 VA (test.sh green
+quiet) and forced RSS, leak-allowed 0. clippy
+-D warnings / vet / gofmt / fmt clean; gcc -Wall -Wextra
+zero on all three C runtimes.
+Phone v2.4.1 NOT VERIFIED: expect banner v2.4.1, Rust
+243, Go 21, harness 573/573 `rss`, OUT-OF-CLAIM at
+32 KiB, asserted 2/3.

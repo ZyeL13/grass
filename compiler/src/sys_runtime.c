@@ -15,7 +15,9 @@
  * with env() must not leak into an error a script prints.
  * env(name) returns "" when the variable is unset (or the
  * name is empty / contains '='); Grass code cannot set
- * environment variables.
+ * environment variables. A non-UTF-8 environment value or
+ * argv entry also reads as "" (v2.4.1): external bytes
+ * cannot smuggle invalid text past the string invariant.
  *
  * Bounds, stated rather than hidden:
  * - read_file reads at most 4 MiB (same cap as the HTTP
@@ -33,9 +35,21 @@
  *   leaves the old state file intact. The rename replaces a
  *   symlink itself rather than following it. An existing
  *   file's permission bits are preserved; a new file is
- *   created 0600 (state files may hold secrets). There is no
- *   path sandbox: the program runs with the user's own
- *   permissions, exactly like the shell that launched it.
+ *   created 0600 (state files may hold secrets), and so is
+ *   a replaced symlink (the link target's mode is never
+ *   inherited). read_file and write_file refuse an existing
+ *   non-regular target (FIFO, device, directory, socket)
+ *   with an error value (v2.4.1): a FIFO read never blocks
+ *   forever and a rename never replaces a device node.
+ *   (A path swapped between the check and the rename by
+ *   another process is a race no rename-based writer can
+ *   fully close; the check closes the direct case.) There
+ *   is no path sandbox: the program runs with the user's
+ *   own permissions, exactly like the shell that launched
+ *   it. Atomic rename breaks hardlinks and drops xattrs /
+ *   setuid bits; a SIGKILL mid-write can leave the temp
+ *   file behind. A kept read_file result pins its 4 MiB
+ *   buffer until the JSON tree is released.
  * - sleep_ms clamps to 0..=60000 per call and returns the
  *   clamped value.
  * - String results (env / concat / trim / args elements) are
@@ -260,7 +274,10 @@ word *grass_args(void) {
     block[2] = 0;
     for (word i = 0; i < count; i++) {
         const char *arg = grass_sys_argv[i + 1];
-        block[3 + i] = (word)(intptr_t)intern(arg, strlen(arg));
+        size_t len = strlen(arg);
+        if (!valid_utf8_text((const unsigned char *)arg, len))
+            arg = "", len = 0;
+        block[3 + i] = (word)(intptr_t)intern(arg, len);
     }
     return block;
 }
@@ -269,7 +286,10 @@ const char *grass_env(const char *name) {
     if (!name[0] || strchr(name, '=')) return "";
     const char *value = getenv(name);
     if (!value) return "";
-    return intern(value, strlen(value));
+    size_t len = strlen(value);
+    if (!valid_utf8_text((const unsigned char *)value, len))
+        return "";
+    return intern(value, len);
 }
 
 /* ---- files ---- */
@@ -277,8 +297,21 @@ const char *grass_env(const char *name) {
 word *grass_read_file(const char *path) {
     if (!path[0])
         return result_error("read_file failed: empty path");
-    int fd = open(path, O_RDONLY);
+    /* O_NONBLOCK so opening a FIFO cannot block before the
+     * regular-file check below rejects it. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return result_errno("read_file failed", errno);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return result_errno("read_file failed", err);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return result_error(
+            "read_file failed: not a regular file");
+    }
     /* Stream up to READ_CAP + 1 so an oversized file (or a
      * growing special file) is an error value, never a
      * truncation and never an unbounded allocation. */
@@ -320,23 +353,45 @@ word *grass_write_file(const char *path, const char *content) {
     size_t len = strlen(content);
     if (len > WRITE_CAP)
         return result_error("content too large (limit 16 MiB)");
+    /* Refuse an existing non-regular target before any
+     * temp file exists: rename must never replace a FIFO,
+     * device node, directory, or socket. A symlink is
+     * replaced itself (never followed), at 0600. */
+    struct stat st;
+    int have_target = lstat(path, &st) == 0;
+    if (have_target && !S_ISREG(st.st_mode) &&
+        !S_ISLNK(st.st_mode))
+        return result_error(
+            "write_file failed: not a regular file");
     /* Temp file in the same directory as the target, so the
-     * rename is atomic on the same filesystem. */
-    size_t path_len = strlen(path);
-    const char *suffix = ".grass-tmp-XXXXXX";
-    char *tmp = xmalloc(path_len + strlen(suffix) + 1);
-    memcpy(tmp, path, path_len);
-    strcpy(tmp + path_len, suffix);
+     * rename is atomic on the same filesystem. The temp
+     * name is short and independent of the target name, so
+     * a 255-byte target name stays writable. */
+    const char *slash = strrchr(path, '/');
+    const char *leaf = ".grass-tmp-XXXXXX";
+    char *tmp;
+    if (!slash) {
+        tmp = xstrdup(leaf);
+    } else if (slash == path) {
+        tmp = xmalloc(strlen(leaf) + 2);
+        tmp[0] = '/';
+        strcpy(tmp + 1, leaf);
+    } else {
+        size_t dir_len = (size_t)(slash - path);
+        tmp = xmalloc(dir_len + 1 + strlen(leaf) + 1);
+        memcpy(tmp, path, dir_len);
+        tmp[dir_len] = '/';
+        strcpy(tmp + dir_len + 1, leaf);
+    }
     int fd = mkstemp(tmp);
     if (fd < 0) {
         int err = errno;
         free(tmp);
         return result_errno("write_file failed", err);
     }
-    /* Preserve an existing file's permission bits; a new
-     * file stays at mkstemp's 0600. */
-    struct stat st;
-    if (stat(path, &st) == 0)
+    /* Preserve an existing regular file's permission bits;
+     * a new file or replaced symlink stays at 0600. */
+    if (have_target && S_ISREG(st.st_mode))
         (void)fchmod(fd, st.st_mode & 0777);
     size_t sent = 0;
     int failed = 0;
@@ -360,7 +415,6 @@ word *grass_write_file(const char *path, const char *content) {
     free(tmp);
     /* Best-effort directory fsync so the rename itself is
      * durable; failure here does not undo the write. */
-    const char *slash = strrchr(path, '/');
     char *dir = slash ? xstrndup(path, (size_t)(slash - path))
                       : xstrdup(".");
     if (dir[0] == '\0') {
@@ -414,7 +468,8 @@ word grass_starts_with(const char *text, const char *prefix) {
 }
 
 static int is_space(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\v' || c == '\f';
 }
 
 const char *grass_trim(const char *text) {

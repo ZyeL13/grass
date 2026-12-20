@@ -22,9 +22,11 @@
 #   debug arithmetic-overflow panics (the F2 shape word is now
 #   bounded 0..=3 by construction; `cargo test` debug still
 #   runs with checks when wanted).
-# - Test threads default to 2 (GRASS_TEST_THREADS): every test
-#   compiles + links a program through cc; 8 threads on a phone
-#   thrash memory/swap. Measured faster even on the VM.
+# - Test threads default to 4 (GRASS_TEST_THREADS) and the
+#   harness runs --jobs 4 (v2.4.1, phone-measured 2026-12-21:
+#   Rust 135.9s->111.5s, harness 139.0s->103.3s on Termux;
+#   every test compiles + links through cc, so 8 would thrash
+#   memory/swap for little gain).
 # - Quiet stages print a heartbeat every 30s
 #   (GRASS_TEST_HEARTBEAT) and are killed after a stage timeout
 #   (GRASS_TEST_STAGE_TIMEOUT, default 1200s) with the partial
@@ -107,7 +109,7 @@ positive_int() {
 }
 stage_timeout="${GRASS_TEST_STAGE_TIMEOUT:-1200}"
 heartbeat="${GRASS_TEST_HEARTBEAT:-30}"
-test_threads="${GRASS_TEST_THREADS:-2}"
+test_threads="${GRASS_TEST_THREADS:-4}"
 positive_int GRASS_TEST_STAGE_TIMEOUT "$stage_timeout" 86400
 positive_int GRASS_TEST_HEARTBEAT "$heartbeat" 86400
 positive_int GRASS_TEST_THREADS "$test_threads" 64
@@ -347,7 +349,7 @@ else
 fi
 
 echo "== Proof harness (oracle + enumeration + corpus + leak) =="
-# Acceptance gate: 569 programs checked against an
+# Acceptance gate: 573 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
 # A missing python3 fails loudly, like a skip (audit M1) — the
@@ -358,14 +360,14 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 if [ -n "$verbose" ]; then
     run_stage "proof harness" verbose python3 harness/enumerate.py \
-        --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
+        --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
     if [ "$stage_code" -ne 0 ]; then
         echo "FAIL: proof harness failed (exit $stage_code); output above" >&2
         exit "$stage_code"
     fi
 else
     run_stage "proof harness" quiet python3 harness/enumerate.py \
-        --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
+        --grassc "$GRASS_GRASSC" --corpus --leak --jobs 4
     cat "$tmp_out"
     if [ "$stage_code" -ne 0 ]; then
         echo "FAIL: proof harness failed (exit $stage_code); output above" >&2

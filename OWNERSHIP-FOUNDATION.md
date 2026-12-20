@@ -986,4 +986,11 @@ trees freed with their refcount (content not interned);
 env/concat/trim strings are interned scalars bounded by
 distinct strings; the headers map is only read by the
 HTTP runtime. Invariant untouched. Detail: BUILD-REPORT
-§50. Phone v2.4.0 NOT VERIFIED.
+§50. Phone v2.4.0 GREEN (2026-12-21: Rust 238/0/0, Go 21,
+harness RSS 573/573, asserted 2/3); audit PASS WITH
+WARNINGS, two file MEDIUMs + LOWs fixed in v2.4.1
+(special-file refusal, env/args UTF-8 ingress,
+Proxy-Authorization stripping, TE parameter validation)
+plus the phone-measured test-speed package. No
+ownership-shape change. Detail: BUILD-REPORT §51.
+Phone v2.4.1 NOT VERIFIED.

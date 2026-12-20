@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "2.4.0";
+const VERSION: &str = "2.4.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v2.4.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v2.4.1, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -2163,10 +2163,37 @@ mod tests {
     /// dynamic detection over generated cases, not formal proof;
     /// the invariant (one owner, move nulls, borrowed never freed)
     /// lives in borrow.rs, these tests guard it against regression.
+    // Sharded x5 (v2.4.1 speed): same 115 cases, same seed,
+    // same shapes — each shard replays the RNG draws before
+    // its range so case values are identical to the single
+    // serial test; shards run in parallel across threads.
     #[test]
-    fn property_ownership_sentinels() {
+    fn property_ownership_sentinels_1() {
+        property_ownership_sentinels_range(0, 23);
+    }
+    #[test]
+    fn property_ownership_sentinels_2() {
+        property_ownership_sentinels_range(23, 46);
+    }
+    #[test]
+    fn property_ownership_sentinels_3() {
+        property_ownership_sentinels_range(46, 69);
+    }
+    #[test]
+    fn property_ownership_sentinels_4() {
+        property_ownership_sentinels_range(69, 92);
+    }
+    #[test]
+    fn property_ownership_sentinels_5() {
+        property_ownership_sentinels_range(92, 115);
+    }
+
+    fn property_ownership_sentinels_range(start: usize, end: usize) {
         let mut rng = FuzzRng(0xA0761D6478BD642F);
-        for case in 0..115 {
+        for _ in 0..start * 3 {
+            rng.below(800);
+        }
+        for case in start..end {
             let a = 100 + rng.below(800) as i64;
             let b = 100 + rng.below(800) as i64;
             let c = 100 + rng.below(800) as i64;
@@ -4559,10 +4586,13 @@ int main(int argc, char **argv) {
         } else if (strcmp(path, "/headers") == 0) {
             /* Echo the two custom headers (or "none"). */
             const char *auth = strcasestr(req, "authorization:");
+            const char *proxy = strcasestr(req, "proxy-authorization:");
             const char *xt = strcasestr(req, "x-test:");
             char body[8192];
-            int n = snprintf(body, sizeof(body), "auth=%s|xt=%s",
+            int n = snprintf(body, sizeof(body),
+                             "auth=%s|proxy=%s|xt=%s",
                              auth ? "yes" : "none",
+                             proxy ? "yes" : "none",
                              xt ? "yes" : "none");
             snprintf(head, sizeof(head),
                      "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
@@ -4619,6 +4649,13 @@ int main(int argc, char **argv) {
             respond(ssl,
                     "HTTP/1.1 200 OK\r\n"
                     "Transfer-Encoding: chunked; x=1\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4\r\nnope\r\n0\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/te-param-bad") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Transfer-Encoding: chunked; <garbage>\r\n"
                     "Connection: close\r\n\r\n"
                     "4\r\nnope\r\n0\r\n\r\n",
                     NULL, 0);
@@ -5222,6 +5259,96 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn audit241_special_files_and_utf8_ingress() {
+        // Audit v2.4.0: write_file rename replaced special
+        // files (MEDIUM), FIFO read blocked forever (MEDIUM),
+        // non-UTF8 env/argv entered raw (LOW), trim/to_int
+        // excluded \v\f (LOW), symlink write inherited the
+        // target's mode (LOW), 239+ char names unwritable
+        // from the temp suffix (LOW). All must now be clean
+        // error values / "" / exact, regular matrix intact.
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("audit241-special");
+        // FIFO + a directory as write target + symlink to a
+        // 0644 file (write must replace link at 0600).
+        let fifo = dir.join("pipe");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir(dir.join("adir")).unwrap();
+        std::fs::write(dir.join("target.txt"), "old").unwrap();
+        std::fs::set_permissions(
+            dir.join("target.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.join("link.txt")).unwrap();
+        let long_name = "n".repeat(250);
+        let src = format!(
+            "fn show(r) => if json_has(r, \"error\") {{ json_as_string(json_get(r, \"error\")) }} else {{ \"ok\" }}\n\
+             fn main() {{\n \
+             print(show(read_file(\"pipe\")))\n \
+             print(show(write_file(\"pipe\", \"x\")))\n \
+             print(show(write_file(\"adir\", \"x\")))\n \
+             print(show(read_file(\"adir\")))\n \
+             print(show(write_file(\"link.txt\", \"new\")))\n \
+             print(show(write_file(\"{long_name}\", \"x\")))\n \
+             print(len(env(\"GRASS_TEST_BAD_UTF8\")))\n \
+             print(args())\n \
+             print(len(trim(\"hi\")))\n \
+             print(json_as_int(json_get(to_int(\"42\"), \"value\")))\n}}\n"
+        )
+        .replace('\u{1}', "\u{b}")
+        .replace('\u{2}', "\u{c}");
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("audit241 program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.current_dir(&dir)
+            .arg(std::ffi::OsString::from_vec(vec![0xff, 0xfe]))
+            .env(
+                "GRASS_TEST_BAD_UTF8",
+                std::ffi::OsString::from_vec(vec![0xff, b'x']),
+            );
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 15);
+        let fifo_still_fifo = {
+            use std::os::unix::fs::FileTypeExt;
+            std::fs::metadata(&fifo)
+                .map(|m| m.file_type().is_fifo())
+                .unwrap_or(false)
+        };
+        let link_mode = std::fs::metadata(dir.join("link.txt"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        let target = std::fs::read_to_string(dir.join("target.txt")).unwrap_or_default();
+        let long_ok = dir.join(&long_name).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0, "stdout: {stdout}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 10, "{stdout}");
+        assert!(lines[0].contains("not a regular file"), "{stdout}");
+        assert!(lines[1].contains("not a regular file"), "{stdout}");
+        assert!(lines[2].contains("not a regular file"), "{stdout}");
+        assert!(lines[3].contains("not a regular file"), "{stdout}");
+        assert_eq!(lines[4], "ok");
+        assert_eq!(lines[5], "ok");
+        assert_eq!(lines[6], "0", "non-UTF8 env must read as empty");
+        assert_eq!(lines[7], "[]", "non-UTF8 arg must read as empty");
+        assert_eq!(lines[8], "2");
+        assert_eq!(lines[9], "42");
+        assert!(fifo_still_fifo, "FIFO must not be replaced");
+        assert_eq!(
+            link_mode, 0o600,
+            "symlink write must not inherit target mode"
+        );
+        assert_eq!(target, "old");
+        assert!(long_ok, "250-char name must be writable");
+    }
+
+    #[test]
     fn http_headers_brief_example_and_parser_residuals() {
         // The brief example shape (mock loopback): env key ->
         // Authorization header -> write state -> print args.
@@ -5259,16 +5386,22 @@ int main(int argc, char **argv) {
              print(json_has(http_get(\"https://127.0.0.1:PORT/nul-cl\"), \"error\"))\n \
              print(json_has(http_get(\"https://127.0.0.1:PORT/space-colon\"), \"error\"))\n \
              t := http_get(\"https://127.0.0.1:PORT/te-param\")\n \
-             print(json_as_string(json_get(t, \"body\")))\n}\n",
-            10,
+             print(json_as_string(json_get(t, \"body\")))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/te-param-bad\"), \"error\"))\n \
+             pr := http_get_h(\"https://127.0.0.1:PORT/headers\", \
+             {\"Proxy-Authorization\": \"Basic x\"})\n \
+             print(json_as_string(json_get(pr, \"body\")))\n}\n",
+            12,
             true,
         );
         assert_eq!(code, 0, "stdout: {stdout}");
         assert_eq!(
             stdout,
-            "auth=yes|xt=yes\ntrue\ntrue\n[demo]\nauth=none|xt=yes\n\
-             auth=yes|xt=none\ntrue\nfalse\ntrue\nfalse\ntrue\n\
-             true\ntrue\ntrue\ntrue\ntrue\nnope\n"
+            "auth=yes|proxy=none|xt=yes\ntrue\ntrue\n[demo]\n\
+             auth=none|proxy=none|xt=yes\n\
+             auth=yes|proxy=none|xt=none\ntrue\nfalse\ntrue\nfalse\n\
+             true\ntrue\ntrue\ntrue\ntrue\ntrue\nnope\ntrue\n\
+             auth=yes|proxy=yes|xt=none\n"
         );
     }
 
@@ -5479,17 +5612,20 @@ int main(int argc, char **argv) {
     #[test]
     fn audit221_big_frame_guard_before_zeroing() {
         // Deferred big-frame: slot zeroing preceded the stack
-        // guard, so a 40,000-local callee under the inline
+        // guard, so a big-local callee under the inline
         // fallback segfaulted before the guard could trip.
-        // Guard first: clean exit 1 + stderr. A 60,000-local
+        // Guard first: clean exit 1 + stderr. A big-local
         // main is guarded too. Normal dedicated-stack runs of
-        // the same programs still work exactly.
+        // the same programs still work exactly. 20,000 locals
+        // since v2.4.1 (was 40k/60k): frame 160 KiB is still
+        // 2.5x the 64 KiB fallback budget at ulimit -s 512,
+        // same assertion, compile scaling is superlinear.
         let dir = test_dir("audit221-big-frame");
         let mut src = String::from("fn big(n) {\n");
-        for i in 0..40_000 {
+        for i in 0..20_000 {
             src.push_str(&format!(" x{i} := n\n"));
         }
-        src.push_str(" return x39999\n}\nfn main() { print(big(7)) }\n");
+        src.push_str(" return x19999\n}\nfn main() { print(big(7)) }\n");
         let input = write_source(&dir, "big.grass", &src);
         let out = dir.join("big");
         compile_file(&input, &out, false).expect("big program must compile");
@@ -5507,10 +5643,10 @@ int main(int argc, char **argv) {
             "clean diagnostic expected, got {stderr:?}"
         );
         let mut src = String::from("fn f(n) => n + 1\nfn main() {\n");
-        for i in 0..60_000 {
+        for i in 0..20_000 {
             src.push_str(&format!(" x{i} := f({i})\n"));
         }
-        src.push_str(" print(x59999)\n}\n");
+        src.push_str(" print(x19999)\n}\n");
         let input = write_source(&dir, "bigmain.grass", &src);
         let out = dir.join("bigmain");
         compile_file(&input, &out, false).expect("big main must compile");
@@ -5668,19 +5804,21 @@ int main(int argc, char **argv) {
     #[test]
     fn audit223_bare_main_big_frame_guarded() {
         // Big-frame sibling (audit v2.2.2): has_calls gated the
-        // wrapper/guard, so a bare main (no helper fn) with 60k
+        // wrapper/guard, so a bare main (no helper fn) with many
         // locals segfaulted at -s 512 instead of tripping cleanly.
+        // 20k locals since v2.4.1 (was 60k; same margin argument
+        // as audit221_big_frame).
         let dir = test_dir("audit223-bare-main");
         let mut src = String::from("fn main() {\n");
-        for i in 0..60_000 {
+        for i in 0..20_000 {
             src.push_str(&format!(" x{i} := {i}\n"));
         }
-        src.push_str(" print(x59999)\n}\n");
+        src.push_str(" print(x19999)\n}\n");
         let input = write_source(&dir, "prog.grass", &src);
         let out = dir.join("prog");
         compile_file(&input, &out, false).expect("bare big main must compile");
         let (stdout, code) = run_binary(&out);
-        assert_eq!((stdout.as_str(), code), ("59999\n", 0));
+        assert_eq!((stdout.as_str(), code), ("19999\n", 0));
         let mut cmd = Command::new("sh");
         cmd.env("GRASS_NO_DEDICATED_STACK", "1")
             .arg("-c")
