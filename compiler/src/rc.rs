@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{HttpOp, JsonOp};
+use crate::ast::{HttpOp, JsonOp, SysOp};
 use crate::ir::{IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam, ShapeSpec};
 use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
 
@@ -428,13 +428,19 @@ impl<'a> Infer<'a> {
                     changed |= self.scan_expr(func, arg, ctx);
                 }
             }
-            HirExpr::SysBuiltin { args, .. } => {
-                // Every usable-pack argument is a scalar
-                // (string or number); results are proven by
-                // their declared type (args array / JSON tree
-                // counted, interned strings scalar).
-                for arg in args {
-                    changed |= self.scan_expr(func, arg, Proof::scalar());
+            HirExpr::SysBuiltin { op, args, .. } => {
+                // Usable-pack arguments are scalars (string
+                // or number) except join's array (v3.2);
+                // results are proven by their declared type
+                // (args/split array / JSON tree counted,
+                // interned strings scalar).
+                for (i, arg) in args.iter().enumerate() {
+                    let ctx = if *op == SysOp::Join && i == 0 {
+                        Proof::container()
+                    } else {
+                        Proof::scalar()
+                    };
+                    changed |= self.scan_expr(func, arg, ctx);
                 }
             }
             HirExpr::JsonBuiltin { op, args, .. } => {

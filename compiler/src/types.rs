@@ -1841,6 +1841,17 @@ impl<'a> Checker<'a> {
                     SysOp::Contains | SysOp::StartsWith => {
                         (&[Ty::Str, Ty::Str], Ty::Bool)
                     }
+                    SysOp::ExitCode => (&[Ty::Int], Ty::Int),
+                    SysOp::Eprint => (&[Ty::Str], Ty::Int),
+                    SysOp::NowMs => (&[], Ty::Int),
+                    SysOp::ToString => (&[Ty::Int], Ty::Str),
+                    SysOp::Split => {
+                        (&[Ty::Str, Ty::Str], Ty::Array(Rc::new(Ty::Str)))
+                    }
+                    SysOp::Join => {
+                        (&[Ty::Array(Rc::new(Ty::Str)), Ty::Str], Ty::Str)
+                    }
+                    SysOp::ListDir => (&[Ty::Str], Ty::Json),
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {

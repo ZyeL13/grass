@@ -1,0 +1,5 @@
+fn main() {
+    print(concat("status ", to_string(200)))
+    print(to_string(0 - 42))
+    print(len(to_string(1000000)))
+}

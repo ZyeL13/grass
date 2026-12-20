@@ -379,8 +379,18 @@ saja, tanpa perubahan grammar/builtin/semantik. Audit
 v3.0.0 dikirim user 2026-12-21 (HP hijau tidak dinyatakan
 eksplisit, tidak diklaim). Detail: BUILD-REPORT §53.
 
+**v3.2.0 — usability milestone 1:** contoh CLI nyata
+`examples/monitor.grass` (flags manual, config JSON, HTTPS
+dengan key dari env, state atomik, ringkasan, exit nonzero
+saat gagal) ditulis dulu lawan bahasa v3.1.0; friksi yang
+kebukti ditutup: `exit_code`, `eprint`, `now_ms`,
+`to_string`, `split`, `join`, `list_dir`. Gap P0 tersisa
+jujur di BUILD-REPORT §54 (string equality operator,
+substring, konstruktor JSON, flag `--x=y`, path ops).
+Detail: BUILD-REPORT §54.
+
 **Yang belum:** hasil re-audit v3.0.0;
-verifikasi HP v3.1.0; optimasi elisi
+verifikasi HP v3.2.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

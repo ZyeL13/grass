@@ -517,3 +517,208 @@ word *grass_to_int(const char *text) {
         value = (word)magnitude;
     return result_ok("value", new_leaf(KIND_INT, value, 0));
 }
+
+/* ---- usability pack (v3.2) ---- */
+
+#include <dirent.h>
+
+/* exit_code(n): the one explicit exit. Clamps to 0..=255
+ * (the portable exit-status range), flushes stdio via
+ * exit(), and never returns. Every other failure in the
+ * usable pack stays an error value; a CLI script decides
+ * here, in the open, that it is done. */
+word grass_exit_code(word code) {
+    word clamped = code < 0 ? 0 : (code > 255 ? 255 : code);
+    exit((int)clamped);
+    return clamped; /* unreachable */
+}
+
+/* eprint(s): one line to stderr, returns len(s). Errors and
+ * usage text belong on stderr so stdout stays the program's
+ * actual output for pipes and cron mail. */
+word grass_eprint(const char *text) {
+    fputs(text, stderr);
+    fputc('\n', stderr);
+    return (word)strlen(text);
+}
+
+/* now_ms(): wall-clock epoch milliseconds. A wall clock can
+ * step backwards (NTP, user change); it is for timestamps
+ * and coarse elapsed checks, not a monotonic guarantee. */
+word grass_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (word)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* to_string(n): decimal text, interned like other string
+ * results. The missing half of to_int: without it a status
+ * code or count cannot enter a summary line or state file. */
+const char *grass_to_string(word value) {
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%lld", (long long)value);
+    if (len < 0) return intern("0", 1);
+    return intern(buf, (size_t)len);
+}
+
+#define SPLIT_CAP 1000000u
+#define JOIN_CAP (16u * 1024u * 1024u)
+#define LIST_DIR_CAP 10000u
+
+/* split(s, sep): pieces as a fresh array of interned
+ * strings. Empty separator is a clean exit with a message
+ * (a string result has no error-value channel, same rule
+ * as concat over its cap); more than SPLIT_CAP pieces is
+ * the same. "a,,b" keeps the empty piece; "" splits to
+ * [""] — one empty piece, never zero pieces. */
+word *grass_split(const char *text, const char *sep) {
+    size_t sep_len = strlen(sep);
+    if (sep_len == 0) {
+        puts("grass: split separator must not be empty");
+        exit(1);
+    }
+    size_t count = 1;
+    const char *scan = text;
+    while ((scan = strstr(scan, sep)) != NULL) {
+        count++;
+        if (count > SPLIT_CAP) {
+            puts("grass: split result too large (limit 1000000 pieces)");
+            exit(1);
+        }
+        scan += sep_len;
+    }
+    word *block = xmalloc((3 + count) * sizeof(word));
+    block[0] = 1;
+    block[1] = (word)count;
+    block[2] = 0; /* scalar children */
+    const char *start = text;
+    for (size_t i = 0; i < count; i++) {
+        const char *hit = strstr(start, sep);
+        size_t len = hit ? (size_t)(hit - start) : strlen(start);
+        block[3 + i] = (word)(intptr_t)intern(start, len);
+        if (hit) start = hit + sep_len;
+    }
+    return block;
+}
+
+/* join(parts, sep): one interned string. Over JOIN_CAP is
+ * a clean exit with a message, like concat. The array is
+ * read, never mutated or retained. */
+const char *grass_join(const word *parts, const char *sep) {
+    word count = parts[1];
+    size_t sep_len = strlen(sep);
+    size_t total = 0;
+    for (word i = 0; i < count; i++) {
+        const char *piece = (const char *)(intptr_t)parts[3 + i];
+        total += strlen(piece);
+        if (i + 1 < count) total += sep_len;
+        if (total > JOIN_CAP) {
+            puts("grass: join result too large (limit 16 MiB)");
+            exit(1);
+        }
+    }
+    char *joined = xmalloc(total + 1);
+    size_t at = 0;
+    for (word i = 0; i < count; i++) {
+        const char *piece = (const char *)(intptr_t)parts[3 + i];
+        size_t len = strlen(piece);
+        memcpy(joined + at, piece, len);
+        at += len;
+        if (i + 1 < count) {
+            memcpy(joined + at, sep, sep_len);
+            at += sep_len;
+        }
+    }
+    joined[at] = '\0';
+    const char *result = intern(joined, total);
+    free(joined);
+    return result;
+}
+
+static int cmp_names(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* list_dir(path): {"ok": true, "entries": [...]} with entry
+ * names sorted bytewise (deterministic, unlike readdir
+ * order), "." and ".." excluded, names only (no path
+ * prefix). Failure is an error value, never an exit:
+ * missing/not-a-directory, more than LIST_DIR_CAP entries,
+ * or a name that is not valid UTF-8 text. Names live inside
+ * the JSON tree (owned), not interned. */
+word *grass_list_dir(const char *path) {
+    if (!path[0])
+        return result_error("list_dir failed: empty path");
+    DIR *dir = opendir(path);
+    if (!dir) return result_errno("list_dir failed", errno);
+    char **names = NULL;
+    size_t count = 0, cap = 0;
+    int failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno != 0) failed = errno;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        if (count >= LIST_DIR_CAP) {
+            failed = -1;
+            break;
+        }
+        if (!valid_utf8_text((const unsigned char *)name,
+                             strlen(name))) {
+            failed = -2;
+            break;
+        }
+        if (count == cap) {
+            cap = cap ? cap * 2 : 64;
+            char **grown = realloc(names, cap * sizeof(*grown));
+            if (!grown) oom();
+            names = grown;
+        }
+        names[count++] = xstrdup(name);
+    }
+    closedir(dir);
+    if (failed) {
+        for (size_t i = 0; i < count; i++) free(names[i]);
+        free(names);
+        if (failed == -1)
+            return result_error(
+                "list_dir failed: too many entries (limit 10000)");
+        if (failed == -2)
+            return result_error(
+                "list_dir failed: entry name is not valid UTF-8 text");
+        return result_errno("list_dir failed", failed);
+    }
+    qsort(names, count, sizeof(*names), cmp_names);
+    /* entries: JSON array node, children are string leaves
+     * owning the name copies. */
+    word *entries = xmalloc((5 + count) * sizeof(word));
+    entries[0] = 1;
+    entries[1] = (word)count;
+    entries[2] = SHAPE_BRANCH;
+    entries[3] = 4; /* array */
+    entries[4] = 0;
+    for (size_t i = 0; i < count; i++)
+        entries[5 + i] = (word)(intptr_t)new_leaf(
+            KIND_STRING, (word)(intptr_t)names[i],
+            (word)strlen(names[i]));
+    free(names);
+    /* {"ok": true, "entries": [...]} — result_ok takes a
+     * leaf; entries is a branch, so build the object here
+     * with the same layout. */
+    word *node = xmalloc((5 + 4) * sizeof(word));
+    node[0] = 1;
+    node[1] = 2;
+    node[2] = SHAPE_BRANCH;
+    node[3] = 5; /* object */
+    node[4] = 0;
+    node[5] = (word)(intptr_t)xstrdup("ok");
+    node[6] = (word)(intptr_t)new_leaf(KIND_BOOL, 1, 0);
+    node[7] = (word)(intptr_t)xstrdup("entries");
+    node[8] = (word)(intptr_t)entries;
+    return node;
+}

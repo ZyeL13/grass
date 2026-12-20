@@ -112,11 +112,12 @@ KEYWORDS = {
     # oracle-modelled; args/env/file/http depend on the host
     # and stay out of the harness bound (stated in README).
     "concat", "contains", "starts_with", "trim", "to_int",
-    "sleep_ms",
+    "sleep_ms", "split", "join", "to_string",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
-    "to_int": 1, "sleep_ms": 1,
+    "to_int": 1, "sleep_ms": 1, "split": 2, "join": 2,
+    "to_string": 1,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
@@ -1043,9 +1044,22 @@ class Oracle:
             if not is_int(args[0]):
                 raise GrassError("sleep_ms of non-int")
             return max(0, min(60000, args[0]))
+        if op == "to_string":
+            if not is_int(args[0]):
+                raise GrassError("to_string of non-int")
+            return str(args[0])
+        if op == "join":
+            if not isinstance(args[0], list) or not isinstance(args[1], str):
+                raise GrassError("join of non-array/string")
+            return args[1].join(args[0])
         for a in args:
             if not isinstance(a, str):
                 raise GrassError(f"{op} of non-string")
+        if op == "split":
+            if args[1] == "":
+                self.out("grass: split separator must not be empty\n")
+                raise Trap(1)
+            return args[0].split(args[1])
         if op == "concat":
             return args[0] + args[1]
         if op == "contains":

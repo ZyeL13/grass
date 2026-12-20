@@ -1,0 +1,93 @@
+# monitor.grass — a real CLI program (v3.2 usability test):
+# read a JSON config file, call an HTTPS API with a key from
+# the environment, save state atomically, print a summary,
+# exit nonzero on failure. No Python escape hatch.
+#
+# Usage: monitor [--config PATH] [--state PATH] [--help]
+# Config JSON: {"url": "https://...", "key_env": "API_KEY"}
+# The key is read from the named environment variable and
+# sent as an Authorization header; it is never printed.
+# String equality has no operator in Grass, so eq() spells
+# it with starts_with + len (len alone pins an array).
+fn eq(a, b) => starts_with(a, b) && len(a) == len(b)
+
+fn fail(msg) {
+    written := eprint(concat("monitor: ", msg))
+    return exit_code(1)
+}
+
+fn run() {
+    config_path := "monitor.json"
+    state_path := "monitor-state.json"
+    argv := args()
+    i := 0
+    while i < len(argv) {
+        arg := argv[i]
+        if eq(arg, "--help") {
+            print("usage: monitor [--config PATH] [--state PATH]")
+            print("config: {\"url\": \"https://...\", \"key_env\": \"API_KEY\"}")
+            return exit_code(0)
+        } else if eq(arg, "--config") {
+            if i + 1 >= len(argv) {
+                return fail("--config needs a path")
+            }
+            config_path = argv[i + 1]
+            i = i + 2
+        } else if eq(arg, "--state") {
+            if i + 1 >= len(argv) {
+                return fail("--state needs a path")
+            }
+            state_path = argv[i + 1]
+            i = i + 2
+        } else {
+            return fail(concat("unknown argument: ", arg))
+        }
+    }
+    raw := read_file(config_path)
+    if json_has(raw, "error") {
+        return fail(concat("cannot read config: ", json_as_string(json_get(raw, "error"))))
+    }
+    cfg := json_parse(json_as_string(json_get(raw, "content")))
+    if eq(json_kind(cfg), "object") == false {
+        return fail("config is not a JSON object")
+    }
+    if json_has(cfg, "url") == false {
+        return fail("config has no \"url\"")
+    }
+    url := json_as_string(json_get(cfg, "url"))
+    key := ""
+    if json_has(cfg, "key_env") {
+        key = env(json_as_string(json_get(cfg, "key_env")))
+    }
+    started := now_ms()
+    r := http_get_h(url, {"Authorization": concat("Bearer ", key)})
+    elapsed := now_ms() - started
+    if json_has(r, "error") {
+        return fail(concat("request failed: ", json_as_string(json_get(r, "error"))))
+    }
+    status := json_as_int(json_get(r, "status"))
+    body := json_as_string(json_get(r, "body"))
+    # State is the response JSON plus when it was checked.
+    # There is no JSON constructor yet, so the timestamp is
+    # spliced in as text; url/body stay inside the stringify
+    # output, correctly escaped by the runtime.
+    state := concat("{\"checked_ms\": ", to_string(now_ms()))
+    state = concat(state, ", \"response\": ")
+    state = concat(state, json_stringify(r))
+    state = concat(state, "}")
+    w := write_file(state_path, state)
+    if json_has(w, "error") {
+        return fail(concat("cannot write state: ", json_as_string(json_get(w, "error"))))
+    }
+    print(concat(concat("status ", to_string(status)), concat(" in ", concat(to_string(elapsed), " ms"))))
+    print(concat("body bytes: ", to_string(len(body))))
+    if status < 200 || status >= 300 {
+        return fail("non-2xx status")
+    }
+    return exit_code(0)
+}
+
+fn main() {
+    done := exit_code(run())
+    print(done)
+}

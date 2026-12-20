@@ -215,6 +215,13 @@ pub enum SysOp {
     StartsWith,
     Trim,
     ToInt,
+    ExitCode,
+    Eprint,
+    NowMs,
+    ToString,
+    Split,
+    Join,
+    ListDir,
 }
 
 impl SysOp {
@@ -230,12 +237,24 @@ impl SysOp {
             SysOp::StartsWith => "starts_with",
             SysOp::Trim => "trim",
             SysOp::ToInt => "to_int",
+            SysOp::ExitCode => "exit_code",
+            SysOp::Eprint => "eprint",
+            SysOp::NowMs => "now_ms",
+            SysOp::ToString => "to_string",
+            SysOp::Split => "split",
+            SysOp::Join => "join",
+            SysOp::ListDir => "list_dir",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            SysOp::Args => 0,
-            SysOp::WriteFile | SysOp::Concat | SysOp::Contains | SysOp::StartsWith => 2,
+            SysOp::Args | SysOp::NowMs => 0,
+            SysOp::WriteFile
+            | SysOp::Concat
+            | SysOp::Contains
+            | SysOp::StartsWith
+            | SysOp::Split
+            | SysOp::Join => 2,
             _ => 1,
         }
     }
@@ -519,6 +538,13 @@ fn describe_token(t: &Token) -> String {
         TokenKind::StartsWith => "'starts_with'".to_string(),
         TokenKind::Trim => "'trim'".to_string(),
         TokenKind::ToInt => "'to_int'".to_string(),
+        TokenKind::ExitCode => "'exit_code'".to_string(),
+        TokenKind::Eprint => "'eprint'".to_string(),
+        TokenKind::NowMs => "'now_ms'".to_string(),
+        TokenKind::ToString => "'to_string'".to_string(),
+        TokenKind::Split => "'split'".to_string(),
+        TokenKind::Join => "'join'".to_string(),
+        TokenKind::ListDir => "'list_dir'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1553,7 +1579,14 @@ impl<'a> Parser<'a> {
             | TokenKind::Contains
             | TokenKind::StartsWith
             | TokenKind::Trim
-            | TokenKind::ToInt => {
+            | TokenKind::ToInt
+            | TokenKind::ExitCode
+            | TokenKind::Eprint
+            | TokenKind::NowMs
+            | TokenKind::ToString
+            | TokenKind::Split
+            | TokenKind::Join
+            | TokenKind::ListDir => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1564,7 +1597,14 @@ impl<'a> Parser<'a> {
                     TokenKind::Contains => SysOp::Contains,
                     TokenKind::StartsWith => SysOp::StartsWith,
                     TokenKind::Trim => SysOp::Trim,
-                    _ => SysOp::ToInt,
+                    TokenKind::ToInt => SysOp::ToInt,
+                    TokenKind::ExitCode => SysOp::ExitCode,
+                    TokenKind::Eprint => SysOp::Eprint,
+                    TokenKind::NowMs => SysOp::NowMs,
+                    TokenKind::ToString => SysOp::ToString,
+                    TokenKind::Split => SysOp::Split,
+                    TokenKind::Join => SysOp::Join,
+                    _ => SysOp::ListDir,
                 };
                 let name = op.name();
                 self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;

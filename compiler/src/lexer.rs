@@ -95,6 +95,15 @@ pub enum TokenKind {
     StartsWith,
     Trim,
     ToInt,
+    /// Usability builtins (v3.2): exit_code / eprint /
+    /// now_ms / to_string / split / join / list_dir.
+    ExitCode,
+    Eprint,
+    NowMs,
+    ToString,
+    Split,
+    Join,
+    ListDir,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -489,6 +498,13 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "starts_with" => TokenKind::StartsWith,
                     "trim" => TokenKind::Trim,
                     "to_int" => TokenKind::ToInt,
+                    "exit_code" => TokenKind::ExitCode,
+                    "eprint" => TokenKind::Eprint,
+                    "now_ms" => TokenKind::NowMs,
+                    "to_string" => TokenKind::ToString,
+                    "split" => TokenKind::Split,
+                    "join" => TokenKind::Join,
+                    "list_dir" => TokenKind::ListDir,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

@@ -2929,3 +2929,92 @@ vet, gofmt, fmt clean. The v3.0.0 re-audit was sent by the
 user on 2026-12-21; phone green was not explicitly stated
 and is not claimed. Phone v3.1.0 NOT VERIFIED: expect
 banner v3.1.0, Rust 244, Go 24, harness 573/573 `rss`.
+
+## 54. Usability milestone 1 — monitor example + CLI/string/dir builtins (v3.2.0, 2026-12-21)
+
+Xu Lounge task XU-20261221-002 (ye builder, Tumbal auditor):
+shift from "compiler that passes tests" to "language a
+program can be built in". Method: write the real program
+first, against v3.1.0, and let its friction choose the
+slice. `examples/monitor.grass` is that program: manual
+flag parsing (`--config`, `--state`, `--help`), JSON config
+from `read_file`, HTTPS call with an env-held key as an
+Authorization header, atomic state via `write_file`,
+summary on stdout, errors on stderr, nonzero exit on
+failure. No Python escape hatch.
+
+Friction proven by execution against v3.1.0, in the order
+it blocked the example:
+
+1. No exit code: a failed monitor exited 0; cron could not
+   see failure. `main` cannot `return` a code either.
+2. No stderr: errors polluted stdout, the pipe/cron channel.
+3. No clock: no timestamp in state, no elapsed time.
+4. No int-to-string: a status code could not enter a
+   summary line or state text (`to_int` had no inverse).
+5. No split/join: CSV-ish config/targets needed hand loops
+   with no substring primitive to build them from.
+6. No directory listing: file automation could read a
+   named file but not discover files.
+7. String `==` is a compile error; exact flag matching
+   needs an `eq()` helper (`starts_with` + `len`, in that
+   order — `len` alone pins an array). Workable, recorded
+   as remaining gap, not fixed here.
+8. No JSON constructor: state splices `checked_ms` as text
+   around `json_stringify(response)`; url/body stay
+   runtime-escaped, but composing JSON is still textual.
+
+Slice shipped (all keywords, fixed signatures, type errors
+name the fix; failure stays a value except the one explicit
+exit): `exit_code(n)` clamps 0..=255, flushes, never
+returns; `eprint(s)` one stderr line, returns `len(s)`;
+`now_ms()` wall-clock epoch ms (can step backwards, stated);
+`to_string(n)` decimal, interned; `split(s, sep)` fresh
+array of interned pieces (empty piece kept, `""` → one
+empty piece; empty separator or >1,000,000 pieces is a
+clean exit with a message, the concat no-error-channel
+rule); `join(parts, sep)` interned, >16 MiB clean exit;
+`list_dir(path)` JSON `{"ok": true, "entries": [...]}` names
+sorted bytewise, `.`/`..` excluded, >10,000 entries or a
+non-UTF-8 name or missing/not-a-directory is an error
+value. `join`'s array argument is container-proven in the
+RC scan; split/list_dir results are owned containers,
+string results interned — same discipline as v2.4.
+
+Monitor verified by execution in the VM: `--help` exit 0;
+unknown flag, missing config, and connection-refused each
+print `monitor: ...` to stderr and exit 1; the env key is
+never printed. Success-path HTTPS could not run in the VM
+(egress proxy breaks TLS to example.com: "wrong version
+number"); the loopback-TLS success path is covered by the
+existing HTTP tests, and the example's success branch is
+compile-verified only — stated, not claimed.
+
+P0 gap audit (brief areas vs honest status after v3.2.0):
+
+| P0 area | Status |
+| --- | --- |
+| Error handling | Error values + context strings work end to end (monitor); no Result type, no `?` propagation — manual `json_has(error)` checks remain |
+| Stdlib file/dir/path | read/write/list_dir done; no path ops (join/basename), no mkdir/remove/rename, no append |
+| Stdlib string | concat/contains/starts_with/trim/split/join/to_string done; no substring/slice, replace, upper/lower, string `==` |
+| Stdlib time/env | now_ms/sleep_ms/env done; no date formatting, no monotonic clock |
+| Data structures | Maps O(n) linear (stated), arrays homogeneous, JSON parse-only (no constructor/mutation) |
+| CLI arguments | args + manual flags + help + exit_code + eprint done; `--flag=value` needs substring/split-max, no flag library |
+
+Tests: +3 Rust (`usability_string_and_time_builtins`,
+`usability_exit_code_and_eprint`,
+`usability_list_dir_sorted_and_errors`) plus 7 type-error
+cases in the existing table; harness corpus +2
+deterministic programs (split/join, to_string; oracle
+modelled), corpus 60 → 62, harness 573 → 575. Counts:
+271 tests (247 Rust + 24 Go), harness 575/575 VA and
+forced RSS, leak-allowed 0; clippy `-D warnings`, vet,
+gofmt, fmt clean. Phone v3.2.0 NOT VERIFIED: expect banner
+v3.2.0, Rust 247, Go 24, harness 575/575 `rss`. Not pushed
+(yellow: separate approval).
+Gate note: the first two default-threads=4 runs went red on
+the parallel HTTP loopback tests — the leak test set
+SSL_CERT_FILE on the test process and removed it while
+sibling tests' children inherited it. Fixed at the
+mechanism: capped runner takes per-child env
+(`compile_and_run_capped_env`); default gate then green.

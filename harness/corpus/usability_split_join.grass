@@ -1,0 +1,8 @@
+fn main() {
+    parts := split("api,web,db", ",")
+    print(parts)
+    print(len(parts))
+    print(join(parts, " + "))
+    print(join(split("a=b=c", "="), "/"))
+    print(split("x,,y", ","))
+}

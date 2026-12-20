@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.1.0";
+const VERSION: &str = "3.2.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.1.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.2.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -2550,6 +2550,10 @@ mod tests {
     }
 
     fn run_rss_capped(out: &Path, cap_kb: u64) -> (String, i32) {
+        run_rss_capped_env(out, cap_kb, &[])
+    }
+
+    fn run_rss_capped_env(out: &Path, cap_kb: u64, envs: &[(&str, &Path)]) -> (String, i32) {
         // Stdout goes to a file, never a pipe read after exit
         // (v2.1.5): the pipe version deadlocked on any program
         // printing more than the pipe buffer (~64 KB) — child
@@ -2563,7 +2567,11 @@ mod tests {
         let allowance_kb = cap_kb / 2;
         let out_file = out.with_extension("rss-stdout");
         let stdout_file = std::fs::File::create(&out_file).expect("create RSS stdout capture");
-        let mut child = Command::new(out)
+        let mut command = Command::new(out);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
             .stdout(stdout_file)
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2634,6 +2642,22 @@ mod tests {
         cap_kb: u64,
         force: Option<CapMode>,
     ) -> (String, i32) {
+        compile_and_run_capped_env(name, src, cap_kb, force, &[])
+    }
+
+    /// Like `compile_and_run_capped_mode`, with extra
+    /// environment for the child only. The HTTP leak test
+    /// passes SSL_CERT_FILE this way: setting it on this
+    /// process raced the other parallel HTTP tests, whose
+    /// children inherited it and then lost it mid-flight
+    /// (v3.2.0 gate flake at threads=4).
+    fn compile_and_run_capped_env(
+        name: &str,
+        src: &str,
+        cap_kb: u64,
+        force: Option<CapMode>,
+        envs: &[(&str, &Path)],
+    ) -> (String, i32) {
         let dir = test_dir(name);
         let input = write_source(&dir, "prog.grass", src);
         let out = dir.join("prog");
@@ -2642,6 +2666,9 @@ mod tests {
             CapMode::Va => {
                 let script = format!("ulimit -v {cap_kb} && exec {}", out.display());
                 let mut cmd = Command::new("sh");
+                for (key, value) in envs {
+                    cmd.env(key, value);
+                }
                 cmd.arg("-c").arg(script);
                 run_bounded_capture(
                     cmd,
@@ -2650,7 +2677,7 @@ mod tests {
                     120,
                 )
             }
-            CapMode::Rss => run_rss_capped(&out, cap_kb),
+            CapMode::Rss => run_rss_capped_env(&out, cap_kb, envs),
         };
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -4985,10 +5012,9 @@ int main(int argc, char **argv) {
             assert!(std::time::Instant::now() < deadline, "leak server port");
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        // The capped runner inherits this process's env; the
-        // other HTTP tests set SSL_CERT_FILE explicitly on
-        // their child, so this cannot redirect them.
-        std::env::set_var("SSL_CERT_FILE", dir.join("ca.pem"));
+        // SSL_CERT_FILE goes to the child only (see
+        // compile_and_run_capped_env): process-global env
+        // raced the parallel HTTP tests.
         let src = format!(
             "fn main() {{\n \
              i := 0\n s := 0\n \
@@ -4999,9 +5025,14 @@ int main(int argc, char **argv) {
              i = i + 1\n }}\n \
              print(s + json_as_int(json_get(r, \"status\")))\n}}\n"
         );
-        let (stdout, code) =
-            compile_and_run_capped_mode("http-leak", &src, 32768, Some(CapMode::Rss));
-        std::env::remove_var("SSL_CERT_FILE");
+        let ca = dir.join("ca.pem");
+        let (stdout, code) = compile_and_run_capped_env(
+            "http-leak",
+            &src,
+            32768,
+            Some(CapMode::Rss),
+            &[("SSL_CERT_FILE", &ca)],
+        );
         let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match server.try_wait().expect("wait leak server") {
@@ -5158,6 +5189,92 @@ int main(int argc, char **argv) {
         );
     }
 
+    // ---- usability pack (v3.2): exit_code / eprint /
+    // now_ms / to_string / split / join / list_dir, from
+    // the monitor.grass friction audit ----
+
+    #[test]
+    fn usability_string_and_time_builtins() {
+        let (stdout, code) = compile_and_run(
+            "usability-strings",
+            "fn main() {\n \
+             print(split(\"a,,b,c\", \",\"))\n \
+             print(split(\"\", \",\"))\n \
+             print(split(\"abc\", \"x\"))\n \
+             print(join([\"x\", \"y\", \"z\"], \"-\"))\n \
+             print(join(split(\"a=b=c\", \"=\"), \"/\"))\n \
+             print(len(join([], \",\")))\n \
+             print(to_string(0))\n print(to_string(-42))\n \
+             print(to_string(9223372036854775807))\n \
+             print(now_ms() > 1700000000000)\n \
+             print(now_ms() >= now_ms())\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "[a, , b, c]\n[]\n[abc]\nx-y-z\na/b/c\n0\n0\n-42\n9223372036854775807\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn usability_exit_code_and_eprint() {
+        // exit_code is the explicit exit: code clamped,
+        // stdout flushed, nothing after it runs. eprint
+        // goes to stderr and returns the byte length.
+        let (stdout, stderr, code) = compile_and_run_capture(
+            "usability-exit",
+            "fn fail(msg) {\n written := eprint(msg)\n \
+             print(written)\n return exit_code(300)\n}\n\
+             fn main() {\n print(\"before\")\n \
+             done := fail(\"boom\")\n print(done)\n}\n",
+        );
+        assert_eq!(code, 255);
+        assert_eq!(stdout, "before\n4\n");
+        assert_eq!(stderr, "boom\n");
+        let (stdout, stderr, code) = compile_and_run_capture(
+            "usability-exit-neg",
+            "fn main() { done := exit_code(-3) print(done) }\n",
+        );
+        assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+        // Empty split separator: clean exit, named limit.
+        let (stdout, code) = compile_and_run(
+            "usability-split-empty-sep",
+            "fn main() { print(split(\"abc\", \"\")) }\n",
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "grass: split separator must not be empty\n");
+    }
+
+    #[test]
+    fn usability_list_dir_sorted_and_errors() {
+        let dir = test_dir("usability-listdir");
+        let sub = dir.join("entries");
+        std::fs::create_dir_all(&sub).expect("mkdir entries");
+        for name in ["b.txt", "a.txt", "c"] {
+            std::fs::write(sub.join(name), "x").expect("write entry");
+        }
+        let src = format!(
+            "fn main() {{\n \
+             d := list_dir(\"{}\")\n \
+             print(json_len(json_get(d, \"entries\")))\n \
+             print(json_as_string(json_at(json_get(d, \"entries\"), 0)))\n \
+             print(json_as_string(json_at(json_get(d, \"entries\"), 2)))\n \
+             print(list_dir(\"/nonexistent-dir-xyz\"))\n \
+             print(list_dir(\"\"))\n}}\n",
+            sub.display()
+        );
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let (stdout, code) = run_binary(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "3\na.txt\nc\n{\"error\":\"list_dir failed: No such file or directory\"}\n{\"error\":\"list_dir failed: empty path\"}\n"
+        );
+    }
+
     #[test]
     fn usable_type_errors_name_the_fix() {
         for (name, src, needle) in [
@@ -5210,6 +5327,41 @@ int main(int argc, char **argv) {
                 "u-toint",
                 "fn main() { print(to_int(1)) }\n",
                 "to_int(...) needs a string",
+            ),
+            (
+                "u-exit",
+                "fn main() { print(exit_code(\"x\")) }\n",
+                "exit_code(...) needs a number",
+            ),
+            (
+                "u-eprint",
+                "fn main() { print(eprint(1)) }\n",
+                "eprint(...) needs a string",
+            ),
+            (
+                "u-tostring",
+                "fn main() { print(to_string(\"x\")) }\n",
+                "to_string(...) needs a number",
+            ),
+            (
+                "u-split",
+                "fn main() { print(split(1, \",\")) }\n",
+                "split(...) needs a string",
+            ),
+            (
+                "u-join",
+                "fn main() { print(join(\"x\", \",\")) }\n",
+                "join(...) needs an array of strings",
+            ),
+            (
+                "u-join-elem",
+                "fn main() { print(join([1], \",\")) }\n",
+                "join(...) needs an array of strings",
+            ),
+            (
+                "u-listdir",
+                "fn main() { print(list_dir(1)) }\n",
+                "list_dir(...) needs a string",
             ),
             (
                 "u-geth",

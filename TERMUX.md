@@ -237,10 +237,13 @@ changes only as a new major; honest limits unchanged) and
 makes that probe consistency-based. The v3.0.0 re-audit was
 sent by the user on 2026-12-21 (phone green not explicitly
 stated, not claimed). v3.1.0 adds the terminal identity
-(presentation only). Phone v3.1.0 is NOT VERIFIED until
-`test.sh` runs green on the phone (268 tests + 573-program
-harness; expect banner v3.1.0, Rust 244, Go 24, harness
-573/573;
+(presentation only); phone v3.1.0 was not verified before
+v3.2.0 superseded it. v3.2.0 adds the usability builtins
+(exit_code/eprint/now_ms/to_string/split/join/list_dir) and
+examples/monitor.grass. Phone v3.2.0 is NOT VERIFIED until
+`test.sh` runs green on the phone (271 tests + 575-program
+harness; expect banner v3.2.0, Rust 247, Go 24, harness
+575/575;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.1.0**. Repo:
+Current version: **v3.2.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -381,7 +381,36 @@ fn main() {
   interned, bounded by the distinct strings the program
   produces — the same stated trade-off as `json_as_string`.
 
-See `examples/usable.grass`.
+- `exit_code(n)` (v3.2) — the one explicit exit: clamps to
+  0..=255, flushes output, never returns. Every other failure
+  stays an error value; a CLI script decides here, in the open,
+  that it is done, so cron and shell pipelines can see failure.
+- `eprint(s)` (v3.2) — one line to stderr, returns `len(s)`.
+  Errors and usage belong on stderr; stdout stays the program's
+  actual output.
+- `now_ms()` (v3.2) — wall-clock epoch milliseconds for
+  timestamps and coarse elapsed checks. A wall clock can step
+  backwards; it is not a monotonic guarantee.
+- `to_string(n)` (v3.2) — decimal text, the missing half of
+  `to_int`: a status code or count can enter a summary line or
+  a state file.
+- `split(s, sep)` / `join(parts, sep)` (v3.2) — pieces as a
+  fresh array of interned strings (`"a,,b"` keeps the empty
+  piece; `""` splits to one empty piece), joined back into one
+  interned string. An empty separator, over 1,000,000 pieces,
+  or a join over 16 MiB is a clean exit with a message, the
+  same no-error-channel rule as `concat`.
+- `list_dir(path)` (v3.2) — `{"ok": true, "entries": [...]}`
+  with names sorted bytewise (deterministic, unlike raw
+  directory order), `.`/`..` excluded, names only. Missing or
+  not a directory, over 10,000 entries, or a non-UTF-8 name is
+  an error value, never an exit. Names live in the JSON tree,
+  not the intern table.
+
+See `examples/usable.grass` and `examples/monitor.grass` — a
+complete CLI program (flags, config file, HTTPS call with an
+env key, atomic state, summary, nonzero exit on failure) with
+no Python escape hatch.
 
 ## What Grass refuses
 
@@ -577,19 +606,19 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **268 automated tests** (244 Rust + 24 Go) plus a
-  **573-program proof harness** (`harness/`): an independent
+- **271 automated tests** (247 Rust + 24 Go) plus a
+  **575-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  60-program corpus (audit triggers plus deterministic
-  usable-pack string shapes; args/env/file/HTTP depend on the
+  62-program corpus (audit triggers plus deterministic
+  usable-pack/usability string shapes; args/env/file/HTTP depend on the
   host and stay outside the harness bound), and 39 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 573/573
+  then-334 programs); under reference counting it passes 575/575
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -617,9 +646,10 @@ is bounded by the evidence:
   consistency-based (above) without weakening the claim.
   The v3.0.0 re-audit was sent by the user on 2026-12-21
   (phone green was not explicitly stated, so it is not
-  claimed here). **Phone v3.1.0 NOT VERIFIED** until
-  `test.sh` runs green on the phone (expect banner v3.1.0,
-  Rust 244, Go 24, harness 573/573 `rss`).
+  claimed here). Phone v3.1.0 was not verified before v3.2.0
+  superseded it. **Phone v3.2.0 NOT VERIFIED** until
+  `test.sh` runs green on the phone (expect banner v3.2.0,
+  Rust 247, Go 24, harness 575/575 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -679,7 +709,8 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `del`, `for`, `in`, `break`, `continue`, `return`, the
 `json_*` / `http_*` builtins, and the usable-pack builtins
 (`args`, `env`, `read_file`, `write_file`, `sleep_ms`, `concat`,
-`contains`, `starts_with`, `trim`, `to_int`) — variables cannot
+`contains`, `starts_with`, `trim`, `to_int`, `exit_code`,
+`eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`) — variables cannot
 take those names.
 
 ## How it's built
@@ -718,7 +749,7 @@ grass/
 ├── ROADMAP.md           principles, pipeline, version plan
 ├── BUILD-REPORT.md      what was actually verified, and how
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
-├── examples/            proof programs (hello … sieve, maps, json, http, usable)
+├── examples/            proof programs (hello … sieve, maps, json, http, usable, monitor)
 ├── cmd/grass/           Go CLI (module `grass`)
 ├── compiler/            Rust compiler core (crate `grassc`)
 │   └── src/             lexer, parser, types, rc, ir, codegen,
@@ -736,7 +767,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-268 automated tests (244 Rust + 24 Go) plus the 573-program proof
+271 automated tests (247 Rust + 24 Go) plus the 575-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and
