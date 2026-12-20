@@ -2639,3 +2639,38 @@ Counts: 253 tests (232 Rust + 21 Go), harness 569/569.
 Phone v2.3.2 NOT VERIFIED: expect banner v2.3.2, Rust
 232, Go 21, harness 569/569 `rss`, OUT-OF-CLAIM at
 32 KiB, fallback asserted 2/3.
+
+## 49. README rewrite — Grass's own character (docs-only, v2.3.2, 2026-12-20)
+
+Owner request: the README led with "Rust-inspired safety with
+Go-level simplicity, Python-inspired syntax" and an architecture
+diagram, reading as a Go/Rust wrapper rather than a language with
+its own character. Rewritten (849 -> 641 lines) to lead with
+identity and philosophy: Touch the Grass, "Memory safe. Developer
+sane. Touch grass.", automation/agentic workflow on Android/
+Termux first-class, compiler-must-be-trustworthy before an agent
+runs generated code, "asks before it assumes" (with the dialog
+retirement stated plainly), compiler shows cost, human
+confirmation is not a memory-safety proof. Then a language tour
+(functions/inference, let/:=, arrays/maps, RC sharing, JSON,
+HTTP), a "What Grass refuses" section (no insecure TLS, no silent
+truncation, no hidden cost, no ownership guessing), honest limits,
+install (Termux + Linux), status/evidence, grammar, and the
+Go/Rust/Cranelift architecture demoted to a short "How it's built"
+section framed as implementation choice. Comments in snippets
+corrected to `#` (the old README showed `//`).
+
+No factual claim changed: counts 253 tests / harness 569, HTTP
+bounds (30s/4MiB/64KiB/5 redirects, https-only), JSON
+integer-only, recursion/startup-floor scope, audit history
+(rounds 4-11 REJECT, RC v2.0.0, PASS WITH WARNINGS since), phone
+v2.3.1 GREEN / v2.3.2 NOT VERIFIED. Per-version phone/audit detail
+condensed into the status section; full record remains in this
+file (§40-48). No other doc links to README headings (checked),
+so no stale references.
+
+Verification: all 7 ```grass snippets extracted and checked with
+the built CLI — 6 compile (HTTP snippet compile-only, no network),
+5 run with the exact output shown in the README, the immutable
+snippet fails with the documented diagnostic. Version stays
+2.3.2 (docs-only). test.sh result recorded in the commit body.
