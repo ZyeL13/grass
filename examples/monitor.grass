@@ -7,9 +7,7 @@
 # Config JSON: {"url": "https://...", "key_env": "API_KEY"}
 # The key is read from the named environment variable and
 # sent as an Authorization header; it is never printed.
-# String equality has no operator in Grass, so eq() spells
-# it with starts_with + len (len alone pins an array).
-fn eq(a, b) => starts_with(a, b) && len(a) == len(b)
+# String == is exact byte equality (v3.3).
 
 fn fail(msg) {
     written := eprint(concat("monitor: ", msg))
@@ -23,17 +21,17 @@ fn run() {
     i := 0
     while i < len(argv) {
         arg := argv[i]
-        if eq(arg, "--help") {
+        if arg == "--help" {
             print("usage: monitor [--config PATH] [--state PATH]")
             print("config: {\"url\": \"https://...\", \"key_env\": \"API_KEY\"}")
             return exit_code(0)
-        } else if eq(arg, "--config") {
+        } else if arg == "--config" {
             if i + 1 >= len(argv) {
                 return fail("--config needs a path")
             }
             config_path = argv[i + 1]
             i = i + 2
-        } else if eq(arg, "--state") {
+        } else if arg == "--state" {
             if i + 1 >= len(argv) {
                 return fail("--state needs a path")
             }
@@ -48,7 +46,7 @@ fn run() {
         return fail(concat("cannot read config: ", json_as_string(json_get(raw, "error"))))
     }
     cfg := json_parse(json_as_string(json_get(raw, "content")))
-    if eq(json_kind(cfg), "object") == false {
+    if json_kind(cfg) != "object" {
         return fail("config is not a JSON object")
     }
     if json_has(cfg, "url") == false {

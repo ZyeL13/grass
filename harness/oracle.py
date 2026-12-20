@@ -1176,9 +1176,13 @@ class Oracle:
             r = abs(a) % abs(b)
             return -r if a < 0 else r
         if op in ("==", "!="):
-            if isinstance(a, (list, dict, str, JsonVal)) or \
-                    isinstance(b, (list, dict, str, JsonVal)):
-                raise GrassError("no string/array/map/JSON comparison in Grass")
+            # v3.3: string == / != is exact byte equality;
+            # array/map/JSON equality stays refused.
+            if isinstance(a, (list, dict, JsonVal)) or \
+                    isinstance(b, (list, dict, JsonVal)):
+                raise GrassError("no array/map/JSON comparison in Grass")
+            if isinstance(a, str) != isinstance(b, str):
+                raise GrassError("string compared with non-string")
             return (a == b) if op == "==" else (a != b)
         if op in ("<", "<=", ">", ">="):
             if not (is_int(a) and is_int(b)):

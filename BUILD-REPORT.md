@@ -3018,3 +3018,40 @@ SSL_CERT_FILE on the test process and removed it while
 sibling tests' children inherited it. Fixed at the
 mechanism: capped runner takes per-child env
 (`compile_and_run_capped_env`); default gate then green.
+
+## 55. String equality (v3.3.0, 2026-12-21)
+
+External patch (`grass-string-equality` patch, applied with
+`patch -p1` after dry-run) plus release finishing. `==`/`!=`
+on strings is exact byte equality: strings are NUL-free by
+construction (every producer rejects NUL), so the runtime
+helper `grass_str_eq` is a plain `strcmp`. Lowered as an
+internal sys builtin (`SysOp::StrEq`, never a user-visible
+name); `!=` is `(a == b) == false` reusing bool equality.
+This closes the string-equality gap left in §54;
+`examples/monitor.grass` drops its `eq()` helper
+(starts_with + len) for native `==`/`!=`.
+
+Stated limits, unchanged refusals: ordering (`<`, `<=`,
+`>`, `>=`) on strings is still a compile error; array, map,
+and JSON equality are still compile errors; and a
+polymorphic operand whose string type is only known at a
+call site (`fn same(a,b) => a == b` called with strings) is
+still refused, now with a message saying why and where to
+compare instead. Compare where both sides are known strings.
+
+Adversarial probes by execution: nested expression,
+concat result, split pieces, `json_as_string` result,
+`args()` element, map value string, unicode and empty
+strings all compare correctly; the five refusal shapes
+above error cleanly. Tests: `error_string_equality`
+replaced by `string_equality_runs` +
+`error_string_equality_only_known_at_call_site` (+1 Rust);
+harness corpus +1 deterministic `string_equality` program
+(oracle already modelled generic equality), corpus
+62 → 63, harness 575 → 576. Counts: 272 tests (248 Rust +
+24 Go), harness 576/576 VA and forced RSS, leak-allowed 0;
+clippy `-D warnings`, vet, gofmt, fmt clean;
+`gcc -Wall -Wextra` clean on sys_runtime.c. Phone v3.3.0
+NOT VERIFIED: expect banner v3.3.0, Rust 248, Go 24,
+harness 576/576 `rss`.

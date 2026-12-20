@@ -1794,6 +1794,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (SysOp::Split, "grass_split", vec![pointer_ty, pointer_ty]),
             (SysOp::Join, "grass_join", vec![pointer_ty, pointer_ty]),
             (SysOp::ListDir, "grass_list_dir", vec![pointer_ty]),
+            (SysOp::StrEq, "grass_str_eq", vec![pointer_ty, pointer_ty]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);

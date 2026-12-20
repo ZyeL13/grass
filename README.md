@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.2.0**. Repo:
+Current version: **v3.3.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -449,9 +449,12 @@ miscompile:
   Nested containers work; printing them does not — print the
   elements/values (JSON prints in stringify form, one level for
   arrays/maps).
-- No floats, no string/array/map comparison, no string indexing,
-  no chained comparisons (`a < b < c`), no type annotations, no
-  custom types, no NUL bytes in string literals.
+- No floats, no string indexing, no chained comparisons
+  (`a < b < c`), no type annotations, no custom types, no NUL
+  bytes in string literals. String `==`/`!=` is exact byte
+  equality (v3.3.0); ordering on strings and array/map/JSON
+  equality are compile errors, as is a string comparison whose
+  operand type is only known at a call site.
 - Integer overflow wraps silently (two's-complement i64).
   Division or remainder by zero traps at runtime (SIGILL exit 132
   on ARM64 for both `/` and `%`; on x86_64 `/` is SIGILL/132 and
@@ -606,19 +609,19 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **271 automated tests** (247 Rust + 24 Go) plus a
-  **575-program proof harness** (`harness/`): an independent
+- **272 automated tests** (248 Rust + 24 Go) plus a
+  **576-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  62-program corpus (audit triggers plus deterministic
+  63-program corpus (audit triggers plus deterministic
   usable-pack/usability string shapes; args/env/file/HTTP depend on the
   host and stay outside the harness bound), and 39 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 575/575
+  then-334 programs); under reference counting it passes 576/576
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -646,10 +649,10 @@ is bounded by the evidence:
   consistency-based (above) without weakening the claim.
   The v3.0.0 re-audit was sent by the user on 2026-12-21
   (phone green was not explicitly stated, so it is not
-  claimed here). Phone v3.1.0 was not verified before v3.2.0
-  superseded it. **Phone v3.2.0 NOT VERIFIED** until
-  `test.sh` runs green on the phone (expect banner v3.2.0,
-  Rust 247, Go 24, harness 575/575 `rss`).
+  claimed here). Phone v3.1.0/v3.2.0 were not verified before v3.3.0
+  superseded them. **Phone v3.3.0 NOT VERIFIED** until
+  `test.sh` runs green on the phone (expect banner v3.3.0,
+  Rust 248, Go 24, harness 576/576 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -767,7 +770,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-271 automated tests (247 Rust + 24 Go) plus the 575-program proof
+272 automated tests (248 Rust + 24 Go) plus the 576-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

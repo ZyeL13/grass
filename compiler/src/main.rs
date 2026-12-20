@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.2.0";
+const VERSION: &str = "3.3.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.2.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.3.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -951,14 +951,41 @@ mod tests {
     }
 
     #[test]
-    fn error_string_equality() {
+    fn string_equality_runs() {
+        // v3.3: `==` / `!=` on strings is exact byte equality.
         let dir = test_dir("string-eq");
+        let src = "fn pick(cmd) {\n if cmd == \"start\" { return 1 }\n if cmd != \"stop\" { return 2 }\n return 3\n}\n\
+            fn main() {\n \
+            s := \"halo\"\n t := concat(\"ha\", \"lo\")\n \
+            print(s == t)\n print(s != t)\n print(\"a\" == \"b\")\n print(\"a\" != \"b\")\n \
+            print(\"\" == \"\")\n print(\"é\" == \"é\")\n \
+            print(pick(\"start\"))\n print(pick(\"stop\"))\n print(pick(\"x\"))\n \
+            print(s == \"halo\" && t != \"x\")\n}\n";
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("string equality must compile");
+        let (stdout, _stderr, code) = run_capture(Command::new(&out), &dir, 120);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "true\nfalse\nfalse\ntrue\ntrue\ntrue\n1\n3\n2\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn error_string_equality_only_known_at_call_site() {
+        // The operand type is a bare parameter, pinned to a string only
+        // by a later call: the deferred check still refuses it, with a
+        // message that says why.
+        let dir = test_dir("string-eq-poly");
         let input = write_source(
             &dir,
             "bad.grass",
-            "fn main() {\n    print(\"a\" == \"b\")\n}\n",
+            "fn same(a, b) => a == b\nfn main() {\n    print(same(\"a\", \"a\"))\n}\n",
         );
-        let diags = compile_file(&input, &dir.join("out"), false).expect_err("string == must fail");
+        let diags = compile_file(&input, &dir.join("out"), false)
+            .expect_err("polymorphic string == must fail");
         assert!(
             diags[0].message.contains("cannot compare strings"),
             "{diags:?}"

@@ -385,12 +385,17 @@ dengan key dari env, state atomik, ringkasan, exit nonzero
 saat gagal) ditulis dulu lawan bahasa v3.1.0; friksi yang
 kebukti ditutup: `exit_code`, `eprint`, `now_ms`,
 `to_string`, `split`, `join`, `list_dir`. Gap P0 tersisa
-jujur di BUILD-REPORT §54 (string equality operator,
-substring, konstruktor JSON, flag `--x=y`, path ops).
-Detail: BUILD-REPORT §54.
+jujur di BUILD-REPORT §54 (substring, konstruktor JSON,
+flag `--x=y`, path ops). Detail: BUILD-REPORT §54.
+
+**v3.3.0 — string equality:** `==`/`!=` string adalah
+byte equality persis (patch eksternal, diverifikasi +
+probe adversarial); ordering string tetap error, operand
+polimorfik yang cuma ketahuan di call site tetap ditolak.
+monitor.grass melepas helper `eq()`. Detail: §55.
 
 **Yang belum:** hasil re-audit v3.0.0;
-verifikasi HP v3.2.0; optimasi elisi
+verifikasi HP v3.3.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

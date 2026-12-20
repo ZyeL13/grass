@@ -1,0 +1,24 @@
+# String == / != is exact byte equality (v3.3).
+fn pick(cmd) {
+    if cmd == "start" { return 1 }
+    if cmd != "stop" { return 2 }
+    return 3
+}
+fn main() {
+    s := "halo"
+    t := concat("ha", "lo")
+    print(s == t)
+    print(s != t)
+    print("a" == "b")
+    print("" == "")
+    parts := split("x,y,z", ",")
+    print(parts[1] == "y")
+    print(pick("start"))
+    print(pick("stop"))
+    print(pick("x"))
+    m := {"k": "v"}
+    print(m["k"] == "v")
+    j := json_parse("{\"a\": \"b\"}")
+    print(json_as_string(json_get(j, "a")) == "b")
+    print(s == "halo" && t != "x")
+}

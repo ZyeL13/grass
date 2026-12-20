@@ -222,6 +222,9 @@ pub enum SysOp {
     Split,
     Join,
     ListDir,
+    /// Internal (v3.3): lowering target of string `==` / `!=`.
+    /// Not a user-visible builtin name; the lexer never produces it.
+    StrEq,
 }
 
 impl SysOp {
@@ -244,6 +247,7 @@ impl SysOp {
             SysOp::Split => "split",
             SysOp::Join => "join",
             SysOp::ListDir => "list_dir",
+            SysOp::StrEq => "str_eq",
         }
     }
     pub fn arity(&self) -> usize {
@@ -254,6 +258,7 @@ impl SysOp {
             | SysOp::Contains
             | SysOp::StartsWith
             | SysOp::Split
+            | SysOp::StrEq
             | SysOp::Join => 2,
             _ => 1,
         }

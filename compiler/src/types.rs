@@ -1185,14 +1185,26 @@ impl<'a> Checker<'a> {
                         )?;
                         match self.head(&lt) {
                             Ty::Str => {
-                                return Err(self.err(
-                                    *line,
-                                    *column,
-                                    format!(
-                                        "cannot compare strings with '{}' (only numbers and true/false)",
-                                        op_str(*op)
-                                    ),
-                                ));
+                                // v3.3: string equality is exact byte
+                                // equality (strings are NUL-free), lowered
+                                // to the runtime helper. `!=` is
+                                // `(a == b) == false`, reusing bool Eq.
+                                let eq = HirExpr::SysBuiltin {
+                                    op: SysOp::StrEq,
+                                    args: vec![l, r],
+                                    ty: IrType::Bool,
+                                };
+                                let hir = if matches!(op, BinOp::Ne) {
+                                    HirExpr::Bin {
+                                        op: HirBinOp::Eq,
+                                        left: Box::new(eq),
+                                        right: Box::new(HirExpr::Bool(false)),
+                                        ty: IrType::Bool,
+                                    }
+                                } else {
+                                    eq
+                                };
+                                return Ok((hir, Ty::Bool));
                             }
                             Ty::Array(_) => {
                                 return Err(self.err(
@@ -1838,7 +1850,7 @@ impl<'a> Checker<'a> {
                     SysOp::WriteFile => (&[Ty::Str, Ty::Str], Ty::Json),
                     SysOp::SleepMs => (&[Ty::Int], Ty::Int),
                     SysOp::Concat => (&[Ty::Str, Ty::Str], Ty::Str),
-                    SysOp::Contains | SysOp::StartsWith => {
+                    SysOp::Contains | SysOp::StartsWith | SysOp::StrEq => {
                         (&[Ty::Str, Ty::Str], Ty::Bool)
                     }
                     SysOp::ExitCode => (&[Ty::Int], Ty::Int),
@@ -2775,7 +2787,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                     *line,
                     *column,
                     format!(
-                        "cannot compare strings with '{}' (only numbers and true/false)",
+                        "cannot compare strings with '{}' here: the operand types are only known at a call site (compare where both sides are known strings, e.g. directly on a string variable)",
                         op
                     ),
                 )]);

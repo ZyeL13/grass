@@ -240,10 +240,13 @@ stated, not claimed). v3.1.0 adds the terminal identity
 (presentation only); phone v3.1.0 was not verified before
 v3.2.0 superseded it. v3.2.0 adds the usability builtins
 (exit_code/eprint/now_ms/to_string/split/join/list_dir) and
-examples/monitor.grass. Phone v3.2.0 is NOT VERIFIED until
-`test.sh` runs green on the phone (271 tests + 575-program
-harness; expect banner v3.2.0, Rust 247, Go 24, harness
-575/575;
+examples/monitor.grass. v3.3.0 adds string `==`/`!=`
+(exact byte equality; ordering on strings still an error,
+and a polymorphic operand known only at a call site is
+still refused). Phone v3.3.0 is NOT VERIFIED until
+`test.sh` runs green on the phone (272 tests + 576-program
+harness; expect banner v3.3.0, Rust 248, Go 24, harness
+576/576;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -463,6 +463,12 @@ word grass_contains(const char *haystack, const char *needle) {
     return strstr(haystack, needle) != NULL ? 1 : 0;
 }
 
+/* v3.3: string equality. Strings are NUL-free (every producer
+ * rejects NUL), so strcmp is exact byte equality. */
+word grass_str_eq(const char *a, const char *b) {
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+
 word grass_starts_with(const char *text, const char *prefix) {
     return strncmp(text, prefix, strlen(prefix)) == 0 ? 1 : 0;
 }
