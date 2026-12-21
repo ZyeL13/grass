@@ -81,3 +81,9 @@ replace non-overlap, path_join slash rules, and the UTF-8
 split fatal (stderr exact). `file_exists`/`mkdir`/
 `remove_file` depend on the host and are covered by Rust
 tests instead, not the harness bound.
+
+Format shape (v3.5.0, `format_ms.grass`): ISO-8601 UTC
+formatting at epoch/known/negative/leap/year-boundary
+values, oracle-modelled. `append_file`/`read_stdin`
+depend on the host and are covered by Rust tests instead,
+not the harness bound.

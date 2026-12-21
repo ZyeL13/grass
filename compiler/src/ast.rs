@@ -228,6 +228,9 @@ pub enum SysOp {
     FileExists,
     Mkdir,
     RemoveFile,
+    AppendFile,
+    ReadStdin,
+    FormatMs,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -259,14 +262,18 @@ impl SysOp {
             SysOp::FileExists => "file_exists",
             SysOp::Mkdir => "mkdir",
             SysOp::RemoveFile => "remove_file",
+            SysOp::AppendFile => "append_file",
+            SysOp::ReadStdin => "read_stdin",
+            SysOp::FormatMs => "format_ms",
             SysOp::StrEq => "str_eq",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            SysOp::Args | SysOp::NowMs => 0,
+            SysOp::Args | SysOp::NowMs | SysOp::ReadStdin => 0,
             SysOp::Substring | SysOp::Replace => 3,
             SysOp::WriteFile
+            | SysOp::AppendFile
             | SysOp::Concat
             | SysOp::Contains
             | SysOp::StartsWith
@@ -570,6 +577,9 @@ fn describe_token(t: &Token) -> String {
         TokenKind::FileExists => "'file_exists'".to_string(),
         TokenKind::Mkdir => "'mkdir'".to_string(),
         TokenKind::RemoveFile => "'remove_file'".to_string(),
+        TokenKind::AppendFile => "'append_file'".to_string(),
+        TokenKind::ReadStdin => "'read_stdin'".to_string(),
+        TokenKind::FormatMs => "'format_ms'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1617,7 +1627,10 @@ impl<'a> Parser<'a> {
             | TokenKind::PathJoin
             | TokenKind::FileExists
             | TokenKind::Mkdir
-            | TokenKind::RemoveFile => {
+            | TokenKind::RemoveFile
+            | TokenKind::AppendFile
+            | TokenKind::ReadStdin
+            | TokenKind::FormatMs => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1641,6 +1654,9 @@ impl<'a> Parser<'a> {
                     TokenKind::FileExists => SysOp::FileExists,
                     TokenKind::Mkdir => SysOp::Mkdir,
                     TokenKind::RemoveFile => SysOp::RemoveFile,
+                    TokenKind::AppendFile => SysOp::AppendFile,
+                    TokenKind::ReadStdin => SysOp::ReadStdin,
+                    TokenKind::FormatMs => SysOp::FormatMs,
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

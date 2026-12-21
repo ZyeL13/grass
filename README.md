@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.4.0**. Repo:
+Current version: **v3.5.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -378,7 +378,7 @@ fn main() {
   whitespace and a sign are allowed, fractions and out-of-range
   values are error values, never truncation or wraparound.
 - String results (`env`, `concat`, `trim`, `args` elements,
-  `substring`, `replace`, `path_join`) are
+  `substring`, `replace`, `path_join`, `format_ms`) are
   interned, bounded by the distinct strings the program
   produces — the same stated trade-off as `json_as_string`.
 
@@ -399,8 +399,8 @@ fn main() {
   fresh array of interned strings (`"a,,b"` keeps the empty
   piece; `""` splits to one empty piece), joined back into one
   interned string. An empty separator, over 1,000,000 pieces,
-  or a join over 16 MiB is a clean exit with a message, the
-  same no-error-channel rule as `concat`.
+  a piece over 16 MiB, or a join over 16 MiB is a clean exit
+  with a message, the same no-error-channel rule as `concat`.
 - `list_dir(path)` (v3.2) — `{"ok": true, "entries": [...]}`
   with names sorted bytewise (deterministic, unlike raw
   directory order), `.`/`..` excluded, names only. Missing or
@@ -412,17 +412,20 @@ fn main() {
   `[0, len(s)]`; `start >= end` after clamping is `""`. A
   boundary inside a multi-byte UTF-8 character is a clean
   exit with a message naming `substring`, never a silently
-  split sequence. Interned.
+  split sequence. A result over 16 MiB is the same clean
+  exit (v3.5, every branch). Interned.
 - `replace(s, from, to)` (v3.4) — every non-overlapping
   occurrence, left to right (`replace("aaa", "aa", "b")` is
-  `"ba"`). An empty `from`, or a result over 16 MiB, is a
-  clean exit with a message, the `concat` rule. Interned.
+  `"ba"`). An empty `from`, or a result over 16 MiB — the
+  no-match branch included (v3.5) — is a clean exit with a
+  message, the `concat` rule. Interned.
 - `path_join(a, b)` (v3.4) — join with exactly one `/`: an
   absolute `b` (starts with `/`) replaces `a`, an empty side
   returns the other unchanged, trailing slashes on `a`
   collapse into the join slash (`path_join("/", "x")` is
   `"/x"`). No other normalization — `.`/`..` pass through.
-  Over 16 MiB is a clean exit, the `concat` rule. Interned.
+  Over 16 MiB on any branch (empty/absolute included, v3.5)
+  is a clean exit, the `concat` rule. Interned.
 - `file_exists(path)` (v3.4) — `true` when `stat` succeeds
   (file or directory; symlinks followed, so a dangling link
   is `false`). Empty path and any stat failure are `false`.
@@ -436,6 +439,32 @@ fn main() {
   value, directory untouched (a symlink to a directory
   removes the link itself, like `rm`). Missing is an error
   value, not silently ok.
+- `append_file(path, content)` (v3.5) — `{"ok": true}` or
+  `{"error": ...}`, the log-line half of `write_file`:
+  appends with `O_APPEND`, fsyncs, content at most 16 MiB.
+  A new file is created 0600; an existing regular file
+  keeps its permissions. An existing non-regular target
+  is refused, and a symlink is refused outright (unlike
+  `write_file`, which replaces the link): append has no
+  atomic-replace form, so following a planted link could
+  redirect log lines into a file the script never named.
+  Empty path is an error value; messages never echo path
+  or content. Append is **not atomic**: a write/fsync
+  failure returns an error value, but some or all of the
+  content may already be appended. Empty content still
+  creates the file (like shell `>>`).
+- `read_stdin()` (v3.5) — `{"ok": true, "content": "..."}`
+  or `{"error": ...}`: reads **all** of stdin until EOF
+  (on a terminal it waits for Ctrl-D; it is not a line
+  reader), at most 4 MiB — more is an error, never a
+  truncation. Content must be valid UTF-8 without NUL
+  bytes. It lives in the JSON tree, not the intern table.
+  A second call after EOF reads `""`.
+- `format_ms(ms)` (v3.5) — epoch milliseconds as ISO-8601
+  UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`, interned: the readable
+  half of `now_ms()` for log lines. Proleptic Gregorian
+  (year 0000 exists); a year outside 0000–9999 is a clean
+  exit naming `format_ms`, never a clamp.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -542,13 +571,15 @@ miscompile:
   out-of-bounds, missing key), out-of-memory itself, and the
   intern tables (one copy per distinct iterated map key and per
   distinct string returned by `json_stringify`/`json_as_string`/
-  `env`/`concat`/`trim`/`args`/`substring`/`replace`/`path_join`,
+  `env`/`concat`/`trim`/`args`/`substring`/`replace`/
+  `path_join`/`format_ms`,
   bounded by distinct strings the
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
 - Not in v3.0.0: JSON constructors/mutation (JSON values come
-  from `json_parse`, HTTP, `read_file`/`write_file`, and
+  from `json_parse`, HTTP, `read_file`/`write_file`/
+  `append_file`/`read_stdin`, and
   `to_int`; there is no constructor or mutation API), package manager, modules, imports, shell exec/subprocess,
   HTTP methods beyond GET and POST-JSON, gzip bodies,
   LSP, `grass test`, `main:` as an entry point (`fn main()`
@@ -641,19 +672,20 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **278 automated tests** (253 Rust + 25 Go) plus a
-  **578-program proof harness** (`harness/`): an independent
+- **282 automated tests** (257 Rust + 25 Go) plus a
+  **579-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  65-program corpus (audit triggers plus deterministic
-  usable-pack/usability/string-path shapes; args/env/file/HTTP depend on the
+  66-program corpus (audit triggers plus deterministic
+  usable-pack/usability/string-path/format shapes;
+  args/env/file/stdin/HTTP depend on the
   host and stay outside the harness bound), and 39 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 578/578
+  then-334 programs); under reference counting it passes 579/579
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -691,8 +723,11 @@ is bounded by the evidence:
   `=value`, real isatty. v3.4.0 fixes the v3.3.1 audit LOWs
   (merged-pipe ordering, clippy `--all-targets`, v3.0.0
   phone record) and adds substring/replace/path builtins.
-  Phone v3.4.0 NOT VERIFIED (expect
-  banner v3.4.0, Rust 253, Go 25, harness 578/578 `rss`).
+  Phone v3.4.0 NOT VERIFIED. v3.5.0 fixes the v3.4.0 audit
+  LOW (16 MiB cap on early-return branches) and adds
+  append_file/read_stdin/format_ms. Phone v3.5.0 NOT
+  VERIFIED (expect banner v3.5.0, Rust 257, Go 25, harness
+  579/579 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -755,8 +790,8 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `contains`, `starts_with`, `trim`, `to_int`, `exit_code`,
 `eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`,
 `substring`, `replace`, `path_join`, `file_exists`, `mkdir`,
-`remove_file`) — variables cannot
-take those names.
+`remove_file`, `append_file`, `read_stdin`, `format_ms`) —
+variables cannot take those names.
 
 ## How it's built
 
@@ -812,7 +847,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-278 automated tests (253 Rust + 25 Go) plus the 578-program proof
+282 automated tests (257 Rust + 25 Go) plus the 579-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

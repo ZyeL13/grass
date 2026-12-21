@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.4.0";
+const VERSION: &str = "3.5.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.4.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.5.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -5466,6 +5466,99 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn audit350_cap_early_returns() {
+        // v3.4.0 audit LOW F1: the 16 MiB string-result cap
+        // was bypassed on early-return branches — a
+        // 16,777,217-byte literal (generated here, not a
+        // fixture) came back rc0 through replace no-match
+        // and path_join empty/absolute branches. Sibling
+        // audit: trim/substring/split could likewise return
+        // an over-cap result/piece unchanged; concat/join
+        // already checked their total. Every branch that
+        // produces an over-cap string is now the same clean
+        // fatal (stderr, exit 1); exactly at the cap is rc0.
+        let over = "a".repeat(16 * 1024 * 1024 + 1);
+        for (name, expr, want_err) in [
+            (
+                "cap350-replace-nomatch",
+                "len(replace(s, \"b\", \"c\"))",
+                "grass: replace result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-path-empty-a",
+                "len(path_join(\"\", s))",
+                "grass: path_join result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-path-empty-b",
+                "len(path_join(s, \"\"))",
+                "grass: path_join result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-trim",
+                "len(trim(s))",
+                "grass: trim result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-substring",
+                "len(substring(s, 0, 16777217))",
+                "grass: substring result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-split",
+                "len(split(s, \",\")[0])",
+                "grass: split result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-concat",
+                "len(concat(s, \"\"))",
+                "grass: concat result too large (limit 16 MiB)\n",
+            ),
+            (
+                "cap350-join",
+                "len(join([s], \"\"))",
+                "grass: join result too large (limit 16 MiB)\n",
+            ),
+        ] {
+            let src = format!("fn main() {{ s := \"{over}\" print(\"before\") print({expr}) }}\n");
+            let (stdout, stderr, code) = compile_and_run_capture(name, &src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(stdout, "before\n", "{name}");
+            assert_eq!(stderr, want_err, "{name}");
+        }
+        // Absolute-second branch: b itself is over the cap.
+        let src = format!(
+            "fn main() {{ s := \"/{}\" print(len(path_join(\"x\", s))) }}\n",
+            "a".repeat(16 * 1024 * 1024)
+        );
+        let (stdout, stderr, code) = compile_and_run_capture("cap350-path-absolute", &src);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, "grass: path_join result too large (limit 16 MiB)\n");
+        // Exactly at the cap still succeeds on every branch.
+        let exact = "a".repeat(16 * 1024 * 1024);
+        let src = format!(
+            "fn main() {{ s := \"{exact}\" \
+             print(len(replace(s, \"b\", \"c\"))) \
+             print(len(path_join(\"\", s))) \
+             print(len(path_join(s, \"\"))) \
+             print(len(trim(s))) \
+             print(len(substring(s, 0, 16777216))) \
+             print(len(split(s, \",\")[0])) }}\n"
+        );
+        let (stdout, code) = compile_and_run("cap350-exact", &src);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "16777216\n".repeat(6));
+        // Absolute second exactly at the cap.
+        let src = format!(
+            "fn main() {{ s := \"/{}\" print(len(path_join(\"x\", s))) }}\n",
+            "a".repeat(16 * 1024 * 1024 - 1)
+        );
+        let (stdout, code) = compile_and_run("cap350-path-abs-exact", &src);
+        assert_eq!((stdout.as_str(), code), ("16777216\n", 0));
+    }
+
+    #[test]
     fn path_file_builtins_host() {
         // v3.4 file_exists/mkdir/remove_file against a real
         // temp dir: idempotent mkdir, file conflict, dir
@@ -5514,6 +5607,224 @@ int main(int argc, char **argv) {
              {\"error\":\"remove_file failed: is a directory\"}\n\
              true\n{\"error\":\"remove_file failed: empty path\"}\n"
         );
+    }
+
+    #[test]
+    fn append_file_host() {
+        // v3.5 append_file against a real temp dir: creates
+        // 0600, appends, preserves existing perms, refuses
+        // symlink (target untouched) / dir / FIFO, empty
+        // path and missing parent are error values, error
+        // text never echoes path or content.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("append-file-host");
+        std::fs::write(dir.join("keep.txt"), "old\n").unwrap();
+        std::fs::set_permissions(dir.join("keep.txt"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::fs::write(dir.join("target.txt"), "secret\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.join("link.txt")).unwrap();
+        std::fs::create_dir(dir.join("adir")).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(dir.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+        let src = "fn main() {\n \
+             print(append_file(\"log.txt\", \"one\\n\"))\n \
+             print(append_file(\"log.txt\", \"two\\n\"))\n \
+             print(append_file(\"keep.txt\", \"new\\n\"))\n \
+             print(append_file(\"empty.txt\", \"\"))\n \
+             print(append_file(\"link.txt\", \"evil\\n\"))\n \
+             print(append_file(\"adir\", \"x\"))\n \
+             print(append_file(\"pipe\", \"x\"))\n \
+             print(append_file(\"\", \"x\"))\n \
+             print(append_file(\"no/such/log.txt\", \"x\"))\n}\n";
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.current_dir(&dir);
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 15);
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap_or_default();
+        let log_mode = std::fs::metadata(dir.join("log.txt"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        let keep = std::fs::read_to_string(dir.join("keep.txt")).unwrap_or_default();
+        let keep_mode = std::fs::metadata(dir.join("keep.txt"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        let empty_mode = std::fs::metadata(dir.join("empty.txt"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        let target = std::fs::read_to_string(dir.join("target.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert_eq!(log, "one\ntwo\n");
+        assert_eq!(log_mode, 0o600, "new log must be 0600");
+        assert_eq!(keep, "old\nnew\n");
+        assert_eq!(keep_mode, 0o644, "existing perms preserved");
+        assert_eq!(empty_mode, 0o600, "empty append creates 0600");
+        assert_eq!(target, "secret\n", "symlink target untouched");
+        assert_eq!(
+            stdout,
+            "{\"ok\":true}\n{\"ok\":true}\n{\"ok\":true}\n\
+             {\"ok\":true}\n\
+             {\"error\":\"append_file failed: symlink refused\"}\n\
+             {\"error\":\"append_file failed: not a regular file\"}\n\
+             {\"error\":\"append_file failed: not a regular file\"}\n\
+             {\"error\":\"append_file failed: empty path\"}\n\
+             {\"error\":\"append_file failed: No such file or directory\"}\n"
+        );
+        // Over-cap content: error value, nothing created.
+        let dir = test_dir("append-file-cap");
+        let src = format!(
+            "fn main() {{ print(append_file(\"big.log\", \"{}\")) }}\n",
+            "a".repeat(16 * 1024 * 1024 + 1)
+        );
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.current_dir(&dir);
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 15);
+        let created = dir.join("big.log").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(!created, "over-cap append must not create");
+        assert_eq!(stdout, "{\"error\":\"content too large (limit 16 MiB)\"}\n");
+    }
+
+    #[test]
+    fn read_stdin_host() {
+        // v3.5 read_stdin: all of stdin to EOF as a JSON
+        // ok/content or error value; 4 MiB cap is an error,
+        // not a truncation; invalid UTF-8 / NUL are errors;
+        // a second call after EOF reads "".
+        use std::io::Write;
+        let dir = test_dir("read-stdin-host");
+        let src = "fn main() {\n \
+             r := read_stdin()\n \
+             if json_has(r, \"error\") {\n \
+             print(json_as_string(json_get(r, \"error\")))\n \
+             } else {\n \
+             c := json_as_string(json_get(r, \"content\"))\n \
+             print(len(c))\n print(c)\n }\n \
+             print(len(json_as_string(json_get(read_stdin(), \"content\"))))\n}\n";
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let run_with = |data: &[u8]| -> (String, i32) {
+            let mut child = Command::new(&out)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn read_stdin program");
+            child
+                .stdin
+                .take()
+                .expect("stdin pipe")
+                .write_all(data)
+                .expect("write stdin");
+            let output = child.wait_with_output().expect("wait");
+            (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                output.status.code().unwrap_or(-1),
+            )
+        };
+        // Normal text (byte length: café is 5 bytes) + EOF "".
+        let (stdout, code) = run_with("café\nline2\n".as_bytes());
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "12\ncafé\nline2\n\n0\n");
+        // Empty stdin is ok with empty content.
+        let (stdout, code) = run_with(b"");
+        assert_eq!((stdout.as_str(), code), ("0\n\n0\n", 0));
+        // Invalid UTF-8 and NUL are error values; the second
+        // call in the program then reads EOF "" (len 0 line
+        // still printed after the error line).
+        for data in [&[0xff, b'x'][..], b"a\0b"] {
+            let (stdout, code) = run_with(data);
+            assert_eq!(code, 0);
+            assert_eq!(
+                stdout,
+                "read_stdin failed: input is not valid UTF-8 text\n0\n"
+            );
+        }
+        // Exactly 4 MiB is ok; 4 MiB + 1 is an error value.
+        let (stdout, code) = run_with(&vec![b'a'; 4 * 1024 * 1024]);
+        assert_eq!(code, 0);
+        assert!(
+            stdout.starts_with("4194304\n"),
+            "exact cap: {}",
+            &stdout[..stdout.len().min(32)]
+        );
+        let (stdout, code) = run_with(&vec![b'a'; 4 * 1024 * 1024 + 1]);
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "read_stdin failed: input too large (limit 4 MiB)\n0\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_ms_run() {
+        // v3.5 format_ms: ISO-8601 UTC, proleptic Gregorian,
+        // year 0000..=9999; outside is a clean fatal naming
+        // format_ms. Boundary values checked against known
+        // epoch conversions.
+        let (stdout, code) = compile_and_run(
+            "format-ms",
+            "fn main() {\n \
+             print(format_ms(0))\n \
+             print(format_ms(1700000000123))\n \
+             print(format_ms(-1))\n \
+             print(format_ms(-86400000))\n \
+             print(format_ms(951825600000))\n \
+             print(format_ms(-62167219200000))\n \
+             print(format_ms(253402300799999))\n \
+             print(len(format_ms(now_ms())))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1970-01-01T00:00:00.000Z\n\
+             2023-11-14T22:13:20.123Z\n\
+             1969-12-31T23:59:59.999Z\n\
+             1969-12-31T00:00:00.000Z\n\
+             2000-02-29T12:00:00.000Z\n\
+             0000-01-01T00:00:00.000Z\n\
+             9999-12-31T23:59:59.999Z\n24\n"
+        );
+        for (name, src) in [
+            (
+                "format-ms-over",
+                "fn main() { print(\"before\") print(format_ms(253402300800000)) }\n",
+            ),
+            (
+                "format-ms-under",
+                "fn main() { print(format_ms(-62167219200001)) }\n",
+            ),
+            (
+                "format-ms-max",
+                "fn main() { print(format_ms(9223372036854775807)) }\n",
+            ),
+            (
+                "format-ms-min",
+                "fn main() { print(format_ms(-9223372036854775807 - 1)) }\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(
+                stderr, "grass: format_ms out of range (year 0000-9999)\n",
+                "{name}"
+            );
+            assert!(
+                stdout.is_empty() || stdout == "before\n",
+                "{name} stdout: {stdout:?}"
+            );
+        }
     }
 
     #[test]
@@ -5643,6 +5954,26 @@ int main(int argc, char **argv) {
                 "u-remove-file",
                 "fn main() { print(remove_file(1)) }\n",
                 "remove_file(...) needs a string",
+            ),
+            (
+                "u-append-path",
+                "fn main() { print(append_file(1, \"x\")) }\n",
+                "append_file(...) needs a string",
+            ),
+            (
+                "u-append-content",
+                "fn main() { print(append_file(\"x\", 1)) }\n",
+                "append_file(...) needs a string",
+            ),
+            (
+                "u-read-stdin",
+                "fn main() { print(read_stdin(1)) }\n",
+                "expected ')' after the arguments in read_stdin(...)",
+            ),
+            (
+                "u-format-ms",
+                "fn main() { print(format_ms(\"x\")) }\n",
+                "format_ms(...) needs a number",
             ),
             (
                 "u-geth",

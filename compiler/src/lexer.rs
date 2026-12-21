@@ -112,6 +112,11 @@ pub enum TokenKind {
     FileExists,
     Mkdir,
     RemoveFile,
+    /// Logging/pipe builtins (v3.5): append_file / read_stdin /
+    /// format_ms.
+    AppendFile,
+    ReadStdin,
+    FormatMs,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -519,6 +524,9 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "file_exists" => TokenKind::FileExists,
                     "mkdir" => TokenKind::Mkdir,
                     "remove_file" => TokenKind::RemoveFile,
+                    "append_file" => TokenKind::AppendFile,
+                    "read_stdin" => TokenKind::ReadStdin,
+                    "format_ms" => TokenKind::FormatMs,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

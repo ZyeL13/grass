@@ -1868,6 +1868,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (SysOp::FileExists, "grass_file_exists", vec![pointer_ty]),
             (SysOp::Mkdir, "grass_mkdir", vec![pointer_ty]),
             (SysOp::RemoveFile, "grass_remove_file", vec![pointer_ty]),
+            (
+                SysOp::AppendFile,
+                "grass_append_file",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (SysOp::ReadStdin, "grass_read_stdin", vec![]),
+            (SysOp::FormatMs, "grass_format_ms", vec![types::I64]),
             (SysOp::StrEq, "grass_str_eq", vec![pointer_ty, pointer_ty]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;

@@ -70,7 +70,7 @@ Hello, Grass
 ------------------------------------
 RESULT: ALL CHECKS PASSED
 
-Grass v3.4.0 | Termux ARM64
+Grass v3.5.0 | Termux ARM64
 Toolchain ready.
 ```
 
@@ -251,9 +251,12 @@ isatty). v3.4.0 fixes the v3.3.1 audit LOWs (merged-pipe
 ordering: print flushes, fatal paths flush stdout before
 stderr; clippy `--all-targets` clean; v3.0.0 phone GREEN
 recorded) and adds substring/replace/path_join/file_exists/
-mkdir/remove_file. Phone v3.4.0 NOT VERIFIED (278 tests +
-578-program harness; expect banner v3.4.0, Rust 253,
-Go 25, harness 578/578;
+mkdir/remove_file. Phone v3.4.0 NOT VERIFIED. v3.5.0
+fixes the v3.4.0 audit LOW (16 MiB cap on early-return
+branches, trim/substring/split siblings included) and
+adds append_file/read_stdin/format_ms. Phone v3.5.0 NOT
+VERIFIED (282 tests + 579-program harness; expect banner
+v3.5.0, Rust 257, Go 25, harness 579/579;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

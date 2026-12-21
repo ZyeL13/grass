@@ -3178,3 +3178,92 @@ clippy --all-targets -D warnings, go vet/gofmt, cargo fmt,
 grass fmt --check on examples, gcc -Wall -Wextra on
 sys/json/http runtimes clean. Phone v3.4.0 NOT VERIFIED:
 expect banner v3.4.0, Rust 253, Go 25, harness 578/578 rss.
+
+## 58. v3.5.0 — cap F1 + append_file/read_stdin/format_ms
+
+Independent audit of v3.4.0 PASS WITH WARNINGS, phone NOT
+VERIFIED. One LOW, F1: the 16 MiB string-result cap was
+bypassed on early-return branches — a 16,777,217-byte
+literal returned rc0 through replace no-match,
+path_join("", s), path_join(s, ""), and absolute-second
+path_join. Fixed at the mechanism: every branch that
+produces the result checks it, same messages
+(`grass: replace result too large (limit 16 MiB)` /
+`grass: path_join result too large (limit 16 MiB)`,
+stderr, exit 1, earlier stdout kept). Sibling audit of
+trim/substring/split/join/concat: trim, substring, and
+split pieces had the same unchanged-return shape and now
+check the same way (`trim`/`substring`/`split result too
+large (limit 16 MiB)`); join/concat already checked their
+total and their addition is now overflow-safe (path_join's
+join branch too). Exactly 16 MiB still succeeds on every
+branch. New test audit350_cap_early_returns generates the
+16,777,217-byte literal programmatically (no giant
+fixture) and covers all four F1 branches, the three
+siblings, concat/join controls, and exactly-cap rc0.
+Fail-at-base by execution: the test added on e16556e
+(v3.4.0) failed at cap350-replace-nomatch, rc0 where rc1
+was expected, before any runtime change.
+
+Usability slice chosen: append_file / read_stdin /
+format_ms. Rationale: logging and pipe automation are the
+proven monitor/script friction left (monitor could write
+state atomically but not append a log line, timestamp it
+readably, or read a pipe), and all three land without
+touching the RC tree. JSON constructors deferred again:
+constructed-tree ownership/mutation semantics is a bigger
+design whose splice-json_stringify workaround still works;
+it deserves its own round rather than riding along.
+
+New keyword builtins, fixed signatures, type errors name
+the fix (append_file/read_stdin/format_ms in the
+usable_type_errors_name_the_fix matrix):
+
+- append_file(path, content) -> JSON ok/error. O_APPEND +
+  fsync; content over 16 MiB is an error value; a new file
+  is created 0600 (fchmod-pinned, umask-proof, O_EXCL so
+  the pin can never chmod another process's file); an
+  existing regular file keeps its permissions; an existing
+  non-regular target is refused and a symlink is refused
+  outright (lstat + O_NOFOLLOW, target untouched) — unlike
+  write_file, which replaces the link itself, append has
+  no atomic-replace form, so following a planted link
+  could redirect possibly secret-bearing log lines into a
+  file the script never named. Empty path is an error
+  value; messages never echo path or content. Honest
+  partiality: append is not atomic — a write/fsync failure
+  returns an error value but some or all content may
+  already be appended. Empty content still creates the
+  file. Host test: create/append/perms/symlink/dir/FIFO/
+  empty/missing-parent/over-cap, filesystem state checked
+  after.
+- read_stdin() -> JSON ok/content or error. Reads all of
+  stdin until EOF (terminal stdin waits for Ctrl-D;
+  documented, not a line reader); over 4 MiB is an error
+  value, never a truncation; invalid UTF-8 or NUL is an
+  error value; content owned in the JSON tree, not
+  interned; a second call after EOF reads "". Host test
+  pipes exact bytes: text/unicode, empty, invalid, NUL,
+  exactly 4 MiB, 4 MiB + 1.
+- format_ms(ms) -> string, interned: ISO-8601 UTC
+  "YYYY-MM-DDTHH:MM:SS.mmmZ", proleptic Gregorian (year
+  0000 exists, leap). Year outside 0000..=9999 is a clean
+  fatal naming format_ms, never a clamp. Tested at epoch,
+  a known date, -1 ms (1969), leap day, both year
+  boundaries, just outside both, and i64 extremes.
+
+examples/monitor.grass now appends one log line per check
+(format_ms timestamp + status) next to the state file.
+Harness oracle models format_ms (and the trim/substring/
+split/join/concat/path_join cap checks); corpus +1
+deterministic program (format_ms), corpus 65 -> 66,
+harness 578 -> 579. append_file/read_stdin are
+host-dependent and stay out of the harness bound, stated
+in harness docs; covered by the Rust host tests above.
+
+Counts: 282 tests (257 Rust + 25 Go), harness 579/579 VA
+and forced RSS (GRASS_LEAK_CAP_MODE=rss), leak-allowed 0;
+clippy --all-targets -D warnings, go vet/gofmt, cargo fmt,
+grass fmt --check on examples, gcc -Wall -Wextra on
+sys/json/http runtimes clean. Phone v3.5.0 NOT VERIFIED:
+expect banner v3.5.0, Rust 257, Go 25, harness 579/579 rss.

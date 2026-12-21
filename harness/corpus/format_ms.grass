@@ -1,0 +1,22 @@
+# v3.5 deterministic format_ms: epoch, known date, negative
+# (pre-epoch), leap day, year 0000 and 9999 boundaries.
+fn stamp(ms) => concat(format_ms(ms), " ok")
+
+fn main() {
+    print(format_ms(0))
+    print(format_ms(1700000000123))
+    print(format_ms(-1))
+    print(format_ms(-86400000))
+    print(format_ms(951825600000))
+    print(format_ms(-62167219200000))
+    print(format_ms(253402300799999))
+    print(stamp(0))
+    print([format_ms(0), format_ms(1000)])
+    i := 0
+    total := 0
+    while i < 100 {
+        total = total + len(format_ms(i * 86400000))
+        i = i + 1
+    }
+    print(total)
+}

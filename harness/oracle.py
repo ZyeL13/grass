@@ -116,12 +116,15 @@ KEYWORDS = {
     # v3.4 deterministic string/path builtins; file_exists /
     # mkdir / remove_file depend on the host and stay out.
     "substring", "replace", "path_join",
+    # v3.5 deterministic format_ms; append_file / read_stdin
+    # depend on the host and stay out.
+    "format_ms",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
     "to_int": 1, "sleep_ms": 1, "split": 2, "join": 2,
     "to_string": 1, "substring": 3, "replace": 3,
-    "path_join": 2,
+    "path_join": 2, "format_ms": 1,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
@@ -1046,6 +1049,34 @@ class Oracle:
         # {"error": ...} value, sleep_ms clamped (not slept:
         # corpus shapes use 0/negative, and the oracle must
         # stay fast; the clamp return is what is modelled).
+        if op == "format_ms":
+            # ISO-8601 UTC, proleptic Gregorian, year
+            # 0000..=9999; outside is the runtime's fatal.
+            if not is_int(args[0]):
+                raise GrassError("format_ms of non-int")
+            ms = args[0]
+            days, rem = divmod(ms, 86400000)
+            z = days + 719468
+            era = z // 146097  # Python // floors
+            doe = z - era * 146097
+            yoe = (doe - doe // 1460 + doe // 36524
+                   - doe // 146096) // 365
+            year = yoe + era * 400
+            doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+            mp = (5 * doy + 2) // 153
+            day = doy - (153 * mp + 2) // 5 + 1
+            month = mp + (3 if mp < 10 else -9)
+            if month <= 2:
+                year += 1
+            if year < 0 or year > 9999:
+                self.err("grass: format_ms out of range "
+                         "(year 0000-9999)\n")
+                raise Trap(1)
+            return (f"{year:04d}-{month:02d}-{day:02d}T"
+                    f"{rem // 3600000:02d}:"
+                    f"{(rem // 60000) % 60:02d}:"
+                    f"{(rem // 1000) % 60:02d}."
+                    f"{rem % 1000:03d}Z")
         if op == "sleep_ms":
             if not is_int(args[0]):
                 raise GrassError("sleep_ms of non-int")
@@ -1057,7 +1088,11 @@ class Oracle:
         if op == "join":
             if not isinstance(args[0], list) or not isinstance(args[1], str):
                 raise GrassError("join of non-array/string")
-            return args[1].join(args[0])
+            result = args[1].join(args[0])
+            if len(result.encode("utf-8")) > 16 * 1024 * 1024:
+                self.err("grass: join result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return result
         if op == "substring":
             # Byte indices, end exclusive, clamped; a boundary
             # inside a UTF-8 character is the runtime's fatal.
@@ -1069,6 +1104,9 @@ class Oracle:
             hi = max(0, min(len(data), args[2]))
             if lo >= hi:
                 return ""
+            if hi - lo > 16 * 1024 * 1024:
+                self.err("grass: substring result too large (limit 16 MiB)\n")
+                raise Trap(1)
             try:
                 return data[lo:hi].decode("utf-8")
             except UnicodeDecodeError:
@@ -1081,7 +1119,12 @@ class Oracle:
             if args[1] == "":
                 self.err("grass: split separator must not be empty\n")
                 raise Trap(1)
-            return args[0].split(args[1])
+            pieces = args[0].split(args[1])
+            if any(len(x.encode("utf-8")) > 16 * 1024 * 1024
+                   for x in pieces):
+                self.err("grass: split result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return pieces
         if op == "replace":
             if args[1] == "":
                 self.err("grass: replace search string must not be empty\n")
@@ -1094,22 +1137,31 @@ class Oracle:
         if op == "path_join":
             a, b = args
             if b.startswith("/") or a == "":
-                return b
-            if b == "":
-                return a
-            result = a.rstrip("/") + "/" + b
+                result = b
+            elif b == "":
+                result = a
+            else:
+                result = a.rstrip("/") + "/" + b
             if len(result.encode("utf-8")) > 16 * 1024 * 1024:
                 self.err("grass: path_join result too large (limit 16 MiB)\n")
                 raise Trap(1)
             return result
         if op == "concat":
-            return args[0] + args[1]
+            result = args[0] + args[1]
+            if len(result.encode("utf-8")) > 16 * 1024 * 1024:
+                self.err("grass: concat result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return result
         if op == "contains":
             return args[1] in args[0]
         if op == "starts_with":
             return args[0].startswith(args[1])
         if op == "trim":
-            return args[0].strip(" \t\n\r")
+            result = args[0].strip(" \t\n\r\v\f")
+            if len(result.encode("utf-8")) > 16 * 1024 * 1024:
+                self.err("grass: trim result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return result
         if op == "to_int":
             text = args[0].strip(" \t\n\r")
             body = text[1:] if text[:1] in "+-" else text

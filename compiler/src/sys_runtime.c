@@ -1,8 +1,9 @@
 /* Grass usable-pack runtime (v2.4): args / env / read_file /
  * write_file / sleep_ms / concat / contains / starts_with /
  * trim / to_int. v3.4 adds substring / replace / path_join /
- * file_exists / mkdir / remove_file (bounds at their
- * definitions below).
+ * file_exists / mkdir / remove_file; v3.5 adds append_file /
+ * read_stdin / format_ms (bounds at their definitions
+ * below).
  *
  * Linked into a Grass program only when it uses one of these
  * builtins (codegen writes this file next to the object and
@@ -58,8 +59,13 @@
  *   interned in a process-lifetime table, bounded by the
  *   number of distinct strings the program produces — the
  *   same stated trade-off as json_as_string and map keys.
- *   A concat result over 16 MiB is a clean exit with a
- *   message (a string result has no error-value channel).
+ *   A string result over 16 MiB is a clean exit with a
+ *   message (a string result has no error-value channel) —
+ *   on EVERY branch that produces it, early returns
+ *   included (v3.5, audit F1: replace no-match and
+ *   path_join empty/absolute returned an over-cap literal
+ *   unchanged; trim/substring/split pieces had the same
+ *   shape and are checked the same way).
  * - args() returns a fresh refcounted array of interned
  *   strings on every call (mutating it does not affect the
  *   next call), without the program name.
@@ -454,7 +460,7 @@ word grass_sleep_ms(word ms) {
 const char *grass_concat(const char *a, const char *b) {
     size_t len_a = strlen(a);
     size_t len_b = strlen(b);
-    if (len_a + len_b > CONCAT_CAP)
+    if (len_a > CONCAT_CAP || len_b > CONCAT_CAP - len_a)
         fatal_msg("grass: concat result too large (limit 16 MiB)\n");
     char *joined = xmalloc(len_a + len_b + 1);
     memcpy(joined, a, len_a);
@@ -488,6 +494,8 @@ const char *grass_trim(const char *text) {
     while (is_space(*start)) start++;
     const char *end = start + strlen(start);
     while (end > start && is_space(end[-1])) end--;
+    if ((size_t)(end - start) > CONCAT_CAP)
+        fatal_msg("grass: trim result too large (limit 16 MiB)\n");
     return intern(start, (size_t)(end - start));
 }
 
@@ -603,6 +611,8 @@ word *grass_split(const char *text, const char *sep) {
     for (size_t i = 0; i < count; i++) {
         const char *hit = strstr(start, sep);
         size_t len = hit ? (size_t)(hit - start) : strlen(start);
+        if (len > CONCAT_CAP)
+            fatal_msg("grass: split result too large (limit 16 MiB)\n");
         block[3 + i] = (word)(intptr_t)intern(start, len);
         if (hit) start = hit + sep_len;
     }
@@ -618,10 +628,12 @@ const char *grass_join(const word *parts, const char *sep) {
     size_t total = 0;
     for (word i = 0; i < count; i++) {
         const char *piece = (const char *)(intptr_t)parts[3 + i];
-        total += strlen(piece);
-        if (i + 1 < count) total += sep_len;
-        if (total > JOIN_CAP)
+        size_t piece_len = strlen(piece);
+        size_t add = piece_len + (i + 1 < count ? sep_len : 0);
+        if (add < piece_len || total > JOIN_CAP ||
+            add > JOIN_CAP - total)
             fatal_msg("grass: join result too large (limit 16 MiB)\n");
+        total += add;
     }
     char *joined = xmalloc(total + 1);
     size_t at = 0;
@@ -746,6 +758,8 @@ const char *grass_substring(const char *text, word start, word end) {
                 : (size_t)end > len ? len
                                     : (size_t)end;
     if (lo >= hi) return intern("", 0);
+    if (hi - lo > CONCAT_CAP)
+        fatal_msg("grass: substring result too large (limit 16 MiB)\n");
     if ((lo < len && ((unsigned char)text[lo] & 0xc0) == 0x80) ||
         (hi < len && ((unsigned char)text[hi] & 0xc0) == 0x80))
         fatal_msg("grass: substring would split a UTF-8 character\n");
@@ -770,7 +784,11 @@ const char *grass_replace(const char *text, const char *from,
         count++;
         scan += from_len;
     }
-    if (count == 0) return intern(text, len);
+    if (count == 0) {
+        if (len > CONCAT_CAP)
+            fatal_msg("grass: replace result too large (limit 16 MiB)\n");
+        return intern(text, len);
+    }
     /* count * from_len <= len by construction, so the base
      * cannot underflow; check the growth against the cap
      * before multiplying, so no wraparound sneaks past. */
@@ -810,10 +828,18 @@ const char *grass_replace(const char *text, const char *from,
 const char *grass_path_join(const char *a, const char *b) {
     size_t len_a = strlen(a);
     size_t len_b = strlen(b);
-    if (b[0] == '/' || len_a == 0) return intern(b, len_b);
-    if (len_b == 0) return intern(a, len_a);
+    if (b[0] == '/' || len_a == 0) {
+        if (len_b > CONCAT_CAP)
+            fatal_msg("grass: path_join result too large (limit 16 MiB)\n");
+        return intern(b, len_b);
+    }
+    if (len_b == 0) {
+        if (len_a > CONCAT_CAP)
+            fatal_msg("grass: path_join result too large (limit 16 MiB)\n");
+        return intern(a, len_a);
+    }
     while (len_a > 0 && a[len_a - 1] == '/') len_a--;
-    if (len_a + 1 + len_b > CONCAT_CAP)
+    if (len_a >= CONCAT_CAP || len_b > CONCAT_CAP - len_a - 1)
         fatal_msg("grass: path_join result too large (limit 16 MiB)\n");
     char *out = xmalloc(len_a + 1 + len_b + 1);
     memcpy(out, a, len_a);
@@ -869,4 +895,192 @@ word *grass_remove_file(const char *path) {
         return result_error("remove_file failed: is a directory");
     if (unlink(path) == 0) return result_ok(NULL, NULL);
     return result_errno("remove_file failed", errno);
+}
+
+/* ---- logging/pipe builtins (v3.5) ---- */
+
+/* append_file(path, content): {"ok": true} / {"error": ...},
+ * the log-line half of write_file. Appends with O_APPEND
+ * (each write lands at the then-current end, so concurrent
+ * appenders do not overwrite each other) and fsyncs before
+ * reporting ok. A new file is created 0600 (logs may hold
+ * secrets, the write_file rule; umask cannot widen or
+ * narrow that — fchmod pins it); an existing regular file
+ * keeps its permission bits. An existing non-regular target
+ * is refused with an error value, and a symlink is refused
+ * outright (lstat + O_NOFOLLOW): unlike write_file, which
+ * replaces the link itself, append has no atomic-replace
+ * form, so following the link would let a planted link
+ * redirect log lines (possibly secret-bearing) into a file
+ * the script never named. Content over 16 MiB and an empty
+ * path are error values; messages never echo path or
+ * content. Honest partiality: append is not atomic — a
+ * write or fsync failure partway returns an error value,
+ * but some or all of the content may already be appended;
+ * an error here does not mean "nothing was written".
+ * Empty content still creates the file (like shell >>). */
+word *grass_append_file(const char *path, const char *content) {
+    if (!path[0])
+        return result_error("append_file failed: empty path");
+    size_t len = strlen(content);
+    if (len > WRITE_CAP)
+        return result_error("content too large (limit 16 MiB)");
+    struct stat st;
+    int have_target = lstat(path, &st) == 0;
+    if (have_target && S_ISLNK(st.st_mode))
+        return result_error(
+            "append_file failed: symlink refused");
+    if (have_target && !S_ISREG(st.st_mode))
+        return result_error(
+            "append_file failed: not a regular file");
+    /* O_NONBLOCK so a FIFO swapped in after the lstat cannot
+     * block the open before the fstat check rejects it; it
+     * has no effect on regular-file writes. O_EXCL on the
+     * create path so the 0600 pin below can never chmod a
+     * file another process created first. */
+    int fd;
+    int created = 0;
+    if (!have_target) {
+        fd = open(path,
+                  O_WRONLY | O_CREAT | O_EXCL | O_APPEND |
+                      O_NOFOLLOW | O_NONBLOCK,
+                  0600);
+        if (fd >= 0) {
+            created = 1;
+        } else if (errno == EEXIST) {
+            /* Appeared between lstat and open: treat as an
+             * existing file (checks below still apply). */
+            fd = open(path,
+                      O_WRONLY | O_APPEND | O_NOFOLLOW |
+                          O_NONBLOCK);
+        } else {
+            return result_errno("append_file failed", errno);
+        }
+    } else {
+        fd = open(path,
+                  O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
+    }
+    if (fd < 0) return result_errno("append_file failed", errno);
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return result_errno("append_file failed", err);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return result_error(
+            "append_file failed: not a regular file");
+    }
+    if (created) (void)fchmod(fd, 0600);
+    size_t sent = 0;
+    int failed = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, content + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            failed = errno;
+            break;
+        }
+        if (n == 0) {
+            failed = EIO;
+            break;
+        }
+        sent += (size_t)n;
+    }
+    if (!failed && fsync(fd) != 0) failed = errno;
+    if (close(fd) != 0 && !failed) failed = errno;
+    if (failed)
+        return result_errno("append_file failed", failed);
+    return result_ok(NULL, NULL);
+}
+
+/* read_stdin(): {"ok": true, "content": "..."} /
+ * {"error": ...} — the pipe half of the usable pack
+ * (cmd | grass-script). Reads ALL of stdin until EOF, so
+ * on a terminal it waits for the user to close input
+ * (Ctrl-D); it is not a line reader. At most 4 MiB (the
+ * read_file cap); more is an error value, never a
+ * truncation. Content must be valid UTF-8 without NUL
+ * bytes, else an error value. The content lives inside
+ * the JSON tree (owned, freed with it), NOT interned, so
+ * a pipe loop does not grow the intern table. A second
+ * call after EOF reads "" (stdin stays consumed). */
+word *grass_read_stdin(void) {
+    fflush(stdout); /* a printed prompt must show first */
+    char *data = xmalloc(READ_CAP + 2);
+    size_t len = 0;
+    for (;;) {
+        if (len > READ_CAP) break;
+        ssize_t n = read(STDIN_FILENO, data + len,
+                         READ_CAP + 1 - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            free(data);
+            return result_errno("read_stdin failed", err);
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    if (len > READ_CAP) {
+        free(data);
+        return result_error(
+            "read_stdin failed: input too large (limit 4 MiB)");
+    }
+    if (!valid_utf8_text((const unsigned char *)data, len)) {
+        free(data);
+        return result_error(
+            "read_stdin failed: input is not valid UTF-8 text");
+    }
+    data[len] = '\0';
+    return result_ok(
+        "content",
+        new_leaf(KIND_STRING, (word)(intptr_t)data, (word)len));
+}
+
+/* format_ms(ms): epoch milliseconds as ISO-8601 UTC,
+ * "YYYY-MM-DDTHH:MM:SS.mmmZ", interned — the readable
+ * half of now_ms() for log lines and state files.
+ * Proleptic Gregorian calendar (year 0000 exists and is a
+ * leap year). A year outside 0000..=9999 cannot be written
+ * in the fixed-width form, so it is a clean fatal exit
+ * naming format_ms (a string result has no error-value
+ * channel), never a clamp or a wider year. */
+const char *grass_format_ms(word ms) {
+    /* Floor-divide so the remainder is the time of day even
+     * for negative ms; written without days*86400000, which
+     * would overflow near INT64_MIN. */
+    int64_t days = ms / 86400000;
+    int64_t rem = ms % 86400000;
+    if (rem < 0) {
+        rem += 86400000;
+        days -= 1;
+    }
+    /* Civil-from-days (Howard Hinnant's algorithm): shift
+     * the epoch to 0000-03-01 so leap day ends the year. */
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097; /* [0, 146096] */
+    int64_t yoe =
+        (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t year = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153; /* month, Mar=0 */
+    int64_t day = doy - (153 * mp + 2) / 5 + 1;
+    int64_t month = mp + (mp < 10 ? 3 : -9);
+    if (month <= 2) year += 1;
+    if (year < 0 || year > 9999)
+        fatal_msg("grass: format_ms out of range "
+                  "(year 0000-9999)\n");
+    char buf[32];
+    int len = snprintf(
+        buf, sizeof(buf), "%04lld-%02lld-%02lldT%02lld:%02lld:"
+                           "%02lld.%03lldZ",
+        (long long)year, (long long)month, (long long)day,
+        (long long)(rem / 3600000),
+        (long long)((rem / 60000) % 60),
+        (long long)((rem / 1000) % 60),
+        (long long)(rem % 1000));
+    if (len < 0) oom();
+    return intern(buf, (size_t)len);
 }

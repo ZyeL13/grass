@@ -1869,6 +1869,9 @@ impl<'a> Checker<'a> {
                     SysOp::PathJoin => (&[Ty::Str, Ty::Str], Ty::Str),
                     SysOp::FileExists => (&[Ty::Str], Ty::Bool),
                     SysOp::Mkdir | SysOp::RemoveFile => (&[Ty::Str], Ty::Json),
+                    SysOp::AppendFile => (&[Ty::Str, Ty::Str], Ty::Json),
+                    SysOp::ReadStdin => (&[], Ty::Json),
+                    SysOp::FormatMs => (&[Ty::Int], Ty::Str),
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {

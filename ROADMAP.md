@@ -410,7 +410,20 @@ Konstruktor JSON ditunda (alasan: §57). HP v3.4.0 belum
 terverifikasi (expect banner v3.4.0, Rust 253, Go 25,
 harness 578/578 rss). Detail: §57.
 
-**Yang belum:** verifikasi HP v3.4.0; optimasi elisi
+**v3.5.0 — cap F1 + logging/pipe:** cap 16 MiB ditegakkan
+di semua branch `replace`/`path_join` (early return
+termasuk) + sibling `trim`/`substring`/`split` (audit F1
+v3.4.0); builtin baru `append_file` (O_APPEND, fsync, baru
+0600, symlink ditolak, tidak atomik — dinyatakan),
+`read_stdin` (semua stdin s.d. EOF, cap 4 MiB, error
+value), `format_ms` (ISO-8601 UTC, tahun 0000–9999, di
+luar itu fatal bersih). Monitor nulis baris log via
+`append_file` + `format_ms`. Konstruktor JSON ditunda
+lagi (alasan: §58). HP v3.5.0 belum terverifikasi (expect
+banner v3.5.0, Rust 257, Go 25, harness 579/579 rss).
+Detail: §58.
+
+**Yang belum:** verifikasi HP v3.5.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

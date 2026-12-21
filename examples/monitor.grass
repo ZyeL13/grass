@@ -94,6 +94,14 @@ fn run() {
     if json_has(w, "error") {
         return fail(concat("cannot write state: ", json_as_string(json_get(w, "error"))))
     }
+    # Append one log line per check (v3.5): ISO timestamp +
+    # status, next to the state file. append_file creates
+    # the log 0600 and never follows a symlink.
+    line := concat(format_ms(now_ms()), concat(" status ", concat(to_string(status), "\n")))
+    logged := append_file(concat(state_path, ".log"), line)
+    if json_has(logged, "error") {
+        return fail(concat("cannot append log: ", json_as_string(json_get(logged, "error"))))
+    }
     print(concat(concat("status ", to_string(status)), concat(" in ", concat(to_string(elapsed), " ms"))))
     print(concat("body bytes: ", to_string(len(body))))
     if status < 200 || status >= 300 {
