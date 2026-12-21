@@ -1779,6 +1779,22 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (JsonOp::AsString, "grass_json_as_string", vec![pointer_ty]),
             (JsonOp::AsBool, "grass_json_as_bool", vec![pointer_ty]),
             (JsonOp::IsNull, "grass_json_is_null", vec![pointer_ty]),
+            (JsonOp::IsError, "grass_is_error", vec![pointer_ty]),
+            (
+                JsonOp::ErrorMessage,
+                "grass_error_message",
+                vec![pointer_ty],
+            ),
+            (
+                JsonOp::WithContext,
+                "grass_with_context",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (
+                JsonOp::ExpectOk,
+                "grass_expect_ok",
+                vec![pointer_ty, pointer_ty],
+            ),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);

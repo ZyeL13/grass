@@ -28,8 +28,8 @@ below — follows from that.
 ```grass
 fn main() {
     r := http_get("https://example.com/")
-    if json_has(r, "error") {
-        print(json_as_string(json_get(r, "error")))
+    if is_error(r) {
+        print(error_message(r))
     } else {
         print(json_as_int(json_get(r, "status")))
     }
@@ -44,7 +44,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.5.0**. Repo:
+Current version: **v3.6.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -387,9 +387,10 @@ fn main() {
   whitespace and a sign are allowed, fractions and out-of-range
   values are error values, never truncation or wraparound.
 - String results (`env`, `concat`, `trim`, `args` elements,
-  `substring`, `replace`, `path_join`, `format_ms`) are
-  interned, bounded by the distinct strings the program
-  produces — the same stated trade-off as `json_as_string`.
+  `substring`, `replace`, `path_join`, `format_ms`,
+  `error_message`) are interned, bounded by the distinct
+  strings the program produces — the same stated trade-off
+  as `json_as_string`.
 
 - `exit_code(n)` (v3.2) — the one explicit exit: clamps to
   0..=255, flushes output, never returns. Every other failure
@@ -474,6 +475,56 @@ fn main() {
   half of `now_ms()` for log lines. Proleptic Gregorian
   (year 0000 exists); a year outside 0000–9999 is a clean
   exit naming `format_ms`, never a clamp.
+
+### Error values get context (v3.6, CP1)
+
+Failure is already a value — `{"error": "msg"}` from HTTP,
+file, stdin, and `to_int` — but checking it used to take
+`json_has(r, "error")` plus `json_as_string(json_get(r,
+"error"))` at every call site, and adding context meant
+string surgery by hand. Four keyword builtins work over
+that existing shape; no new syntax, no new type:
+
+- `is_error(v)` — true exactly when `v` is an object whose
+  `"error"` entry is a string. Extra entries do not
+  disqualify it; a non-object, a missing key, or a
+  non-string `"error"` entry (`{"error": 1}`) is not an
+  error value.
+- `error_message(v)` — the message, or `""` when `v` is
+  not an error value. Interned, like `json_as_string`.
+- `with_context(v, ctx)` — when `v` is an error value and
+  `ctx` is non-empty, a **new** `{"error": "ctx: msg"}`
+  (extra entries of the original are not carried over; the
+  original is unchanged). Otherwise `v` passes through
+  unchanged. Chaining nests outermost-first:
+  `with_context(with_context(e, "inner"), "outer")` is
+  `{"error": "outer: inner: msg"}`. The constructed
+  message is capped at 16 MiB like other string results —
+  exactly the cap succeeds, over it is a clean exit naming
+  `with_context`; passthrough branches construct nothing
+  and are not capped.
+- `expect_ok(v, ctx)` — `v` unchanged when it is not an
+  error value; on an error value it flushes stdout, prints
+  exactly `grass: <ctx>: <msg>` to stderr (`grass: <msg>`
+  for an empty context), and exits 1. It is the one
+  explicit stop in the set, for scripts that decide here,
+  in the open, that they are done — propagation stays a
+  value until the caller chooses this.
+
+```grass
+fn load() => with_context(read_file("config.json"), "loading config")
+
+fn main() {
+    cfg := expect_ok(load(), "monitor")
+    print(json_as_string(json_get(cfg, "content")))
+}
+```
+
+`examples/monitor.grass` uses `is_error`/`with_context`/
+`error_message` and keeps its own `fail()` — its
+`monitor: ...` message shape and exit 1 are unchanged, so
+`expect_ok`'s `grass: ...` shape is deliberately not used
+there.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -581,7 +632,7 @@ miscompile:
   intern tables (one copy per distinct iterated map key and per
   distinct string returned by `json_stringify`/`json_as_string`/
   `env`/`concat`/`trim`/`args`/`substring`/`replace`/
-  `path_join`/`format_ms`,
+  `path_join`/`format_ms`/`error_message`,
   bounded by distinct strings the
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
@@ -681,20 +732,20 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **282 automated tests** (257 Rust + 25 Go) plus a
-  **579-program proof harness** (`harness/`): an independent
+- **287 automated tests** (262 Rust + 25 Go) plus a
+  **582-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  66-program corpus (audit triggers plus deterministic
-  usable-pack/usability/string-path/format shapes;
-  args/env/file/stdin/HTTP depend on the
-  host and stay outside the harness bound), and 39 leak
+  67-program corpus (audit triggers plus deterministic
+  usable-pack/usability/string-path/format/error-ergonomics
+  shapes; args/env/file/stdin/HTTP depend on the
+  host and stay outside the harness bound), and 41 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 579/579
+  then-334 programs); under reference counting it passes 582/582
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -735,10 +786,13 @@ is bounded by the evidence:
   Phone v3.4.0 NOT VERIFIED. v3.5.0 fixes the v3.4.0 audit
   LOW (16 MiB cap on early-return branches) and adds
   append_file/read_stdin/format_ms. Phone v3.5.0 NOT
-  VERIFIED (expect banner v3.5.0, Rust 257, Go 25, harness
-  579/579 `rss`).
-- **CP0 foundation freeze:** the v3.5.0 surface above is
-  the frozen baseline for the usability roadmap CP0–CP8
+  VERIFIED. v3.6.0 is CP1 error ergonomics
+  (is_error/error_message/with_context/expect_ok over the
+  existing error values; no new syntax). Phone v3.6.0 NOT
+  VERIFIED (expect banner v3.6.0, Rust 262, Go 25, harness
+  582/582 `rss`).
+- **CP0 foundation freeze:** the v3.5.0 surface is the
+  frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
   data-structure cost, numbers decision, testing/
   debugging, tooling, ecosystem — done features are not
@@ -747,7 +801,9 @@ is bounded by the evidence:
   hello 52.8 ms median, monitor 723.7 ms with its C
   runtimes, sieve run 2.30 ms/exec startup-included, VM
   x86_64) are stated in BUILD-REPORT §59. The freeze is
-  docs-only and keeps version 3.5.0.
+  docs-only and keeps version 3.5.0. **CP1 (v3.6.0) is
+  done:** error ergonomics as four keyword builtins over
+  the existing error values, BUILD-REPORT §61.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -810,7 +866,8 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `contains`, `starts_with`, `trim`, `to_int`, `exit_code`,
 `eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`,
 `substring`, `replace`, `path_join`, `file_exists`, `mkdir`,
-`remove_file`, `append_file`, `read_stdin`, `format_ms`) —
+`remove_file`, `append_file`, `read_stdin`, `format_ms`,
+`is_error`, `error_message`, `with_context`, `expect_ok`) —
 variables cannot take those names.
 
 ## How it's built
@@ -867,7 +924,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-282 automated tests (257 Rust + 25 Go) plus the 579-program proof
+287 automated tests (262 Rust + 25 Go) plus the 582-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

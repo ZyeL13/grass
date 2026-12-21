@@ -140,6 +140,13 @@ pub enum JsonOp {
     AsString,
     AsBool,
     IsNull,
+    /// Error ergonomics (v3.6, CP1) over {"error": "msg"}
+    /// values; JSON ops because the value they consume and
+    /// (for with_context/expect_ok) return is a JSON tree.
+    IsError,
+    ErrorMessage,
+    WithContext,
+    ExpectOk,
 }
 
 impl JsonOp {
@@ -156,11 +163,15 @@ impl JsonOp {
             JsonOp::AsString => "json_as_string",
             JsonOp::AsBool => "json_as_bool",
             JsonOp::IsNull => "json_is_null",
+            JsonOp::IsError => "is_error",
+            JsonOp::ErrorMessage => "error_message",
+            JsonOp::WithContext => "with_context",
+            JsonOp::ExpectOk => "expect_ok",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            JsonOp::Get | JsonOp::At | JsonOp::Has => 2,
+            JsonOp::Get | JsonOp::At | JsonOp::Has | JsonOp::WithContext | JsonOp::ExpectOk => 2,
             _ => 1,
         }
     }
@@ -580,6 +591,10 @@ fn describe_token(t: &Token) -> String {
         TokenKind::AppendFile => "'append_file'".to_string(),
         TokenKind::ReadStdin => "'read_stdin'".to_string(),
         TokenKind::FormatMs => "'format_ms'".to_string(),
+        TokenKind::IsError => "'is_error'".to_string(),
+        TokenKind::ErrorMessage => "'error_message'".to_string(),
+        TokenKind::WithContext => "'with_context'".to_string(),
+        TokenKind::ExpectOk => "'expect_ok'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1547,7 +1562,11 @@ impl<'a> Parser<'a> {
             | TokenKind::JsonAsInt
             | TokenKind::JsonAsString
             | TokenKind::JsonAsBool
-            | TokenKind::JsonIsNull => {
+            | TokenKind::JsonIsNull
+            | TokenKind::IsError
+            | TokenKind::ErrorMessage
+            | TokenKind::WithContext
+            | TokenKind::ExpectOk => {
                 let op = match tok.kind {
                     TokenKind::JsonParse => JsonOp::Parse,
                     TokenKind::JsonStringify => JsonOp::Stringify,
@@ -1559,7 +1578,11 @@ impl<'a> Parser<'a> {
                     TokenKind::JsonAsInt => JsonOp::AsInt,
                     TokenKind::JsonAsString => JsonOp::AsString,
                     TokenKind::JsonAsBool => JsonOp::AsBool,
-                    _ => JsonOp::IsNull,
+                    TokenKind::JsonIsNull => JsonOp::IsNull,
+                    TokenKind::IsError => JsonOp::IsError,
+                    TokenKind::ErrorMessage => JsonOp::ErrorMessage,
+                    TokenKind::WithContext => JsonOp::WithContext,
+                    _ => JsonOp::ExpectOk,
                 };
                 let name = op.name();
                 self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;

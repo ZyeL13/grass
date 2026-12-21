@@ -423,7 +423,23 @@ lagi (alasan: §58). HP v3.5.0 belum terverifikasi (expect
 banner v3.5.0, Rust 257, Go 25, harness 579/579 rss).
 Detail: §58.
 
-**Yang belum:** verifikasi HP v3.5.0; optimasi elisi
+**v3.6.0 — CP1 error ergonomics:** empat keyword builtin
+di atas error value yang sudah ada (`{"error": "msg"}`),
+tanpa sintaks/tipe baru: `is_error(v)` (objek dengan entri
+`"error"` string), `error_message(v)` (pesan atau `""`,
+interned), `with_context(v, ctx)` (error baru
+`{"error": "ctx: msg"}`, chaining outermost-first, cap
+16 MiB; non-error/ctx kosong passthrough), `expect_ok(v,
+ctx)` (passthrough, atau fatal bersih `grass: <ctx>:
+<msg>` stderr exit 1). Monitor pakai
+`is_error`/`with_context`/`error_message`, bentuk pesan
+`monitor: ...` + exit 1 tidak berubah (`expect_ok`
+sengaja tidak dipakai di sana). Alternatif Result/`?`,
+exception, error code ditolak (alasan: §61). HP v3.6.0
+belum terverifikasi (expect banner v3.6.0, Rust 262, Go
+25, harness 582/582 rss). Detail: §61.
+
+**Yang belum:** verifikasi HP v3.6.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.
@@ -576,8 +592,8 @@ sieve 2.30 ms/exec termasuk startup; VM x86_64, bukan
 klaim performa, bukan angka HP).
 
 Roadmap usability CP0–CP8 (yang sudah jadi tidak
-diulang): CP0 freeze ini; CP1 error ergonomics
-(context/propagation di atas error value); CP2
+diulang): CP0 freeze ini; CP1 error ergonomics ✅ v3.6.0
+(context/propagation di atas error value, §61); CP2
 konstruktor/mutasi JSON (ownership diputuskan dulu);
 CP3 modules/import lokal Termux; CP4 biaya struktur
 data (hash map, capacity push, diukur lawan §59);

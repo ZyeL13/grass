@@ -49,7 +49,9 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
   * len works on arrays, maps, and strings. && / || short-circuit.
   * JSON values (v2.2): one dynamic type from json_parse, consumed
     by json_stringify/json_kind/json_get/json_at/json_len/json_has/
-    json_as_int/json_as_string/json_as_bool/json_is_null. Numbers
+    json_as_int/json_as_string/json_as_bool/json_is_null, plus
+    the v3.6 error-ergonomics builtins is_error/error_message/
+    with_context/expect_ok over {"error": "msg"} values. Numbers
     are 64-bit integers only (fraction/exponent/overflow are clean
     parse errors with byte position), invalid UTF-8 in strings is
     likewise rejected, nesting limit 128, duplicate
@@ -119,6 +121,11 @@ KEYWORDS = {
     # v3.5 deterministic format_ms; append_file / read_stdin
     # depend on the host and stay out.
     "format_ms",
+    # v3.6 error ergonomics (CP1): deterministic over JSON
+    # error values; expect_ok's fatal path is modelled too,
+    # but corpus programs use its success path only (the
+    # fatal path is covered by Rust tests).
+    "is_error", "error_message", "with_context", "expect_ok",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
@@ -131,6 +138,8 @@ JSON_BUILTINS = {
     "json_get": 2, "json_at": 2, "json_len": 1, "json_has": 2,
     "json_as_int": 1, "json_as_string": 1, "json_as_bool": 1,
     "json_is_null": 1,
+    "is_error": 1, "error_message": 1,
+    "with_context": 2, "expect_ok": 2,
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
 SINGLE = set("+-*/%<>=!(){}[],;:")
@@ -1187,6 +1196,37 @@ class Oracle:
             raise GrassError(f"{op} on non-JSON value")
         data = v.data
         kind = json_kind_name(data)
+        if op in ("is_error", "error_message",
+                  "with_context", "expect_ok"):
+            # CP1: an error value is an object whose "error"
+            # entry is a string; anything else passes through
+            # with_context/expect_ok unchanged (same object).
+            message = None
+            if isinstance(data, dict) and "error" in data \
+                    and isinstance(data["error"].data, str):
+                message = data["error"].data
+            if op == "is_error":
+                return message is not None
+            if op == "error_message":
+                return message if message is not None else ""
+            if not isinstance(args[1], str):
+                raise GrassError(f"{op} context is not a string")
+            ctx = args[1]
+            if op == "with_context":
+                if message is None or ctx == "":
+                    return v
+                joined = f"{ctx}: {message}"
+                if len(joined.encode("utf-8")) > 16 * 1024 * 1024:
+                    self.json_error(
+                        "grass: with_context result too large "
+                        "(limit 16 MiB)")
+                return JsonVal({"error": JsonVal(joined)})
+            # expect_ok
+            if message is None:
+                return v
+            if ctx:
+                self.json_error(f"grass: {ctx}: {message}")
+            self.json_error(f"grass: {message}")
         if op == "json_stringify":
             return json_stringify(data)
         if op == "json_kind":

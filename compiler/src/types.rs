@@ -1748,9 +1748,10 @@ impl<'a> Checker<'a> {
                 // makes v a JSON value at every call.
                 let (expected, result): (&[Ty], Ty) = match op {
                     JsonOp::Parse => (&[Ty::Str], Ty::Json),
-                    JsonOp::Stringify | JsonOp::Kind | JsonOp::AsString => {
-                        (&[Ty::Json], Ty::Str)
-                    }
+                    JsonOp::Stringify
+                    | JsonOp::Kind
+                    | JsonOp::AsString
+                    | JsonOp::ErrorMessage => (&[Ty::Json], Ty::Str),
                     JsonOp::Get | JsonOp::At => {
                         if matches!(op, JsonOp::Get) {
                             (&[Ty::Json, Ty::Str], Ty::Json)
@@ -1760,20 +1761,35 @@ impl<'a> Checker<'a> {
                     }
                     JsonOp::Len | JsonOp::AsInt => (&[Ty::Json], Ty::Int),
                     JsonOp::Has => (&[Ty::Json, Ty::Str], Ty::Bool),
-                    JsonOp::AsBool | JsonOp::IsNull => (&[Ty::Json], Ty::Bool),
+                    JsonOp::AsBool | JsonOp::IsNull | JsonOp::IsError => {
+                        (&[Ty::Json], Ty::Bool)
+                    }
+                    JsonOp::WithContext | JsonOp::ExpectOk => {
+                        (&[Ty::Json, Ty::Str], Ty::Json)
+                    }
                 };
                 let mut hir_args = Vec::new();
-                for (arg, want) in args.iter().zip(expected.iter()) {
+                for (i, (arg, want)) in args.iter().zip(expected.iter()).enumerate() {
                     let (hir_arg, arg_ty) = self.check_expr(arg)?;
                     let ad = self.describe(&arg_ty);
                     let wd = self.describe(want);
-                    self.unify_or(
-                        &arg_ty,
-                        want,
-                        *line,
-                        *column,
-                        format!("{}(...) needs {} (found {})", op.name(), wd, ad),
-                    )?;
+                    // CP1 ops name the argument that is wrong:
+                    // the JSON value first, the context string
+                    // second (v3.6).
+                    let message = match (op, i) {
+                        (JsonOp::WithContext | JsonOp::ExpectOk, 0) => format!(
+                            "{}(...) needs a JSON value first (found {})",
+                            op.name(),
+                            ad
+                        ),
+                        (JsonOp::WithContext | JsonOp::ExpectOk, _) => format!(
+                            "{}(...) second argument (context) must be a string (found {})",
+                            op.name(),
+                            ad
+                        ),
+                        _ => format!("{}(...) needs {} (found {})", op.name(), wd, ad),
+                    };
+                    self.unify_or(&arg_ty, want, *line, *column, message)?;
                     hir_args.push(hir_arg);
                 }
                 Ok((

@@ -68,13 +68,13 @@ compiler code is touched by this directory.
   separately; each failure shows source, expected vs actual.
   Gate integrity (v2.1.2, audit RC-3): duplicate program names
   refuse the run; the full gate (`--corpus --leak`, no `--limit`)
-  asserts exact counts per kind (462 enum + 12 negative + 66 corpus
-  + 39 leak = 579), so deleting a corpus file or template row
+  asserts exact counts per kind (462 enum + 12 negative + 67 corpus
+  + 41 leak = 582), so deleting a corpus file or template row
   fails loudly instead of shrinking the gate; `--limit` prints a
   PARTIAL RUN warning and skips the count assertion — it is a dev
   loop, never the acceptance gate.
 
-- `corpus/` — 66 programs: 44 audit shapes, rounds 4–11
+- `corpus/` — 67 programs: 44 audit shapes, rounds 4–11
   (`r<round>_<id>.grass`), 6 map shapes (`map_*.grass`, v2.1.0),
   2 v2.1-audit F1 shapes (`r212_f1*.grass`, v2.1.2), 4 JSON
   shapes (`json_*.grass`, v2.2.0), 4 usable-pack string
@@ -84,7 +84,11 @@ compiler code is touched by this directory.
   deterministic, UTF-8-split fatal; file_exists/mkdir/
   remove_file are host-dependent and stay out), plus 1
   format shape (v3.5.0: format_ms deterministic;
-  append_file/read_stdin are host-dependent and stay out);
+  append_file/read_stdin are host-dependent and stay out),
+  plus 1 error-ergonomics shape (v3.6.0:
+  is_error/error_message/with_context deterministic,
+  expect_ok success path only — its fatal path is a Rust
+  test);
   expected output from the oracle, never hand-written.
   See `corpus/README.md` for sources and the
   compile-error-by-design shapes deliberately skipped.
@@ -215,7 +219,7 @@ comments) marks named leak failures as allowed — that is where
 the announced (b)(1) unproven-type-element corner goes if RC
 retains it, so the allowance is explicit and reviewable, never a
 silent skip. (RC as shipped needs no allowance: shape tagging is
-exact, so the gate is 579/579 with zero allow-leak entries.)
+exact, so the gate is 582/582 with zero allow-leak entries.)
 
 ## Integrating into the test suite
 
@@ -228,7 +232,7 @@ python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
 
 A missing `python3` fails the suite loudly (Termux:
 `pkg install python`), same rule as a skipped Go test. Full run is
-~20–60 s on this VM (579 programs; compiles dominate). For a fast
+~20–60 s on this VM (582 programs; compiles dominate). For a fast
 inner loop use `--limit 60` (~5 s) or drop `--leak`/`--corpus`
 (partial runs print a PARTIAL RUN banner and are not the gate).
 Default `--jobs 2` (v2.1.3): at `--jobs 4` the deep-70 leak
@@ -237,7 +241,7 @@ shapes timed out under CPU contention (526–528/529 on a
 20k iterations instead of 200k — their per-iteration leak is
 ~70 blocks, still an order of magnitude past the cap if inner
 blocks leak — and leak runs get a 60 s timeout. The harness
-exit code is the gate: acceptance is 579/579 with no
+exit code is the gate: acceptance is 582/582 with no
 `--allow-leak` entries. When a new audit round lands, add its
 triggers to `corpus/` and, if it found a new placement composition,
 a producer/placement row to `enumerate.py` — the bound statement

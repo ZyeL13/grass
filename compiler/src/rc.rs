@@ -1378,8 +1378,11 @@ impl<'a> Lower<'a> {
                 // evaluation order match the source position. A
                 // Json result is owned: parse allocates a fresh
                 // tree, get/at retain the child in the runtime,
-                // so the result survives the argument temp's
-                // release at the enclosing flush.
+                // with_context allocates a fresh error object or
+                // retains its argument on passthrough, and
+                // expect_ok retains its argument, so the result
+                // survives the argument temp's release at the
+                // enclosing flush.
                 let mut arg_slots = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
                     let e = self.eval(arg, out);

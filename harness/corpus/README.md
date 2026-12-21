@@ -87,3 +87,10 @@ formatting at epoch/known/negative/leap/year-boundary
 values, oracle-modelled. `append_file`/`read_stdin`
 depend on the host and are covered by Rust tests instead,
 not the harness bound.
+
+Error-ergonomics shape (v3.6.0, `error_ergonomics.grass`):
+is_error/error_message/with_context over error values
+(chaining, empty context, non-string error entry,
+passthrough), expect_ok on its success path only; the
+expect_ok fatal path and the with_context 16 MiB cap are
+covered by Rust tests instead, not the harness bound.

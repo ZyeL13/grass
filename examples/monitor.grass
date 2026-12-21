@@ -12,7 +12,11 @@
 # the state file; if the API echoes the key or other
 # secrets in its body, they land in state too. Treat the
 # state file as sensitive.
-# String == is exact byte equality (v3.3).
+# String == is exact byte equality (v3.3). Error values
+# are checked with is_error/with_context/error_message
+# (v3.6); fail() keeps the "monitor: ..." message shape
+# and exit 1, so expect_ok (which prints "grass: ...")
+# is deliberately not used here.
 
 fn fail(msg) {
     written := eprint(concat("monitor: ", msg))
@@ -59,8 +63,8 @@ fn run() {
         }
     }
     raw := read_file(config_path)
-    if json_has(raw, "error") {
-        return fail(concat("cannot read config: ", json_as_string(json_get(raw, "error"))))
+    if is_error(raw) {
+        return fail(error_message(with_context(raw, "cannot read config")))
     }
     cfg := json_parse(json_as_string(json_get(raw, "content")))
     if json_kind(cfg) != "object" {
@@ -77,8 +81,8 @@ fn run() {
     started := now_ms()
     r := http_get_h(url, {"Authorization": concat("Bearer ", key)})
     elapsed := now_ms() - started
-    if json_has(r, "error") {
-        return fail(concat("request failed: ", json_as_string(json_get(r, "error"))))
+    if is_error(r) {
+        return fail(error_message(with_context(r, "request failed")))
     }
     status := json_as_int(json_get(r, "status"))
     body := json_as_string(json_get(r, "body"))
@@ -91,16 +95,16 @@ fn run() {
     state = concat(state, json_stringify(r))
     state = concat(state, "}")
     w := write_file(state_path, state)
-    if json_has(w, "error") {
-        return fail(concat("cannot write state: ", json_as_string(json_get(w, "error"))))
+    if is_error(w) {
+        return fail(error_message(with_context(w, "cannot write state")))
     }
     # Append one log line per check (v3.5): ISO timestamp +
     # status, next to the state file. append_file creates
     # the log 0600 and never follows a symlink.
     line := concat(format_ms(now_ms()), concat(" status ", concat(to_string(status), "\n")))
     logged := append_file(concat(state_path, ".log"), line)
-    if json_has(logged, "error") {
-        return fail(concat("cannot append log: ", json_as_string(json_get(logged, "error"))))
+    if is_error(logged) {
+        return fail(error_message(with_context(logged, "cannot append log")))
     }
     print(concat(concat("status ", to_string(status)), concat(" in ", concat(to_string(elapsed), " ms"))))
     print(concat("body bytes: ", to_string(len(body))))

@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.5.0";
+const VERSION: &str = "3.6.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.5.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.6.0, maps + JSON + HTTP + usable pack + error ergonomics + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -5825,6 +5825,299 @@ int main(int argc, char **argv) {
                 "{name} stdout: {stdout:?}"
             );
         }
+    }
+
+    #[test]
+    fn error_ergonomics_run() {
+        // CP1 (v3.6): is_error / error_message / with_context /
+        // expect_ok over the existing {"error": "msg"} values.
+        // An error value is an object whose "error" entry is a
+        // string; anything else (non-object, missing key,
+        // non-string error entry) is not an error and passes
+        // through with_context/expect_ok unchanged.
+        let (stdout, code) = compile_and_run(
+            "error-ergonomics",
+            r#"fn load() => with_context(to_int("nope"), "parse count")
+fn main() {
+    e := json_parse("{\"error\":\"boom\"}")
+    ok := json_parse("{\"ok\":true,\"value\":7}")
+    print(is_error(e))
+    print(is_error(ok))
+    print(error_message(e))
+    print(len(error_message(ok)))
+    print(with_context(e, "loading config"))
+    print(with_context(with_context(e, "inner"), "outer"))
+    print(with_context(e, ""))
+    print(with_context(ok, "loading"))
+    print(expect_ok(ok, "loading"))
+    print(e)
+    print(is_error(json_parse("{\"error\":1}")))
+    print(is_error(json_parse("{\"error\":null}")))
+    print(is_error(json_parse("{\"error\":true}")))
+    print(is_error(json_parse("{\"error\":[]}")))
+    print(is_error(json_parse("{\"error\":{}}")))
+    print(len(error_message(json_parse("{\"error\":1}"))))
+    print(with_context(json_parse("{\"error\":1}"), "ctx"))
+    print(expect_ok(json_parse("{\"error\":1}"), "ctx"))
+    print(is_error(json_parse("[{\"error\":\"x\"}]")))
+    print(is_error(json_parse("\"error\"")))
+    print(is_error(json_parse("42")))
+    print(is_error(json_parse("null")))
+    print(is_error(json_parse("true")))
+    print(is_error(json_parse("{\"error\":\"\",\"extra\":1}")))
+    print(with_context(json_parse("{\"error\":\"\",\"extra\":1}"), "ctx"))
+    print(with_context(json_parse("{\"error\":\"boom\",\"extra\":1}"), "ctx"))
+    print(load())
+    a := json_parse("{\"ok\":true}")
+    b := with_context(a, "ctx")
+    a = json_parse("{\"ok\":false}")
+    print(b)
+    c := expect_ok(b, "ctx")
+    b = json_parse("{\"error\":\"later\"}")
+    print(c)
+    print(with_context(json_parse("{\"error\":\"temp\"}"), "ctx"))
+    print(expect_ok(json_parse("[1,2]"), "ctx"))
+    print(is_error([e, ok][0]))
+}
+"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "true\nfalse\nboom\n0\n\
+             {\"error\":\"loading config: boom\"}\n\
+             {\"error\":\"outer: inner: boom\"}\n\
+             {\"error\":\"boom\"}\n\
+             {\"ok\":true,\"value\":7}\n\
+             {\"ok\":true,\"value\":7}\n\
+             {\"error\":\"boom\"}\n\
+             false\nfalse\nfalse\nfalse\nfalse\n0\n\
+             {\"error\":1}\n{\"error\":1}\n\
+             false\nfalse\nfalse\nfalse\nfalse\n\
+             true\n{\"error\":\"ctx: \"}\n\
+             {\"error\":\"ctx: boom\"}\n\
+             {\"error\":\"parse count: to_int failed: not an integer\"}\n\
+             {\"ok\":true}\n{\"ok\":true}\n\
+             {\"error\":\"ctx: temp\"}\n[1,2]\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn expect_ok_fatal() {
+        // CP1: expect_ok on an error value flushes stdout,
+        // prints exactly "grass: <ctx>: <msg>" (no ctx segment
+        // for an empty context) to stderr, and exits 1. The
+        // merged-pipe run proves earlier stdout stays ahead
+        // of the fatal in a 2>&1 pipe (v3.4 ordering rule).
+        for (name, src, stderr) in [
+            (
+                "expect-ok-ctx",
+                "fn main() { print(\"before\") print(expect_ok(json_parse(\"{\\\"error\\\":\\\"boom\\\"}\"), \"loading config\")) }\n",
+                "grass: loading config: boom\n",
+            ),
+            (
+                "expect-ok-empty-ctx",
+                "fn main() { print(expect_ok(json_parse(\"{\\\"error\\\":\\\"boom\\\"}\"), \"\")) }\n",
+                "grass: boom\n",
+            ),
+            (
+                "expect-ok-chained",
+                "fn main() { print(expect_ok(with_context(json_parse(\"{\\\"error\\\":\\\"boom\\\"}\"), \"inner\"), \"outer\")) }\n",
+                "grass: outer: inner: boom\n",
+            ),
+        ] {
+            let (stdout, err, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(err, stderr, "{name}");
+            assert!(
+                stdout.is_empty() || stdout == "before\n",
+                "{name} stdout: {stdout:?}"
+            );
+        }
+        // Merged pipe: one stream, order is the assertion.
+        let dir = test_dir("expect-ok-merged");
+        let input = write_source(
+            &dir,
+            "prog.grass",
+            "fn main() { print(\"before\") print(expect_ok(json_parse(\"{\\\"error\\\":\\\"boom\\\"}\"), \"loading\")) }\n",
+        );
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("{} 2>&1", out.display()));
+        let (merged, stderr, code) = run_capture(cmd, &dir, 15);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 1);
+        assert_eq!(merged, "before\ngrass: loading: boom\n");
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
+    fn with_context_cap() {
+        // CP1: the constructed "ctx: msg" message is capped
+        // at 16 MiB like other string results; exactly the
+        // cap succeeds, one byte over is a clean fatal naming
+        // with_context. Passthrough branches construct
+        // nothing, so they are not capped. The big string is
+        // built by doubling (concat cap is exactly 16 MiB),
+        // not a giant literal.
+        let (stdout, code) = compile_and_run(
+            "with-context-cap-exact",
+            r#"fn main() {
+    s := "a"
+    i := 0
+    while i < 24 {
+        s = concat(s, s)
+        i = i + 1
+    }
+    print(len(s))
+    e := json_parse("{\"error\":\"abc\"}")
+    print(len(error_message(with_context(e, substring(s, 0, 16777211)))))
+    print(with_context(json_parse("{\"ok\":true}"), s))
+    print(with_context(e, ""))
+}
+"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "16777216\n16777216\n{\"ok\":true}\n{\"error\":\"abc\"}\n"
+        );
+        let (stdout, stderr, code) = compile_and_run_capture(
+            "with-context-cap-over",
+            r#"fn main() {
+    s := "a"
+    i := 0
+    while i < 24 {
+        s = concat(s, s)
+        i = i + 1
+    }
+    print("before")
+    print(with_context(json_parse("{\"error\":\"abc\"}"), substring(s, 0, 16777212)))
+}
+"#,
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "before\n");
+        assert_eq!(
+            stderr,
+            "grass: with_context result too large (limit 16 MiB)\n"
+        );
+    }
+
+    #[test]
+    fn error_ergonomics_type_errors_name_the_fix() {
+        // CP1: each argument's type error names that
+        // argument; wrong counts use the same parser
+        // diagnostics as the existing JSON builtins.
+        for (name, src, needle) in [
+            (
+                "e-is-error-type",
+                "fn main() { print(is_error(1)) }\n",
+                "is_error(...) needs a JSON value",
+            ),
+            (
+                "e-error-message-type",
+                "fn main() { print(error_message(\"x\")) }\n",
+                "error_message(...) needs a JSON value",
+            ),
+            (
+                "e-with-context-first",
+                "fn main() { print(with_context(1, \"x\")) }\n",
+                "with_context(...) needs a JSON value first",
+            ),
+            (
+                "e-with-context-second",
+                "fn main() { print(with_context(json_parse(\"{}\"), 1)) }\n",
+                "with_context(...) second argument (context) must be a string",
+            ),
+            (
+                "e-expect-ok-first",
+                "fn main() { print(expect_ok(\"x\", \"ctx\")) }\n",
+                "expect_ok(...) needs a JSON value first",
+            ),
+            (
+                "e-expect-ok-second",
+                "fn main() { print(expect_ok(json_parse(\"{}\"), true)) }\n",
+                "expect_ok(...) second argument (context) must be a string",
+            ),
+            (
+                "e-is-error-none",
+                "fn main() { print(is_error()) }\n",
+                "expected a value but found ')'",
+            ),
+            (
+                "e-is-error-two",
+                "fn main() { print(is_error(json_parse(\"{}\"), \"x\")) }\n",
+                "expected ')' after the argument in is_error(...)",
+            ),
+            (
+                "e-error-message-two",
+                "fn main() { print(error_message(json_parse(\"{}\"), \"x\")) }\n",
+                "expected ')' after the argument in error_message(...)",
+            ),
+            (
+                "e-with-context-one",
+                "fn main() { print(with_context(json_parse(\"{}\"))) }\n",
+                "expected ',' between the two arguments in with_context(...)",
+            ),
+            (
+                "e-with-context-three",
+                "fn main() { print(with_context(json_parse(\"{}\"), \"x\", \"y\")) }\n",
+                "expected ')' after the argument in with_context(...)",
+            ),
+            (
+                "e-expect-ok-one",
+                "fn main() { print(expect_ok(json_parse(\"{}\"))) }\n",
+                "expected ',' between the two arguments in expect_ok(...)",
+            ),
+            (
+                "e-expect-ok-three",
+                "fn main() { print(expect_ok(json_parse(\"{}\"), \"x\", \"y\")) }\n",
+                "expected ')' after the argument in expect_ok(...)",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
+        // Keywords: the names cannot be shadowed.
+        let diags = compile_error(
+            "e-is-error-shadow",
+            "fn main() { is_error := 1 print(is_error) }\n",
+        );
+        assert!(!diags.is_empty());
+    }
+
+    #[test]
+    fn error_ergonomics_rc_loop_does_not_leak() {
+        // CP1 RC: the new-object branch (with_context on an
+        // error), both passthrough branches (expect_ok on a
+        // non-error, with_context with empty context), and
+        // error_message interning, looped under an RSS cap.
+        // A missing retain double-frees; an extra retain leaks.
+        let src = r#"fn main() {
+    i := 0
+    s := 0
+    while i < 20000 {
+        e := with_context(json_parse("{\"error\":\"boom\"}"), "ctx")
+        o := expect_ok(json_parse("{\"ok\":true}"), "ctx")
+        p := with_context(o, "ctx")
+        q := with_context(e, "")
+        s = s + len(error_message(e)) + len(error_message(o)) + json_len(p) + json_len(q)
+        if is_error(e) {
+            s = s + 1
+        }
+        i = i + 1
+    }
+    print(s)
+}
+"#;
+        let (stdout, code) =
+            compile_and_run_capped_mode("error-ergonomics-leak", src, 32768, Some(CapMode::Rss));
+        assert_eq!((stdout.as_str(), code), ("240000\n", 0));
     }
 
     #[test]

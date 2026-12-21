@@ -1,0 +1,31 @@
+# v3.6 CP1 error ergonomics: is_error / error_message /
+# with_context over {"error": "msg"} values, expect_ok on
+# its success path only (the fatal path is a Rust test).
+fn load() => with_context(to_int("nope"), "parse count")
+
+fn main() {
+    e := json_parse("{\"error\":\"boom\"}")
+    ok := json_parse("{\"ok\":true,\"value\":7}")
+    print(is_error(e))
+    print(is_error(ok))
+    print(error_message(e))
+    print(len(error_message(ok)))
+    print(with_context(e, "loading config"))
+    print(with_context(with_context(e, "inner"), "outer"))
+    print(with_context(e, ""))
+    print(with_context(ok, "loading"))
+    print(expect_ok(ok, "loading"))
+    print(is_error(json_parse("{\"error\":1}")))
+    print(with_context(json_parse("{\"error\":1}"), "ctx"))
+    print(expect_ok(json_parse("[1,2]"), "ctx"))
+    print(load())
+    print(is_error([e, ok][0]))
+    i := 0
+    total := 0
+    while i < 100 {
+        r := with_context(json_parse("{\"error\":\"boom\"}"), "ctx")
+        total = total + len(error_message(r))
+        i = i + 1
+    }
+    print(total)
+}

@@ -3420,3 +3420,135 @@ itself does not check.
 
 README carries the CI badge + status note. No code, no
 version bump: observable language behavior is unchanged.
+
+## 61. v3.6.0 — CP1 error ergonomics
+
+CP1, the first usability slice after the CP0 freeze (§59):
+context and propagation over the error values Grass
+already has. Failure was already a value — `{"error":
+"msg"}` from HTTP, read/write/append_file, read_stdin,
+list_dir, mkdir/remove_file, and to_int — but every call
+site paid `json_has(r, "error")` plus
+`json_as_string(json_get(r, "error"))`, and adding context
+("cannot read config: ...") was hand-rolled concat at
+each site, as examples/monitor.grass showed four times.
+The smallest coherent design is four keyword builtins
+over that existing shape. No new syntax, no new type, no
+change to any existing builtin's signature or result.
+
+An error value is defined exactly: a JSON object whose
+`"error"` entry is a string. Extra entries do not
+disqualify it (a future ok/error hybrid stays an error);
+a non-object, a missing key, or a non-string `"error"`
+entry (`{"error": 1}`, `{"error": null}`) is not an error
+value and is never fatal to ask about — unlike json_has,
+which fatals on a non-object, is_error answers false for
+every JSON kind.
+
+- `is_error(v) -> bool`: the predicate above.
+- `error_message(v) -> string`: the message, or `""` for
+  a non-error. Interned, following json_as_string (bounded
+  by distinct messages, stated in README).
+- `with_context(v, ctx) -> json`: error value + non-empty
+  ctx gives a NEW `{"error": "ctx: msg"}` — extra entries
+  of the original are not carried over, the original is
+  unchanged. Non-error or empty ctx passes `v` through
+  unchanged. Chaining nests outermost-first
+  (`outer: inner: msg`), which is the propagation order a
+  call stack reads in. The constructed message is capped
+  at 16 MiB like other string results: exactly the cap
+  succeeds (tested), one byte over is a clean fatal
+  `grass: with_context result too large (limit 16 MiB)`,
+  stderr, exit 1, earlier stdout kept. Passthrough
+  branches construct nothing and are not capped (tested
+  with a 16 MiB context on a non-error).
+- `expect_ok(v, ctx) -> json`: passthrough for a
+  non-error; on an error value, flush stdout, print
+  exactly `grass: <ctx>: <msg>` to stderr (`grass: <msg>`
+  for an empty context), exit 1. The one explicit stop in
+  the set: propagation stays a value until a caller
+  chooses to end the program here, in the open.
+
+Implementation follows the existing JsonOp pattern end to
+end (lexer keywords, AST/parser fixed arity, typechecker
+fixed signatures, RC/IR JsonCall, codegen symbols into
+json_runtime.c) — the ops are JsonOps because the value
+they consume, and for with_context/expect_ok return, is a
+JSON tree; the json runtime now links for them like any
+json_* builtin. Type errors name the argument that is
+wrong (`with_context(...) needs a JSON value first`,
+`with_context(...) second argument (context) must be a
+string`); wrong counts use the same parser diagnostics as
+the existing JSON builtins. RC is the load-bearing part:
+every JSON result is one owned reference — with_context's
+new object is a fresh tree (owned key + message, built
+like sys_runtime's result_error), both passthrough
+branches and expect_ok retain their argument exactly like
+json_get retains a child, so a passthrough result
+survives the original variable being reassigned (tested)
+and the argument temp's release cannot double-free it.
+error_message interns through the existing json-runtime
+table. The harness oracle models all four (expect_ok's
+fatal included); corpus +1 deterministic program
+(error_ergonomics, expect_ok success path only — the
+fatal path is a Rust test, including merged-pipe ordering
+2>&1) and leak +2 shapes (new-object branch; both
+passthrough branches), corpus 66 -> 67, leak 39 -> 41,
+harness 579 -> 582.
+
+Alternatives rejected, and why:
+
+- **Result type + `?` propagation syntax.** The honest
+  long-term design in many languages, but here it is a
+  new type, new grammar, and a second error channel
+  beside the JSON error values every host builtin already
+  returns — either every builtin changes shape (breaking
+  the v3.0 stability promise) or programs convert between
+  two error representations forever. CP1's job was
+  ergonomics over the frozen foundation, not a foundation
+  change; if a Result design ever lands it is a major
+  version decision of its own.
+- **Exceptions (throw/try).** Hidden control flow is the
+  opposite of this language's stated character: failure
+  as a value a script can retry on, exits only where the
+  caller writes them (exit_code, now expect_ok). An
+  exception mechanism would also need an unwinding story
+  through exact RC — every frame's releases on the throw
+  path — which is precisely the class of mechanism the
+  audit rounds spent v1.x rejecting.
+- **Error codes (integer status + separate message).**
+  Loses the message at the point of failure, needs a
+  code registry nobody maintains, and still leaves the
+  caller hand-assembling context strings. The message
+  *is* the context channel in a scripting language; codes
+  solve a binary-ABI problem Grass does not have.
+
+examples/monitor.grass now checks its four error sites
+with is_error/with_context/error_message. Its fail()
+semantics were checked first: `monitor: <msg>` on stderr,
+exit 1 via exit_code. expect_ok would change the message
+shape to `grass: <ctx>: <msg>` (same exit code), so
+monitor deliberately keeps fail() and the messages are
+byte-identical to before (verified: missing config still
+prints `monitor: cannot read config: read_file failed:
+No such file or directory`, exit 1). One unreachable
+difference, stated: the old json_has check would have
+fataled in json_as_string on a non-string "error" entry;
+is_error treats it as not-an-error — read_file/http/
+write_file/append_file only ever produce string messages,
+so no reachable behavior changes.
+
+Fail-at-base by execution: the five new Rust tests added
+on cde75e9 (tests only, no implementation) failed 5/5
+with unknown-function diagnostics (`function
+'with_context' is not defined`, likewise is_error/
+error_message/expect_ok) before any implementation
+landed.
+
+Counts: 287 tests (262 Rust + 25 Go), harness 582/582 VA
+and forced RSS (GRASS_LEAK_CAP_MODE=rss), leak-allowed 0;
+clippy --all-targets -D warnings, go vet/gofmt, cargo
+fmt --check, grass fmt --check on examples, gcc -Wall
+-Wextra on sys/json/http runtimes clean. Phone v3.6.0 NOT
+VERIFIED: expect banner v3.6.0, Rust 262, Go 25, harness
+582/582 rss.

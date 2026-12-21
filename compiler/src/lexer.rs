@@ -117,6 +117,13 @@ pub enum TokenKind {
     AppendFile,
     ReadStdin,
     FormatMs,
+    /// Error-ergonomics builtins (v3.6, CP1): is_error(v),
+    /// error_message(v), with_context(v, ctx),
+    /// expect_ok(v, ctx) over {"error": "msg"} JSON values.
+    IsError,
+    ErrorMessage,
+    WithContext,
+    ExpectOk,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -527,6 +534,10 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "append_file" => TokenKind::AppendFile,
                     "read_stdin" => TokenKind::ReadStdin,
                     "format_ms" => TokenKind::FormatMs,
+                    "is_error" => TokenKind::IsError,
+                    "error_message" => TokenKind::ErrorMessage,
+                    "with_context" => TokenKind::WithContext,
+                    "expect_ok" => TokenKind::ExpectOk,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

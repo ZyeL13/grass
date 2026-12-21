@@ -74,8 +74,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 66,
-                   "leak": 39}
+EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 67,
+                   "leak": 41}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -800,6 +800,20 @@ LEAK_BODIES = [
      + ",".join(f'\\"k{i}\\": {i}' for i in range(50))
      + '}")\n s = s + json_len(r)\n',
      LEAK_DEEP_ITERS),
+    # Error ergonomics (v3.6, CP1): the new-object branch
+    # (with_context on an error, fresh tree per iteration)
+    # and both passthrough branches (expect_ok on a
+    # non-error, with_context with an empty context, each
+    # retaining its argument) must release exactly once;
+    # error_message interns the same text each iteration.
+    ("leak_error_context", "",
+     'r := with_context(json_parse("{\\"error\\":\\"boom\\"}"), "ctx")\n'
+     ' s = s + len(error_message(r))\n'
+     ' if is_error(r) { s = s + 1 }\n'),
+    ("leak_error_passthrough", "",
+     'r := expect_ok(json_parse("{\\"ok\\":true}"), "ctx")\n'
+     ' m := with_context(json_parse("{\\"error\\":\\"x\\"}"), "")\n'
+     ' s = s + json_len(r) + len(error_message(m))\n'),
     ("leak_json_big_nested", "",
      'r := json_parse("{\\"outer\\": {'
      + ",".join(f'\\"k{i}\\": {i}' for i in range(20))

@@ -29,7 +29,10 @@
  *
  * Ownership: json_parse returns a fresh tree (every node rc=1).
  * json_get/json_at retain the child before returning it, so the
- * result is an owned reference that survives the parent. There
+ * result is an owned reference that survives the parent. The
+ * v3.6 error-ergonomics builtins (is_error/error_message/
+ * with_context/expect_ok) follow the same rule; see their
+ * section at the end of this file. There
  * is no mutation API, so trees are acyclic and refcounts always
  * reach zero. Strings returned to Grass (json_stringify,
  * json_as_string) are interned in a process-lifetime table:
@@ -993,4 +996,101 @@ word grass_json_as_bool(const word *node) {
 
 word grass_json_is_null(const word *node) {
     return node[3] == KIND_NULL ? 1 : 0;
+}
+
+/* ---- error ergonomics (v3.6, CP1) ----
+ * An error value is an object whose "error" entry is a
+ * string: {"error": "msg"}, the shape every host/network
+ * failure already returns. Extra entries do not disqualify
+ * it; a non-object, a missing key, or a non-string "error"
+ * entry is not an error value. Ownership follows the
+ * accessors above: error_message interns like
+ * json_as_string, with_context returns a fresh owned tree
+ * when it adds context and retains its argument when it
+ * passes it through, and expect_ok retains its argument on
+ * the success path, so every JSON result is one owned
+ * reference the caller releases exactly once. */
+
+/* The message of an error value, or NULL if node is not
+ * one. *out_len is the message byte length (node[1] of the
+ * string child; Grass strings hold no NUL). */
+static const char *error_message_of(const word *node, size_t *out_len) {
+    if (node[3] != KIND_OBJECT) return NULL;
+    size_t entry = obj_find(node, "error");
+    if (entry == SIZE_MAX) return NULL;
+    const word *child = (const word *)(intptr_t)node[6 + 2 * (word)entry];
+    if (child[3] != KIND_STRING) return NULL;
+    *out_len = (size_t)child[1];
+    return (const char *)(intptr_t)child[4];
+}
+
+word grass_is_error(const word *node) {
+    size_t len;
+    return error_message_of(node, &len) ? 1 : 0;
+}
+
+const char *grass_error_message(const word *node) {
+    size_t len;
+    const char *message = error_message_of(node, &len);
+    if (!message) return intern("", 0);
+    return intern(message, len);
+}
+
+#define WITH_CONTEXT_CAP (16u * 1024u * 1024u)
+
+word *grass_with_context(word *node, const char *ctx) {
+    size_t msg_len;
+    const char *message = error_message_of(node, &msg_len);
+    if (!message || ctx[0] == '\0') {
+        node[0]++; /* owned reference for the caller */
+        return node;
+    }
+    size_t ctx_len = strlen(ctx);
+    /* The constructed "ctx: msg" is capped at 16 MiB like
+     * other string results; exactly the cap succeeds. The
+     * checks are ordered so no addition can overflow. */
+    if (ctx_len > WITH_CONTEXT_CAP || msg_len > WITH_CONTEXT_CAP ||
+        ctx_len + 2 > WITH_CONTEXT_CAP - msg_len) {
+        fflush(stdout);
+        fputs("grass: with_context result too large (limit 16 MiB)\n",
+              stderr);
+        exit(1);
+    }
+    size_t total = ctx_len + 2 + msg_len;
+    char *joined = xmalloc(total + 1);
+    memcpy(joined, ctx, ctx_len);
+    memcpy(joined + ctx_len, ": ", 2);
+    memcpy(joined + ctx_len + 2, message, msg_len);
+    joined[total] = '\0';
+    /* A fresh {"error": "ctx: msg"} tree (extra entries of
+     * the original are not carried over), built like
+     * sys_runtime.c's result_error: owned key copy, owned
+     * message string, no hash index for one entry. */
+    char *key = xmalloc(6);
+    memcpy(key, "error", 6);
+    word *leaf = new_node(KIND_STRING, (word)total,
+                          (word)(intptr_t)joined, 0);
+    word *result = new_node(KIND_OBJECT, 1, 0, 2);
+    result[5] = (word)(intptr_t)key;
+    result[6] = (word)(intptr_t)leaf;
+    return result;
+}
+
+word *grass_expect_ok(word *node, const char *ctx) {
+    size_t msg_len;
+    const char *message = error_message_of(node, &msg_len);
+    if (!message) {
+        node[0]++; /* owned reference for the caller */
+        return node;
+    }
+    /* The one explicit fatal in the error-ergonomics set:
+     * the caller asked to stop here. Flush stdout first so
+     * a merged 2>&1 pipe keeps earlier output ahead of the
+     * fatal (v3.4 ordering rule). */
+    fflush(stdout);
+    if (ctx[0] != '\0')
+        fprintf(stderr, "grass: %s: %s\n", ctx, message);
+    else
+        fprintf(stderr, "grass: %s\n", message);
+    exit(1);
 }
