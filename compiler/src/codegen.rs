@@ -1448,6 +1448,19 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     let printf_id = module
         .declare_function("printf", Linkage::Import, &printf_sig)
         .map_err(|e| format!("declare printf: {}", e))?;
+    // Fatal runtime messages go to stderr (v3.3.1), never
+    // polluting program stdout.
+    let mut fprintf_sig = Signature::new(call_conv);
+    fprintf_sig.params.push(AbiParam::new(pointer_ty));
+    fprintf_sig.params.push(AbiParam::new(pointer_ty));
+    fprintf_sig.params.push(AbiParam::new(types::I64));
+    fprintf_sig.returns.push(AbiParam::new(types::I32));
+    let fprintf_id = module
+        .declare_function("fprintf", Linkage::Import, &fprintf_sig)
+        .map_err(|e| format!("declare fprintf: {}", e))?;
+    let stderr_data_id = module
+        .declare_data("stderr", Linkage::Import, true, false)
+        .map_err(|e| format!("declare stderr: {}", e))?;
 
     let declare_libc = |module: &mut ObjectModule,
                         name: &str,
@@ -1993,7 +2006,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         string_set.insert(" (array length %lld)\n".to_string());
     }
     if needs.malloc {
-        string_set.insert("grass: out of memory".to_string());
+        string_set.insert("grass: out of memory\n".to_string());
     }
     if needs.map {
         string_set.insert("grass: key not found: \"%s\"\n".to_string());
@@ -2024,7 +2037,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         let mut func_ctx = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-            let printf_ref = module.declare_func_in_func(printf_id, builder.func);
+            let fprintf_ref = module.declare_func_in_func(fprintf_id, builder.func);
             let exit_ref = module.declare_func_in_func(exit_id, builder.func);
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
@@ -2032,6 +2045,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(entry);
             let args = builder.block_params(entry).to_vec();
             let (index, len) = (args[0], args[1]);
+            let stderr_local = module.declare_data_in_func(stderr_data_id, builder.func);
+            let stderr_addr = builder.ins().symbol_value(pointer_ty, stderr_local);
+            let stderr_ptr = builder
+                .ins()
+                .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
             for (fmt, value) in [
                 ("grass: index %lld out of bounds", index),
                 (" (array length %lld)\n", len),
@@ -2039,7 +2057,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 let data_id = defined[fmt];
                 let local = module.declare_data_in_func(data_id, builder.func);
                 let fmt_ptr = builder.ins().symbol_value(pointer_ty, local);
-                builder.ins().call(printf_ref, &[fmt_ptr, value]);
+                builder
+                    .ins()
+                    .call(fprintf_ref, &[stderr_ptr, fmt_ptr, value]);
             }
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
@@ -2057,15 +2077,23 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         let mut func_ctx = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-            let puts_ref = module.declare_func_in_func(puts_id, builder.func);
+            let fprintf_ref = module.declare_func_in_func(fprintf_id, builder.func);
             let exit_ref = module.declare_func_in_func(exit_id, builder.func);
             let entry = builder.create_block();
             builder.switch_to_block(entry);
             builder.seal_block(entry);
-            let data_id = defined["grass: out of memory"];
+            let data_id = defined["grass: out of memory\n"];
             let local = module.declare_data_in_func(data_id, builder.func);
             let msg_ptr = builder.ins().symbol_value(pointer_ty, local);
-            builder.ins().call(puts_ref, &[msg_ptr]);
+            let stderr_local = module.declare_data_in_func(stderr_data_id, builder.func);
+            let stderr_addr = builder.ins().symbol_value(pointer_ty, stderr_local);
+            let stderr_ptr = builder
+                .ins()
+                .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            let dummy = builder.ins().iconst(types::I64, 0);
+            builder
+                .ins()
+                .call(fprintf_ref, &[stderr_ptr, msg_ptr, dummy]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
             builder.ins().return_(&[]);
@@ -2429,7 +2457,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let find_ref = module.declare_func_in_func(map_find_id, builder.func);
-            let printf_ref = module.declare_func_in_func(printf_id, builder.func);
+            let fprintf_ref = module.declare_func_in_func(fprintf_id, builder.func);
             let exit_ref = module.declare_func_in_func(exit_id, builder.func);
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
@@ -2448,7 +2476,12 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let data_id = defined["grass: key not found: \"%s\"\n"];
             let local = module.declare_data_in_func(data_id, builder.func);
             let fmt_ptr = builder.ins().symbol_value(pointer_ty, local);
-            builder.ins().call(printf_ref, &[fmt_ptr, key]);
+            let stderr_local = module.declare_data_in_func(stderr_data_id, builder.func);
+            let stderr_addr = builder.ins().symbol_value(pointer_ty, stderr_local);
+            let stderr_ptr = builder
+                .ins()
+                .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            builder.ins().call(fprintf_ref, &[stderr_ptr, fmt_ptr, key]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
             let zero = builder.ins().iconst(types::I64, 0);

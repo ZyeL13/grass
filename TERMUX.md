@@ -70,7 +70,7 @@ Hello, Grass
 ------------------------------------
 RESULT: ALL CHECKS PASSED
 
-Grass v3.1.0 | Termux ARM64
+Grass v3.3.1 | Termux ARM64
 Toolchain ready.
 ```
 
@@ -237,16 +237,19 @@ changes only as a new major; honest limits unchanged) and
 makes that probe consistency-based. The v3.0.0 re-audit was
 sent by the user on 2026-12-21 (phone green not explicitly
 stated, not claimed). v3.1.0 adds the terminal identity
-(presentation only); phone v3.1.0 was not verified before
-v3.2.0 superseded it. v3.2.0 adds the usability builtins
+(presentation only); phone v3.1.0 GREEN recorded. v3.2.0
+adds the usability builtins
 (exit_code/eprint/now_ms/to_string/split/join/list_dir) and
-examples/monitor.grass. v3.3.0 adds string `==`/`!=`
-(exact byte equality; ordering on strings still an error,
-and a polymorphic operand known only at a call site is
-still refused). Phone v3.3.0 is NOT VERIFIED until
-`test.sh` runs green on the phone (272 tests + 576-program
-harness; expect banner v3.3.0, Rust 248, Go 24, harness
-576/576;
+examples/monitor.grass (phone v3.2.0 never run). v3.3.0
+adds string `==`/`!=` (exact byte equality; ordering on
+strings still an error, and a polymorphic operand known
+only at a call site is still refused). Phone v3.3.0 GREEN
+scoped (2026-12-21 09:52 WIB screenshot: Rust 248, Go 24,
+harness `rss` 576/576, asserted 2/3). v3.3.1 fixes audit
+LOWs (fatal messages to stderr, TE `=value` required,
+isatty). Phone v3.3.1 NOT VERIFIED (274 tests +
+576-program harness; expect banner v3.3.1, Rust 249,
+Go 25, harness 576/576;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

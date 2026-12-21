@@ -22,7 +22,7 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     inserting during iteration appends keys that will be visited,
     deleting the current key shifts later keys left and skips the
     next one. Missing-key read prints, to stdout,
-        grass: key not found: "<key>"
+        grass: key not found: "<key>" (stderr)
     and exits 1.
   * push(a, v) returns a NEW outer array (grown copy) whose elements
     are the same objects as a's elements plus v; `a` itself is
@@ -817,11 +817,13 @@ def render(v):
 
 
 class Oracle:
-    def __init__(self, fns, step_limit=5_000_000, out=None):
+    def __init__(self, fns, step_limit=5_000_000, out=None, err=None):
         self.fns = fns
         self.steps = 0
         self.step_limit = step_limit
         self.out = out if out is not None else sys.stdout.write
+        # Fatal runtime messages go to stderr (v3.3.1).
+        self.err = err if err is not None else sys.stderr.write
 
     def step(self):
         self.steps += 1
@@ -950,7 +952,7 @@ class Oracle:
         if not is_int(idx):
             raise GrassError("index is not an int")
         if idx < 0 or idx >= len(arr):
-            self.out(f"grass: index {idx} out of bounds (array length {len(arr)})\n")
+            self.err(f"grass: index {idx} out of bounds (array length {len(arr)})\n")
             raise Trap(1)
 
     def index(self, arr, idx):
@@ -958,7 +960,7 @@ class Oracle:
             if not isinstance(idx, str):
                 raise GrassError("map key is not a string")
             if idx not in arr:
-                self.out(f'grass: key not found: "{idx}"\n')
+                self.err(f'grass: key not found: "{idx}"\n')
                 raise Trap(1)
             return arr[idx]
         self.check_index(arr, idx)
@@ -1030,7 +1032,7 @@ class Oracle:
         raise GrassError(f"unknown expression {tag}")
 
     def json_error(self, msg):
-        self.out(msg + "\n")
+        self.err(msg + "\n")
         raise Trap(1)
 
     def eval_sys(self, op, args):
@@ -1057,7 +1059,7 @@ class Oracle:
                 raise GrassError(f"{op} of non-string")
         if op == "split":
             if args[1] == "":
-                self.out("grass: split separator must not be empty\n")
+                self.err("grass: split separator must not be empty\n")
                 raise Trap(1)
             return args[0].split(args[1])
         if op == "concat":
@@ -1194,9 +1196,17 @@ class Oracle:
 def run_source(src, step_limit=5_000_000):
     """Return (stdout, exit_code). Raises GrassError for programs the
     compiler would reject (parse/type errors)."""
+    out, code, _err = run_source_ex(src, step_limit=step_limit)
+    return out, code
+
+
+def run_source_ex(src, step_limit=5_000_000):
+    """Return (stdout, exit_code, stderr); fatal messages are stderr."""
     fns = Parser(lex(src)).parse_program()
     chunks = []
-    oracle = Oracle(fns, step_limit=step_limit, out=chunks.append)
+    err_chunks = []
+    oracle = Oracle(fns, step_limit=step_limit, out=chunks.append,
+                    err=err_chunks.append)
     try:
         oracle.call("main", [])
         code = 0
@@ -1204,7 +1214,7 @@ def run_source(src, step_limit=5_000_000):
         code = t.code
     except RecursionError:
         raise GrassError("recursion too deep for oracle")
-    return "".join(chunks), code
+    return "".join(chunks), code, "".join(err_chunks)
 
 
 def main(argv):

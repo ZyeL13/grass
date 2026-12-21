@@ -7,6 +7,10 @@
 # Config JSON: {"url": "https://...", "key_env": "API_KEY"}
 # The key is read from the named environment variable and
 # sent as an Authorization header; it is never printed.
+# Caveat: the full response (status + body) is stored in
+# the state file; if the API echoes the key or other
+# secrets in its body, they land in state too. Treat the
+# state file as sensitive.
 # String == is exact byte equality (v3.3).
 
 fn fail(msg) {

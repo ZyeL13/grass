@@ -394,8 +394,14 @@ probe adversarial); ordering string tetap error, operand
 polimorfik yang cuma ketahuan di call site tetap ditolak.
 monitor.grass melepas helper `eq()`. Detail: §55.
 
+**v3.3.1 — audit LOWs:** pesan fatal runtime ke stderr,
+parameter TE wajib `=value`, isatty beneran + PTY test,
+caveat echo Authorization di monitor. HP v3.3.0 GREEN
+scoped (21 Dec 09:52, 248/24/576 rss asserted 2/3).
+Detail: §56.
+
 **Yang belum:** hasil re-audit v3.0.0;
-verifikasi HP v3.3.0; optimasi elisi
+verifikasi HP v3.3.1; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

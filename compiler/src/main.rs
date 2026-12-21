@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.3.0";
+const VERSION: &str = "3.3.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.3.0, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.3.1, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -1330,7 +1330,7 @@ mod tests {
         assert!(compile_file(&input, &output, false).is_ok());
         let (stdout, code) = run_binary(&output);
         assert_eq!(code, 1);
-        assert_eq!(stdout, "grass: index 5 out of bounds (array length 3)\n");
+        assert_eq!(stdout, ""); // fatal to stderr (v3.3.1)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1346,7 +1346,7 @@ mod tests {
         assert!(compile_file(&input, &output, false).is_ok());
         let (stdout, code) = run_binary(&output);
         assert_eq!(code, 1);
-        assert_eq!(stdout, "grass: index -1 out of bounds (array length 3)\n");
+        assert_eq!(stdout, ""); // fatal to stderr (v3.3.1)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3673,10 +3673,7 @@ mod tests {
             "maps-missing-key",
             "fn main() { m := {\"a\": 1}\n print(m[\"zzz\"]) }\n",
         );
-        assert_eq!(
-            (stdout.as_str(), code),
-            ("grass: key not found: \"zzz\"\n", 1)
-        );
+        assert_eq!((stdout.as_str(), code), ("", 1)); // fatal to stderr
     }
 
     #[test]
@@ -4188,15 +4185,20 @@ mod tests {
             ("json-err-len", "fn main() { print(json_len(json_parse(\"3\"))) }\n",
              "grass: json_len needs an array or object (found int)\n"),
         ] {
-            let (stdout, code) = compile_and_run(name, src);
-            assert_eq!((stdout.as_str(), code), (want, 1), "{name}");
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                ("", want, 1),
+                "{name}"
+            );
         }
         // Nesting past the limit is a clean error, not a crash.
         let deep = "[".repeat(200) + &"]".repeat(200);
         let src = format!("fn main() {{ print(json_parse(\"{deep}\")) }}\n");
-        let (stdout, code) = compile_and_run("json-err-deep", &src);
+        let (stdout, stderr, code) = compile_and_run_capture("json-err-deep", &src);
         assert_eq!(code, 1);
-        assert!(stdout.contains("nesting too deep (limit 128)"), "{stdout}");
+        assert_eq!(stdout, "");
+        assert!(stderr.contains("nesting too deep (limit 128)"), "{stderr}");
     }
 
     #[test]
@@ -4703,6 +4705,13 @@ int main(int argc, char **argv) {
             respond(ssl,
                     "HTTP/1.1 200 OK\r\n"
                     "Transfer-Encoding: chunked; x=1\r\n"
+                    "Connection: close\r\n\r\n"
+                    "4\r\nnope\r\n0\r\n\r\n",
+                    NULL, 0);
+        } else if (strcmp(path, "/te-bare") == 0) {
+            respond(ssl,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Transfer-Encoding: chunked; x\r\n"
                     "Connection: close\r\n\r\n"
                     "4\r\nnope\r\n0\r\n\r\n",
                     NULL, 0);
@@ -5264,12 +5273,38 @@ int main(int argc, char **argv) {
         );
         assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
         // Empty split separator: clean exit, named limit.
-        let (stdout, code) = compile_and_run(
+        let (stdout, stderr, code) = compile_and_run_capture(
             "usability-split-empty-sep",
             "fn main() { print(split(\"abc\", \"\")) }\n",
         );
         assert_eq!(code, 1);
-        assert_eq!(stdout, "grass: split separator must not be empty\n");
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, "grass: split separator must not be empty\n");
+    }
+
+    #[test]
+    fn audit331_fatal_messages_go_to_stderr() {
+        // v3.3.1: every fatal runtime message is stderr, stdout
+        // stays program output only. Fail-at-base: all of these
+        // printed to stdout at c7027ef.
+        for (name, src, want_err) in [
+            ("fatal-index", "fn main() { print(\"before\") a := [1] print(a[9]) }\n",
+             "grass: index 9 out of bounds (array length 1)\n"),
+            ("fatal-key", "fn main() { m := {\"a\": 1} print(m[\"z\"]) }\n",
+             "grass: key not found: \"z\"\n"),
+            ("fatal-json", "fn main() { print(json_parse(\"1.5\")) }\n",
+             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
+            ("fatal-join", "fn main() { s := \"x\" i := 0 while i < 24 { s = concat(s, s) i = i + 1 } print(join([s, s], \",\")) }\n",
+             "grass: join result too large (limit 16 MiB)\n"),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(stderr, want_err, "{name}");
+            assert!(
+                stdout == "" || stdout == "before\n",
+                "{name} stdout polluted: {stdout:?}"
+            );
+        }
     }
 
     #[test]
@@ -5567,10 +5602,11 @@ int main(int argc, char **argv) {
              t := http_get(\"https://127.0.0.1:PORT/te-param\")\n \
              print(json_as_string(json_get(t, \"body\")))\n \
              print(json_has(http_get(\"https://127.0.0.1:PORT/te-param-bad\"), \"error\"))\n \
+             print(json_has(http_get(\"https://127.0.0.1:PORT/te-bare\"), \"error\"))\n \
              pr := http_get_h(\"https://127.0.0.1:PORT/headers\", \
              {\"Proxy-Authorization\": \"Basic x\"})\n \
              print(json_as_string(json_get(pr, \"body\")))\n}\n",
-            12,
+            13,
             true,
         );
         assert_eq!(code, 0, "stdout: {stdout}");
@@ -5579,7 +5615,7 @@ int main(int argc, char **argv) {
             "auth=yes|proxy=none|xt=yes\ntrue\ntrue\n[demo]\n\
              auth=none|proxy=none|xt=yes\n\
              auth=yes|proxy=none|xt=none\ntrue\nfalse\ntrue\nfalse\n\
-             true\ntrue\ntrue\ntrue\ntrue\ntrue\nnope\ntrue\n\
+             true\ntrue\ntrue\ntrue\ntrue\ntrue\nnope\ntrue\ntrue\n\
              auth=yes|proxy=yes|xt=none\n"
         );
     }
@@ -5652,9 +5688,10 @@ int main(int argc, char **argv) {
             assert_eq!(code, 0, "{name}: cc failed: {stdout} {stderr}");
             let (stdout, stderr, code) = run_capture(Command::new(&out), &dir, 60);
             assert_eq!(code, 1, "{name}: stdout {stdout:?} stderr {stderr:?}");
+            assert_eq!(stdout, "", "{name}: fatal must not pollute stdout");
             assert!(
-                stdout.contains("invalid UTF-8"),
-                "{name}: clean UTF-8 error expected, got {stdout:?}"
+                stderr.contains("invalid UTF-8"),
+                "{name}: clean UTF-8 error expected, got {stderr:?}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

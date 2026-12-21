@@ -1018,13 +1018,15 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
             if int(small2) != 2 * int(small):
                 raise oracle.GrassError("leak template not linear")
             exp_out = f"{int(small) * prog.oracle_scale}\n"
+            exp_err = ""
         else:
-            exp_out, exp_code = oracle.run_source(
+            exp_out, exp_code, exp_err = oracle.run_source_ex(
                 prog.source, step_limit=50_000_000)
     except (oracle.GrassError, ValueError) as e:
         result.update(status="oracle-error", detail=str(e))
         return result
-    result["expected"] = {"stdout": exp_out, "exit": exp_code}
+    result["expected"] = {"stdout": exp_out, "exit": exp_code,
+                          "stderr": exp_err}
     with tempfile.TemporaryDirectory(prefix="grass-harness-") as td:
         src = Path(td) / "prog.grass"
         exe = Path(td) / "prog"
@@ -1048,7 +1050,7 @@ def check_program(grassc, prog, leak_cap_kb, leak_mode="va"):
             cap = leak_cap_kb if prog.kind == "leak" else None
             out, code, err = run_capped([str(exe)], run_timeout, cap_kb=cap)
     result["actual"] = {"stdout": out, "exit": code, "stderr": err}
-    if out == exp_out and exit_matches(exp_code, code) and err == "":
+    if out == exp_out and exit_matches(exp_code, code) and err == exp_err:
         result["status"] = "pass"
     elif prog.kind == "leak":
         result["status"] = "leak-fail"

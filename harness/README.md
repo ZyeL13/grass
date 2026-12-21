@@ -26,10 +26,10 @@ compiler code is touched by this directory.
   (signal exit 132/136, arch-dependent: x86_64 % is SIGFPE/136,
   ARM64 traps SIGILL/132 for both; the harness accepts either),
   index OOB prints
-  `grass: index <i> out of bounds (array length <n>)` to stdout and
+  `grass: index <i> out of bounds (array length <n>)` to stderr and
   exits 1, arrays print one level (`[1, 2]`). Maps (v2.1.0):
   string keys, insertion order, missing key prints
-  `grass: key not found: "<key>"` and exits 1, maps print one
+  `grass: key not found: "<key>"` to stderr and exits 1, maps print one
   level (`{"a": 1}`, keys quoted/escaped), `for k in m` is a live
   index walk (inserts visited, deleting the current key skips the
   next). Step limit (default 5,000,000) exits 124. Supports fn

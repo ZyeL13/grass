@@ -44,12 +44,7 @@ func colorEnabled(isTTY bool, lookup func(string) (string, bool)) bool {
 }
 
 func themeFor(f *os.File) theme {
-	info, err := f.Stat()
-	if err != nil {
-		return theme{}
-	}
-	return theme{enabled: colorEnabled(
-		info.Mode()&os.ModeCharDevice != 0, os.LookupEnv)}
+	return theme{enabled: colorEnabled(isTTY(f), os.LookupEnv)}
 }
 
 func stdoutTheme() theme { return themeFor(os.Stdout) }

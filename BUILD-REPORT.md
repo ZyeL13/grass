@@ -3055,3 +3055,38 @@ clippy `-D warnings`, vet, gofmt, fmt clean;
 `gcc -Wall -Wextra` clean on sys_runtime.c. Phone v3.3.0
 NOT VERIFIED: expect banner v3.3.0, Rust 248, Go 24,
 harness 576/576 `rss`.
+
+## 56. v3.3.1 — audit LOWs (fatal stderr, TE, isatty)
+
+Independent audit of v3.3.0 (e93e1f7) PASS WITH WARNINGS,
+phone GREEN scoped (2026-12-21 09:52 WIB screenshot: banner
+v3.3.0 Termux ARM64, Rust 248, Go 24, harness rss 576/576,
+fallback asserted 2/3, OUT-OF-CLAIM 32 KiB). Each LOW
+verified valid before fixing:
+
+- Fatal runtime messages printed to stdout (split empty
+  separator, join/concat over cap, json_parse malformed,
+  index/key/OOM). All now stderr: sys/json/http C runtimes
+  fputs/fprintf stderr, codegen bounds/OOM/map-get fprintf
+  stderr. Harness oracle models expected stderr and
+  enumerate compares it exact. New test
+  audit331_fatal_messages_go_to_stderr (index/key/json/join:
+  stdout clean, stderr exact, exit 1); fail-at-base by
+  construction (all printed to stdout at c7027ef).
+- Transfer-Encoding parameter bare token accepted
+  ("chunked; x" -> 200). te_params_ok now requires =value;
+  loopback route /te-bare asserted error, chunked; x=1
+  still accepted.
+- Go isatty was ModeCharDevice (colors /dev/null). Now
+  TCGETS ioctl on linux/android, char-device fallback
+  elsewhere; PTY test (slave tty true, /dev/null false,
+  regular file false).
+- Monitor echo caveat documented: full response stored in
+  state; an API echoing the key lands it in state.
+- Docs: phone v3.1.0 GREEN + v3.3.0 GREEN recorded,
+  v3.2.0 never run; cosmetics (test.sh 576, version test
+  name).
+
+Counts: 274 tests (249 Rust + 25 Go), harness 576/576 VA
+and forced RSS, leak-allowed 0. Phone v3.3.1 NOT VERIFIED:
+expect banner v3.3.1, Rust 249, Go 25, harness 576/576 rss.

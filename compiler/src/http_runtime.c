@@ -96,7 +96,7 @@ typedef int64_t word;
 #define MAX_REDIRECTS 5
 
 static void oom(void) {
-    puts("grass: out of memory");
+    fputs("grass: out of memory\n", stderr);
     exit(1);
 }
 
@@ -882,7 +882,10 @@ static int te_params_ok(const char *p, size_t len) {
             i++;
         if (i == start) return 0;
         while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
-        if (i < len && p[i] == '=') {
+        /* v3.3.1: parameter must carry =value; a bare token
+         * ("chunked; x") is malformed, not ignored. */
+        if (i >= len || p[i] != '=') return 0;
+        {
             i++;
             while (i < len && (p[i] == ' ' || p[i] == '\t')) i++;
             if (i < len && p[i] == '"') {

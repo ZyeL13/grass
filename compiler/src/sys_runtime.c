@@ -91,7 +91,7 @@ extern word grass_sys_argc;
 extern char **grass_sys_argv;
 
 static void oom(void) {
-    puts("grass: out of memory");
+    fputs("grass: out of memory\n", stderr);
     exit(1);
 }
 
@@ -448,7 +448,7 @@ const char *grass_concat(const char *a, const char *b) {
     size_t len_a = strlen(a);
     size_t len_b = strlen(b);
     if (len_a + len_b > CONCAT_CAP) {
-        puts("grass: concat result too large (limit 16 MiB)");
+        fputs("grass: concat result too large (limit 16 MiB)\n", stderr);
         exit(1);
     }
     char *joined = xmalloc(len_a + len_b + 1);
@@ -580,7 +580,7 @@ const char *grass_to_string(word value) {
 word *grass_split(const char *text, const char *sep) {
     size_t sep_len = strlen(sep);
     if (sep_len == 0) {
-        puts("grass: split separator must not be empty");
+        fputs("grass: split separator must not be empty\n", stderr);
         exit(1);
     }
     size_t count = 1;
@@ -588,7 +588,7 @@ word *grass_split(const char *text, const char *sep) {
     while ((scan = strstr(scan, sep)) != NULL) {
         count++;
         if (count > SPLIT_CAP) {
-            puts("grass: split result too large (limit 1000000 pieces)");
+            fputs("grass: split result too large (limit 1000000 pieces)\n", stderr);
             exit(1);
         }
         scan += sep_len;
@@ -619,7 +619,7 @@ const char *grass_join(const word *parts, const char *sep) {
         total += strlen(piece);
         if (i + 1 < count) total += sep_len;
         if (total > JOIN_CAP) {
-            puts("grass: join result too large (limit 16 MiB)");
+            fputs("grass: join result too large (limit 16 MiB)\n", stderr);
             exit(1);
         }
     }

@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.3.0**. Repo:
+Current version: **v3.3.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -137,7 +137,7 @@ fn main() {
 
 Arrays are homogeneous and heap-allocated, nested arrays included.
 Indexing is bounds-checked: an out-of-range index prints
-`grass: index 5 out of bounds (array length 3)` and exits 1 — it
+`grass: index 5 out of bounds (array length 3)` to stderr and exits 1 (fatal runtime messages never pollute stdout, v3.3.1) — it
 never reads arbitrary memory. `push(a, v)` returns a grown copy
 (write `a = push(a, v)`; the original is untouched, elements are
 shared); exact-size allocation means building by repeated push
@@ -609,7 +609,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **272 automated tests** (248 Rust + 24 Go) plus a
+- **274 automated tests** (249 Rust + 25 Go) plus a
   **576-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
@@ -649,10 +649,15 @@ is bounded by the evidence:
   consistency-based (above) without weakening the claim.
   The v3.0.0 re-audit was sent by the user on 2026-12-21
   (phone green was not explicitly stated, so it is not
-  claimed here). Phone v3.1.0/v3.2.0 were not verified before v3.3.0
-  superseded them. **Phone v3.3.0 NOT VERIFIED** until
-  `test.sh` runs green on the phone (expect banner v3.3.0,
-  Rust 248, Go 24, harness 576/576 `rss`).
+  claimed here). Phone v3.1.0 GREEN recorded (screenshot);
+  v3.2.0 phone never run before v3.3.0 superseded it.
+  **Phone v3.3.0 GREEN scoped** (2026-12-21 09:52 WIB
+  screenshot: banner v3.3.0 Termux ARM64, Rust 248, Go 24,
+  harness `rss` 576/576, fallback asserted 2/3, OUT-OF-CLAIM
+  32 KiB visible). v3.3.1 fixes the v3.3.0 audit LOWs: fatal
+  runtime messages to stderr, TE parameter must carry
+  `=value`, real isatty. Phone v3.3.1 NOT VERIFIED (expect
+  banner v3.3.1, Rust 249, Go 25, harness 576/576 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -770,7 +775,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-272 automated tests (248 Rust + 24 Go) plus the 576-program proof
+274 automated tests (249 Rust + 25 Go) plus the 576-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and
