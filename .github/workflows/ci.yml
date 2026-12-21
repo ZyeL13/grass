@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test.sh (Rust + Go + harness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/grass/go.mod
+          cache: false
+
+      # compiler/Cargo.toml pins rust-version = "1.100.1".
+      # dtolnay/rust-toolchain installs that exact toolchain via
+      # rustup; if 1.100.1 is ever unavailable on the runner,
+      # this step fails loudly instead of silently testing with
+      # a different compiler. Fallback if that happens: change
+      # toolchain to stable and record the deviation.
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            compiler/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('compiler/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          go version
+          cc --version | head -1
+
+      - name: Run full test suite
+        run: ./scripts/test.sh
