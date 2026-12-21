@@ -728,6 +728,17 @@ is bounded by the evidence:
   append_file/read_stdin/format_ms. Phone v3.5.0 NOT
   VERIFIED (expect banner v3.5.0, Rust 257, Go 25, harness
   579/579 `rss`).
+- **CP0 foundation freeze:** the v3.5.0 surface above is
+  the frozen baseline for the usability roadmap CP0–CP8
+  (error ergonomics, JSON construction, modules,
+  data-structure cost, numbers decision, testing/
+  debugging, tooling, ecosystem — done features are not
+  repeated). Known issues at freeze and a reproducible
+  benchmark baseline (method, machine, numbers; compile
+  hello 52.8 ms median, monitor 723.7 ms with its C
+  runtimes, sieve run 2.30 ms/exec startup-included, VM
+  x86_64) are stated in BUILD-REPORT §59. The freeze is
+  docs-only and keeps version 3.5.0.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are

@@ -3267,3 +3267,125 @@ clippy --all-targets -D warnings, go vet/gofmt, cargo fmt,
 grass fmt --check on examples, gcc -Wall -Wextra on
 sys/json/http runtimes clean. Phone v3.5.0 NOT VERIFIED:
 expect banner v3.5.0, Rust 257, Go 25, harness 579/579 rss.
+
+## 59. CP0 foundation freeze — v3.5.0 baseline (docs only)
+
+CP0 freezes the foundation as it actually is, before any
+CP1 work. No features, no code, no semantics changed in
+this round. Version stays **3.5.0**: a docs-only freeze
+does not bump the version, because nothing a program can
+observe changed; the next code change bumps by its own
+kind (fix patch, addition minor, breaking major).
+
+Baseline identity, stated exactly:
+
+- Local HEAD `90f0e34` (v3.5.0, §58). Remote GitHub main
+  `8cdc112` — a snapshot-push commit with different SHA
+  and the same tree content (snapshot pushes do not
+  preserve local history; exec bits re-applied after).
+- Surface: grammar + builtins through v3.5.0 — RC memory
+  model, maps, dynamic JSON (parse-only), HTTPS-only HTTP
+  with custom headers, usable pack (args/env/file/sleep/
+  strings), CLI builtins (exit_code/eprint/now_ms/
+  to_string/split/join/list_dir), string equality,
+  substring/replace/path ops, append_file/read_stdin/
+  format_ms. Error-as-value for host/network failure,
+  fatal runtime messages to stderr, hard caps stated in
+  README.
+- Counts: **282 tests (257 Rust + 25 Go)**, harness
+  **579/579** (462 enum / 12 negative / 66 corpus / 39
+  leak), leak-allowed 0, VA and forced RSS.
+
+Deviation from the v3.4.0 baseline, explicit: v3.5.0 is
+not v3.4.0 plus docs. It fixes the v3.4.0 audit LOW F1
+(16 MiB cap bypassed on early-return branches of
+replace/path_join, plus trim/substring/split siblings)
+and adds append_file/read_stdin/format_ms; counts moved
+278 -> 282 tests, harness 578 -> 579. Any CP1 comparison
+against "the baseline" means this v3.5.0 state, not
+v3.4.0.
+
+Known issues at freeze (open, not rounded down):
+
+- **Phone v3.4.0 and v3.5.0 NOT VERIFIED.** Last phone
+  green is v3.3.0 scoped (2026-12-21 09:52 WIB, 248/24/
+  576 rss, asserted 2/3). Expect for v3.5.0: banner
+  v3.5.0, Rust 257, Go 25, harness 579/579 rss. Until
+  that screenshot exists, ARM64/Bionic behavior of
+  everything after v3.3.0 is unverified, however green
+  Linux is.
+- No JSON constructors/mutation (parse-only; splice via
+  json_stringify is the workaround), no modules/import,
+  no float (i64 only, fraction/exponent JSON rejected),
+  no shell exec/subprocess (separate decision), no
+  Result/`?` propagation (error values are checked by
+  hand), map lookup O(n) linear scan, repeated
+  push/concat O(n^2), intern table never freed (bounded
+  by distinct strings), append_file not atomic (partial
+  append possible on failure, stated), read_stdin reads
+  to EOF (not a line reader), format_ms out-of-range is
+  fatal not a value, monitor state can contain an echoed
+  Authorization header if the API reflects it (caveat in
+  the example header).
+- Harness bound is exhaustive-to-bound, not formal
+  proof; host-dependent shapes (args/env/file/stdin/
+  HTTP) stay outside it and are covered by Rust host
+  tests instead. Stack below the platform startup floor
+  is out of claim. DNS deadline is resolver-bounded.
+  Hash-flooding resistance rests on per-process seed
+  secrecy.
+
+Benchmark baseline (reproducible, not a performance
+claim): VM x86_64, AMD EPYC 9D64 (4 vCPU visible),
+~8 GiB RAM, Linux 7.0, rustc 1.100.1, go1.27.4,
+gcc 13.3.0, release builds, warm caches, 2026-12-21.
+Method: compile = `grass build examples/<name>.grass`
+median of 7 (min/max alongside); run = compiled binary
+executed 200 times, wall time divided by 200 (includes
+process startup; sieve is primes to 50, fib prints
+fib(10)/fib(15)).
+
+| program | compile median (min–max) | run /exec | binary |
+|---|---|---|---|
+| hello | 52.8 ms (52.0–105.1) | 2.01 ms | 16,800 B |
+| monitor | 723.7 ms (682.6–852.2) | — (network) | 101,688 B |
+| sieve | 58.0 ms (57.0–67.2) | 2.30 ms | 21,392 B |
+| fib | 55.1 ms (52.8–90.6) | 2.01 ms | 16,824 B |
+
+Reading: plain compile is dominated by the `cc` link
+step (~53 ms floor); monitor pays ~670 ms extra because
+the embedded JSON/HTTP/sys C runtimes compile per
+program — that is the known cost a future runtime-object
+cache would attack, measured here so CP work can prove
+it moved. Run numbers are startup-dominated at this
+size; they baseline startup, not compute throughput.
+Phone numbers will differ and are not claimed here.
+
+Usability roadmap CP0–CP8 (done features are not
+repeated; each CP is a decision + slice, gated on audit
+of the previous surface):
+
+- **CP0 — Foundation freeze (this round).** Docs synced
+  to v3.5.0, known issues and benchmark baseline stated.
+- **CP1 — Error ergonomics.** Context/propagation design
+  over today's error values (no silent failure kept).
+- **CP2 — JSON construction.** Constructors/mutation
+  semantics with RC ownership decided first.
+- **CP3 — Modules.** Import/file separation for reusable
+  libraries, Termux-local first.
+- **CP4 — Data-structure cost.** Hash index for maps,
+  capacity growth for push; measured against §59.
+- **CP5 — Numbers decision.** Float or a stated
+  fixed-point alternative, JSON number story included.
+- **CP6 — Testing/debugging.** Assertions/test runner,
+  runtime diagnostics with source location.
+- **CP7 — Tooling.** Formatter depth, syntax
+  highlighting, LSP only if CP3 makes it pay.
+- **CP8 — Ecosystem.** Package/dependency story and the
+  read-only verifier, each behind its own decision.
+
+Gate for this round: test.sh green in 2m54s wall on
+this VM (Rust 257 in 74.00s, Go 25, harness VA 579/579
+in 72.4s), forced-RSS harness 579/579 in 65.5s,
+leak-allowed 0. Suite timing is a baseline under shared
+VM load, not a target.

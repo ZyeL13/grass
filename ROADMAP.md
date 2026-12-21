@@ -555,3 +555,35 @@ itu pekerjaan setelahnya.
   berlaku sejak awal: jangan membangun tooling tambahan sebelum satu
   program Grass benar-benar jalan — v0.3 sudah lewat titik itu, tapi
   prinsipnya tetap: satu versi, satu fokus.
+
+**CP0 — Foundation freeze (docs only, v3.5.0 tetap):**
+fondasi dibekukan apa adanya sebelum CP1. Tanpa fitur,
+tanpa bump versi (docs-only tidak mengubah yang bisa
+diamati program; perubahan kode berikutnya bump sesuai
+jenisnya). Baseline: lokal `90f0e34`, remote GitHub
+`8cdc112` (snapshot, isi sama, SHA beda), 282 tes
+(257 Rust + 25 Go), harness 579/579. Deviasi dari
+baseline v3.4.0 eksplisit: v3.5.0 = fix cap F1 +
+append_file/read_stdin/format_ms, bukan v3.4.0 + docs.
+Known issues terbuka: HP v3.4.0/v3.5.0 NOT VERIFIED
+(green terakhir v3.3.0 scoped), JSON parse-only, tanpa
+modules/float/shell/Result-`?`, map O(n), push/concat
+berulang O(n^2), intern table tidak pernah dibebaskan,
+append tidak atomik. Benchmark baseline terukur +
+metode di BUILD-REPORT §59 (compile hello 52.8 ms,
+monitor 723.7 ms karena runtime C per program, run
+sieve 2.30 ms/exec termasuk startup; VM x86_64, bukan
+klaim performa, bukan angka HP).
+
+Roadmap usability CP0–CP8 (yang sudah jadi tidak
+diulang): CP0 freeze ini; CP1 error ergonomics
+(context/propagation di atas error value); CP2
+konstruktor/mutasi JSON (ownership diputuskan dulu);
+CP3 modules/import lokal Termux; CP4 biaya struktur
+data (hash map, capacity push, diukur lawan §59);
+CP5 keputusan angka (float atau fixed-point, termasuk
+cerita angka JSON); CP6 testing/debugging (assertions,
+diagnostic runtime ber-lokasi); CP7 tooling (formatter,
+highlighting, LSP hanya kalau CP3 membuatnya layak);
+CP8 ekosistem (package/dependency + verifier read-only,
+masing-masing keputusan sendiri).
