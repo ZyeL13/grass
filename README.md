@@ -1,6 +1,15 @@
 # Grass
 
+[![CI](https://github.com/ZyeL13/grass/actions/workflows/ci.yml/badge.svg)](https://github.com/ZyeL13/grass/actions/workflows/ci.yml)
+
 > **Memory safe. Developer sane. Touch grass.**
+
+Every push to `main` runs the full suite (`./scripts/test.sh`:
+Rust tests, Go tests, proof harness) on GitHub Actions, in a
+clean environment that is neither the author's VM nor phone.
+The badge above is the current verdict; the run logs are the
+execution proof an auditor can check without re-running
+anything locally.
 
 Grass is a compiled scripting language for automation that runs
 where you actually are: on your phone. It is built, tested, and

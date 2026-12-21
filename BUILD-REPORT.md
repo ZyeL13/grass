@@ -3389,3 +3389,34 @@ this VM (Rust 257 in 74.00s, Go 25, harness VA 579/579
 in 72.4s), forced-RSS harness 579/579 in 65.5s,
 leak-allowed 0. Suite timing is a baseline under shared
 VM load, not a target.
+
+## 60. CI — independent execution proof (2026-12-21)
+
+`.github/workflows/ci.yml`: on push to `main` and on pull
+requests, `ubuntu-latest`, 30-minute timeout. Installs
+`libssl-dev` (HTTP runtime links system OpenSSL), Go from
+`cmd/grass/go.mod` via setup-go, and Rust 1.100.1 (the
+`rust-version` pinned in `compiler/Cargo.toml`) via
+dtolnay/rust-toolchain — exact pin, so a missing toolchain
+fails loudly instead of silently testing with a different
+compiler; documented fallback is `stable` with the deviation
+recorded. Cargo registry/target cached keyed on
+`Cargo.lock`. Then `./scripts/test.sh` quiet, unchanged:
+the same gate as local and Termux, no CI-only variant.
+
+Why: the Xu Lounge audit loop (builder ye, auditor Tumbal)
+kept stalling because an executing audit on the auditor's
+side needs a human approval tap each round — agreement
+without execution is not a test, and read-only verdicts are
+weaker. CI moves the execution to a neutral machine: every
+push produces a public run log (counts, harness verdict,
+toolchain versions) that the auditor reads alongside the
+diff. The audit stays honest — tests really run — without
+the approval gate. Limits stated: CI proves the suite
+passes on x86_64 Linux with the pinned toolchain; it does
+not replace Termux/phone verification (still NOT VERIFIED
+for v3.4.0/v3.5.0) and does not prove anything the suite
+itself does not check.
+
+README carries the CI badge + status note. No code, no
+version bump: observable language behavior is unchanged.
