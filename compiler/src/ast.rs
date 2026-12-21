@@ -222,6 +222,12 @@ pub enum SysOp {
     Split,
     Join,
     ListDir,
+    Substring,
+    Replace,
+    PathJoin,
+    FileExists,
+    Mkdir,
+    RemoveFile,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -247,18 +253,26 @@ impl SysOp {
             SysOp::Split => "split",
             SysOp::Join => "join",
             SysOp::ListDir => "list_dir",
+            SysOp::Substring => "substring",
+            SysOp::Replace => "replace",
+            SysOp::PathJoin => "path_join",
+            SysOp::FileExists => "file_exists",
+            SysOp::Mkdir => "mkdir",
+            SysOp::RemoveFile => "remove_file",
             SysOp::StrEq => "str_eq",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
             SysOp::Args | SysOp::NowMs => 0,
+            SysOp::Substring | SysOp::Replace => 3,
             SysOp::WriteFile
             | SysOp::Concat
             | SysOp::Contains
             | SysOp::StartsWith
             | SysOp::Split
             | SysOp::StrEq
+            | SysOp::PathJoin
             | SysOp::Join => 2,
             _ => 1,
         }
@@ -550,6 +564,12 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Split => "'split'".to_string(),
         TokenKind::Join => "'join'".to_string(),
         TokenKind::ListDir => "'list_dir'".to_string(),
+        TokenKind::Substring => "'substring'".to_string(),
+        TokenKind::Replace => "'replace'".to_string(),
+        TokenKind::PathJoin => "'path_join'".to_string(),
+        TokenKind::FileExists => "'file_exists'".to_string(),
+        TokenKind::Mkdir => "'mkdir'".to_string(),
+        TokenKind::RemoveFile => "'remove_file'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1591,7 +1611,13 @@ impl<'a> Parser<'a> {
             | TokenKind::ToString
             | TokenKind::Split
             | TokenKind::Join
-            | TokenKind::ListDir => {
+            | TokenKind::ListDir
+            | TokenKind::Substring
+            | TokenKind::Replace
+            | TokenKind::PathJoin
+            | TokenKind::FileExists
+            | TokenKind::Mkdir
+            | TokenKind::RemoveFile => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1609,6 +1635,12 @@ impl<'a> Parser<'a> {
                     TokenKind::ToString => SysOp::ToString,
                     TokenKind::Split => SysOp::Split,
                     TokenKind::Join => SysOp::Join,
+                    TokenKind::Substring => SysOp::Substring,
+                    TokenKind::Replace => SysOp::Replace,
+                    TokenKind::PathJoin => SysOp::PathJoin,
+                    TokenKind::FileExists => SysOp::FileExists,
+                    TokenKind::Mkdir => SysOp::Mkdir,
+                    TokenKind::RemoveFile => SysOp::RemoveFile,
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

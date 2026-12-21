@@ -113,11 +113,15 @@ KEYWORDS = {
     # and stay out of the harness bound (stated in README).
     "concat", "contains", "starts_with", "trim", "to_int",
     "sleep_ms", "split", "join", "to_string",
+    # v3.4 deterministic string/path builtins; file_exists /
+    # mkdir / remove_file depend on the host and stay out.
+    "substring", "replace", "path_join",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
     "to_int": 1, "sleep_ms": 1, "split": 2, "join": 2,
-    "to_string": 1,
+    "to_string": 1, "substring": 3, "replace": 3,
+    "path_join": 2,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
@@ -437,7 +441,7 @@ class Parser:
         if t.kind in SYS_BUILTINS:
             self.expect("(")
             args = [self.parse_expr()]
-            if SYS_BUILTINS[t.kind] == 2:
+            for _ in range(1, SYS_BUILTINS[t.kind]):
                 self.expect(",")
                 args.append(self.parse_expr())
             self.expect(")")
@@ -1054,6 +1058,22 @@ class Oracle:
             if not isinstance(args[0], list) or not isinstance(args[1], str):
                 raise GrassError("join of non-array/string")
             return args[1].join(args[0])
+        if op == "substring":
+            # Byte indices, end exclusive, clamped; a boundary
+            # inside a UTF-8 character is the runtime's fatal.
+            if not isinstance(args[0], str) or not is_int(args[1]) \
+                    or not is_int(args[2]):
+                raise GrassError("substring of non-string/int")
+            data = args[0].encode("utf-8")
+            lo = max(0, min(len(data), args[1]))
+            hi = max(0, min(len(data), args[2]))
+            if lo >= hi:
+                return ""
+            try:
+                return data[lo:hi].decode("utf-8")
+            except UnicodeDecodeError:
+                self.err("grass: substring would split a UTF-8 character\n")
+                raise Trap(1)
         for a in args:
             if not isinstance(a, str):
                 raise GrassError(f"{op} of non-string")
@@ -1062,6 +1082,26 @@ class Oracle:
                 self.err("grass: split separator must not be empty\n")
                 raise Trap(1)
             return args[0].split(args[1])
+        if op == "replace":
+            if args[1] == "":
+                self.err("grass: replace search string must not be empty\n")
+                raise Trap(1)
+            result = args[0].replace(args[1], args[2])
+            if len(result.encode("utf-8")) > 16 * 1024 * 1024:
+                self.err("grass: replace result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return result
+        if op == "path_join":
+            a, b = args
+            if b.startswith("/") or a == "":
+                return b
+            if b == "":
+                return a
+            result = a.rstrip("/") + "/" + b
+            if len(result.encode("utf-8")) > 16 * 1024 * 1024:
+                self.err("grass: path_join result too large (limit 16 MiB)\n")
+                raise Trap(1)
+            return result
         if op == "concat":
             return args[0] + args[1]
         if op == "contains":

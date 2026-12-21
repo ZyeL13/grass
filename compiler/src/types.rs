@@ -1864,6 +1864,11 @@ impl<'a> Checker<'a> {
                         (&[Ty::Array(Rc::new(Ty::Str)), Ty::Str], Ty::Str)
                     }
                     SysOp::ListDir => (&[Ty::Str], Ty::Json),
+                    SysOp::Substring => (&[Ty::Str, Ty::Int, Ty::Int], Ty::Str),
+                    SysOp::Replace => (&[Ty::Str, Ty::Str, Ty::Str], Ty::Str),
+                    SysOp::PathJoin => (&[Ty::Str, Ty::Str], Ty::Str),
+                    SysOp::FileExists => (&[Ty::Str], Ty::Bool),
+                    SysOp::Mkdir | SysOp::RemoveFile => (&[Ty::Str], Ty::Json),
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {

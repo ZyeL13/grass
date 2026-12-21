@@ -1,6 +1,8 @@
 /* Grass usable-pack runtime (v2.4): args / env / read_file /
  * write_file / sleep_ms / concat / contains / starts_with /
- * trim / to_int.
+ * trim / to_int. v3.4 adds substring / replace / path_join /
+ * file_exists / mkdir / remove_file (bounds at their
+ * definitions below).
  *
  * Linked into a Grass program only when it uses one of these
  * builtins (codegen writes this file next to the object and
@@ -90,10 +92,15 @@ typedef int64_t word;
 extern word grass_sys_argc;
 extern char **grass_sys_argv;
 
-static void oom(void) {
-    fputs("grass: out of memory\n", stderr);
+/* Fatal exit (v3.4): flush stdout first so a merged 2>&1
+ * pipe keeps earlier print output ahead of this message. */
+static void fatal_msg(const char *message) {
+    fflush(stdout);
+    fputs(message, stderr);
     exit(1);
 }
+
+static void oom(void) { fatal_msg("grass: out of memory\n"); }
 
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
@@ -447,10 +454,8 @@ word grass_sleep_ms(word ms) {
 const char *grass_concat(const char *a, const char *b) {
     size_t len_a = strlen(a);
     size_t len_b = strlen(b);
-    if (len_a + len_b > CONCAT_CAP) {
-        fputs("grass: concat result too large (limit 16 MiB)\n", stderr);
-        exit(1);
-    }
+    if (len_a + len_b > CONCAT_CAP)
+        fatal_msg("grass: concat result too large (limit 16 MiB)\n");
     char *joined = xmalloc(len_a + len_b + 1);
     memcpy(joined, a, len_a);
     memcpy(joined + len_a, b, len_b + 1);
@@ -543,6 +548,7 @@ word grass_exit_code(word code) {
  * usage text belong on stderr so stdout stays the program's
  * actual output for pipes and cron mail. */
 word grass_eprint(const char *text) {
+    fflush(stdout); /* merged-pipe ordering (v3.4) */
     fputs(text, stderr);
     fputc('\n', stderr);
     return (word)strlen(text);
@@ -579,18 +585,14 @@ const char *grass_to_string(word value) {
  * [""] — one empty piece, never zero pieces. */
 word *grass_split(const char *text, const char *sep) {
     size_t sep_len = strlen(sep);
-    if (sep_len == 0) {
-        fputs("grass: split separator must not be empty\n", stderr);
-        exit(1);
-    }
+    if (sep_len == 0)
+        fatal_msg("grass: split separator must not be empty\n");
     size_t count = 1;
     const char *scan = text;
     while ((scan = strstr(scan, sep)) != NULL) {
         count++;
-        if (count > SPLIT_CAP) {
-            fputs("grass: split result too large (limit 1000000 pieces)\n", stderr);
-            exit(1);
-        }
+        if (count > SPLIT_CAP)
+            fatal_msg("grass: split result too large (limit 1000000 pieces)\n");
         scan += sep_len;
     }
     word *block = xmalloc((3 + count) * sizeof(word));
@@ -618,10 +620,8 @@ const char *grass_join(const word *parts, const char *sep) {
         const char *piece = (const char *)(intptr_t)parts[3 + i];
         total += strlen(piece);
         if (i + 1 < count) total += sep_len;
-        if (total > JOIN_CAP) {
-            fputs("grass: join result too large (limit 16 MiB)\n", stderr);
-            exit(1);
-        }
+        if (total > JOIN_CAP)
+            fatal_msg("grass: join result too large (limit 16 MiB)\n");
     }
     char *joined = xmalloc(total + 1);
     size_t at = 0;
@@ -727,4 +727,146 @@ word *grass_list_dir(const char *path) {
     node[7] = (word)(intptr_t)xstrdup("entries");
     node[8] = (word)(intptr_t)entries;
     return node;
+}
+
+/* ---- string/path builtins (v3.4) ---- */
+
+/* substring(s, start, end): byte indices (the same unit as
+ * len(s)), end exclusive, both clamped to [0, len(s)];
+ * start >= end after clamping is "". A boundary inside a
+ * multi-byte UTF-8 character is a clean fatal exit naming
+ * substring — the result must stay valid UTF-8 text, never
+ * a silently split sequence. Interned like concat. */
+const char *grass_substring(const char *text, word start, word end) {
+    size_t len = strlen(text);
+    size_t lo = start < 0 ? 0
+                : (size_t)start > len ? len
+                                      : (size_t)start;
+    size_t hi = end < 0 ? 0
+                : (size_t)end > len ? len
+                                    : (size_t)end;
+    if (lo >= hi) return intern("", 0);
+    if ((lo < len && ((unsigned char)text[lo] & 0xc0) == 0x80) ||
+        (hi < len && ((unsigned char)text[hi] & 0xc0) == 0x80))
+        fatal_msg("grass: substring would split a UTF-8 character\n");
+    return intern(text + lo, hi - lo);
+}
+
+/* replace(s, from, to): every non-overlapping occurrence,
+ * left to right ("aaa" replacing "aa" with "b" is "ba").
+ * Empty `from` is a clean fatal exit (it would match at
+ * every position); a result over 16 MiB is the same, the
+ * concat rule. Interned. */
+const char *grass_replace(const char *text, const char *from,
+                          const char *to) {
+    size_t len = strlen(text);
+    size_t from_len = strlen(from);
+    size_t to_len = strlen(to);
+    if (from_len == 0)
+        fatal_msg("grass: replace search string must not be empty\n");
+    size_t count = 0;
+    const char *scan = text;
+    while ((scan = strstr(scan, from)) != NULL) {
+        count++;
+        scan += from_len;
+    }
+    if (count == 0) return intern(text, len);
+    /* count * from_len <= len by construction, so the base
+     * cannot underflow; check the growth against the cap
+     * before multiplying, so no wraparound sneaks past. */
+    size_t base = len - count * from_len;
+    if (base > CONCAT_CAP ||
+        (to_len > 0 && count > (CONCAT_CAP - base) / to_len))
+        fatal_msg("grass: replace result too large (limit 16 MiB)\n");
+    size_t total = base + count * to_len;
+    char *out = xmalloc(total + 1);
+    size_t at = 0;
+    const char *start = text;
+    const char *hit;
+    while ((hit = strstr(start, from)) != NULL) {
+        size_t chunk = (size_t)(hit - start);
+        memcpy(out + at, start, chunk);
+        at += chunk;
+        memcpy(out + at, to, to_len);
+        at += to_len;
+        start = hit + from_len;
+    }
+    size_t tail = strlen(start);
+    memcpy(out + at, start, tail);
+    at += tail;
+    out[at] = '\0';
+    const char *result = intern(out, total);
+    free(out);
+    return result;
+}
+
+/* path_join(a, b): join with exactly one '/'. An absolute
+ * b (starts with '/') replaces a; an empty side returns
+ * the other side unchanged; trailing slashes on a collapse
+ * into the single join slash (path_join("/", "x") is
+ * "/x"). No normalization beyond that: "." / ".." segments
+ * pass through untouched. Over 16 MiB is a clean fatal
+ * exit, the concat rule. Interned. */
+const char *grass_path_join(const char *a, const char *b) {
+    size_t len_a = strlen(a);
+    size_t len_b = strlen(b);
+    if (b[0] == '/' || len_a == 0) return intern(b, len_b);
+    if (len_b == 0) return intern(a, len_a);
+    while (len_a > 0 && a[len_a - 1] == '/') len_a--;
+    if (len_a + 1 + len_b > CONCAT_CAP)
+        fatal_msg("grass: path_join result too large (limit 16 MiB)\n");
+    char *out = xmalloc(len_a + 1 + len_b + 1);
+    memcpy(out, a, len_a);
+    out[len_a] = '/';
+    memcpy(out + len_a + 1, b, len_b + 1);
+    const char *result = intern(out, len_a + 1 + len_b);
+    free(out);
+    return result;
+}
+
+/* file_exists(path): true when stat() succeeds (file or
+ * directory; symlinks followed, so a dangling link is
+ * false). Empty path and any stat failure are false —
+ * a boolean has no error channel, and "cannot stat" is
+ * honestly not "exists" for a script's branch. */
+word grass_file_exists(const char *path) {
+    if (!path[0]) return 0;
+    struct stat st;
+    return stat(path, &st) == 0 ? 1 : 0;
+}
+
+/* mkdir(path): {"ok": true} / {"error": ...}, single level
+ * (the parent must exist; no -p). An existing directory is
+ * ok — idempotent, so a setup script can run twice; an
+ * existing file (or anything else) is an error value.
+ * Mode 0777 before umask, like the shell. Error messages
+ * never echo the path. */
+word *grass_mkdir(const char *path) {
+    if (!path[0])
+        return result_error("mkdir failed: empty path");
+    if (mkdir(path, 0777) == 0) return result_ok(NULL, NULL);
+    int err = errno;
+    if (err == EEXIST) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+            return result_ok(NULL, NULL);
+    }
+    return result_errno("mkdir failed", err);
+}
+
+/* remove_file(path): {"ok": true} / {"error": ...}.
+ * Refuses directories with an error value, directory
+ * untouched (lstat, so a symlink to a directory removes
+ * the link itself, like rm; unlink can never remove a
+ * directory even if the path is swapped after the check).
+ * Missing is an error value, not silently ok: a cleanup
+ * script should learn the file was already gone. */
+word *grass_remove_file(const char *path) {
+    if (!path[0])
+        return result_error("remove_file failed: empty path");
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        return result_error("remove_file failed: is a directory");
+    if (unlink(path) == 0) return result_ok(NULL, NULL);
+    return result_errno("remove_file failed", errno);
 }

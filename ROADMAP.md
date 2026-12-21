@@ -376,8 +376,8 @@ hanya tty, `NO_COLOR`/`TERM=dumb` dihormati, output pipe
 plain identik makna, diagnostic dan output program tidak
 pernah didekorasi, exit code tidak berubah. Presentasi
 saja, tanpa perubahan grammar/builtin/semantik. Audit
-v3.0.0 dikirim user 2026-12-21 (HP hijau tidak dinyatakan
-eksplisit, tidak diklaim). Detail: BUILD-REPORT §53.
+v3.0.0 dikirim user 2026-12-21; HP v3.0.0 GREEN tercatat
+(screenshot hijau ada di record). Detail: BUILD-REPORT §53.
 
 **v3.2.0 — usability milestone 1:** contoh CLI nyata
 `examples/monitor.grass` (flags manual, config JSON, HTTPS
@@ -400,8 +400,17 @@ caveat echo Authorization di monitor. HP v3.3.0 GREEN
 scoped (21 Dec 09:52, 248/24/576 rss asserted 2/3).
 Detail: §56.
 
-**Yang belum:** hasil re-audit v3.0.0;
-verifikasi HP v3.3.1; optimasi elisi
+**v3.4.0 — audit LOWs + substring/path:** ordering merged
+pipe (print flush, fatal flush stdout sebelum stderr),
+clippy `--all-targets` bersih, HP v3.0.0 GREEN tercatat;
+builtin baru `substring`/`replace`/`path_join`/
+`file_exists`/`mkdir`/`remove_file` (bound + limit di
+README), monitor terima `--config=PATH`/`--state=PATH`.
+Konstruktor JSON ditunda (alasan: §57). HP v3.4.0 belum
+terverifikasi (expect banner v3.4.0, Rust 253, Go 25,
+harness 578/578 rss). Detail: §57.
+
+**Yang belum:** verifikasi HP v3.4.0; optimasi elisi
 retain/release (belum perlu); `clone()` user-facing (belum
 diputuskan); konstruktor/mutasi JSON; shell exec
 (keputusan terpisah); verifier read-only.

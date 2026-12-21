@@ -67,6 +67,7 @@ enum {
 #define MAX_DEPTH 128
 
 static void oom(void) {
+    fflush(stdout); /* merged-pipe ordering (v3.4) */
     fputs("grass: out of memory\n", stderr);
     exit(1);
 }
@@ -815,6 +816,7 @@ word *grass_json_parse(const char *text) {
         skip_ws(&p);
         if (p.pos != p.len) {
             free_tree(value);
+            fflush(stdout);
             fprintf(stderr, "grass: json parse error at byte %zu: "
                    "trailing characters after the JSON value\n",
                    p.pos);
@@ -822,6 +824,7 @@ word *grass_json_parse(const char *text) {
         }
         return value;
     }
+    fflush(stdout);
     fprintf(stderr, "grass: json parse error at byte %zu: %s\n", p.error_pos,
            p.error ? p.error : "invalid JSON");
     exit(1);
@@ -906,6 +909,7 @@ const char *grass_json_stringify(const word *node) {
 /* ---- accessors ---- */
 static void wrong_kind(const char *op, const char *want,
                        const word *node) {
+    fflush(stdout);
     fprintf(stderr, "grass: %s needs %s (found %s)\n", op, want,
            kind_name(node[3]));
     exit(1);
@@ -940,6 +944,7 @@ word *grass_json_get(word *node, const char *key) {
         child[0]++; /* owned reference for the caller */
         return child;
     }
+    fflush(stdout);
     fprintf(stderr, "grass: json key not found: \"%s\"\n", key);
     exit(1);
 }
@@ -952,6 +957,7 @@ word grass_json_has(const word *node, const char *key) {
 word *grass_json_at(word *node, word index) {
     if (node[3] != KIND_ARRAY) wrong_kind("json_at", "an array", node);
     if (index < 0 || index >= node[1]) {
+        fflush(stdout);
         fprintf(stderr, "grass: json index %lld out of bounds "
                "(array length %lld)\n",
                (long long)index, (long long)node[1]);

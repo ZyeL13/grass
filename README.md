@@ -35,7 +35,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.3.1**. Repo:
+Current version: **v3.4.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -137,7 +137,7 @@ fn main() {
 
 Arrays are homogeneous and heap-allocated, nested arrays included.
 Indexing is bounds-checked: an out-of-range index prints
-`grass: index 5 out of bounds (array length 3)` to stderr and exits 1 (fatal runtime messages never pollute stdout, v3.3.1) — it
+`grass: index 5 out of bounds (array length 3)` to stderr and exits 1 (fatal runtime messages never pollute stdout, v3.3.1; `print` flushes after each line and fatal paths flush stdout before stderr, so a merged `2>&1` pipe keeps earlier output ahead of the fatal, v3.4.0) — it
 never reads arbitrary memory. `push(a, v)` returns a grown copy
 (write `a = push(a, v)`; the original is untouched, elements are
 shared); exact-size allocation means building by repeated push
@@ -377,7 +377,8 @@ fn main() {
   `{"ok": true, "value": n}` or `{"error": ...}`; surrounding
   whitespace and a sign are allowed, fractions and out-of-range
   values are error values, never truncation or wraparound.
-- String results (`env`, `concat`, `trim`, `args` elements) are
+- String results (`env`, `concat`, `trim`, `args` elements,
+  `substring`, `replace`, `path_join`) are
   interned, bounded by the distinct strings the program
   produces — the same stated trade-off as `json_as_string`.
 
@@ -406,6 +407,35 @@ fn main() {
   not a directory, over 10,000 entries, or a non-UTF-8 name is
   an error value, never an exit. Names live in the JSON tree,
   not the intern table.
+- `substring(s, start, end)` (v3.4) — byte indices (the unit
+  `len(s)` counts), end exclusive, both clamped to
+  `[0, len(s)]`; `start >= end` after clamping is `""`. A
+  boundary inside a multi-byte UTF-8 character is a clean
+  exit with a message naming `substring`, never a silently
+  split sequence. Interned.
+- `replace(s, from, to)` (v3.4) — every non-overlapping
+  occurrence, left to right (`replace("aaa", "aa", "b")` is
+  `"ba"`). An empty `from`, or a result over 16 MiB, is a
+  clean exit with a message, the `concat` rule. Interned.
+- `path_join(a, b)` (v3.4) — join with exactly one `/`: an
+  absolute `b` (starts with `/`) replaces `a`, an empty side
+  returns the other unchanged, trailing slashes on `a`
+  collapse into the join slash (`path_join("/", "x")` is
+  `"/x"`). No other normalization — `.`/`..` pass through.
+  Over 16 MiB is a clean exit, the `concat` rule. Interned.
+- `file_exists(path)` (v3.4) — `true` when `stat` succeeds
+  (file or directory; symlinks followed, so a dangling link
+  is `false`). Empty path and any stat failure are `false`.
+- `mkdir(path)` (v3.4) — `{"ok": true}` or `{"error": ...}`,
+  single level (the parent must exist; no `-p`), mode 0777
+  before umask. An existing directory is `ok` (idempotent,
+  so a setup script can run twice); an existing file is an
+  error value. Error messages never echo the path.
+- `remove_file(path)` (v3.4) — `{"ok": true}` or
+  `{"error": ...}`. Refuses directories with an error
+  value, directory untouched (a symlink to a directory
+  removes the link itself, like `rm`). Missing is an error
+  value, not silently ok.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -459,7 +489,8 @@ miscompile:
   Division or remainder by zero traps at runtime (SIGILL exit 132
   on ARM64 for both `/` and `%`; on x86_64 `/` is SIGILL/132 and
   `%` is SIGFPE/136), with no Grass-level message — check the
-  divisor if that matters.
+  divisor if that matters. Lines already printed survive the
+  trap (`print` flushes, v3.4.0).
 - Inference has edges, stated: `m["a"]`, `has`, and `del` pin an
   unproven value as a map, but `len(x)`, `for k in x`, and `c[k]`
   with neither side proven pin it as an array (no union types) —
@@ -511,7 +542,8 @@ miscompile:
   out-of-bounds, missing key), out-of-memory itself, and the
   intern tables (one copy per distinct iterated map key and per
   distinct string returned by `json_stringify`/`json_as_string`/
-  `env`/`concat`/`trim`/`args`, bounded by distinct strings the
+  `env`/`concat`/`trim`/`args`/`substring`/`replace`/`path_join`,
+  bounded by distinct strings the
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
@@ -609,19 +641,19 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **274 automated tests** (249 Rust + 25 Go) plus a
-  **576-program proof harness** (`harness/`): an independent
+- **278 automated tests** (253 Rust + 25 Go) plus a
+  **578-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  63-program corpus (audit triggers plus deterministic
-  usable-pack/usability string shapes; args/env/file/HTTP depend on the
+  65-program corpus (audit triggers plus deterministic
+  usable-pack/usability/string-path shapes; args/env/file/HTTP depend on the
   host and stay outside the harness bound), and 39 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 576/576
+  then-334 programs); under reference counting it passes 578/578
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -647,17 +679,20 @@ is bounded by the evidence:
   under the new default threads=4; near-floor nondeterminism,
   one sample each side); v3.0.0 makes that probe
   consistency-based (above) without weakening the claim.
-  The v3.0.0 re-audit was sent by the user on 2026-12-21
-  (phone green was not explicitly stated, so it is not
-  claimed here). Phone v3.1.0 GREEN recorded (screenshot);
+  The v3.0.0 re-audit was sent by the user on 2026-12-21;
+  phone v3.0.0 GREEN recorded (green screenshot on record).
+  Phone v3.1.0 GREEN recorded (screenshot);
   v3.2.0 phone never run before v3.3.0 superseded it.
   **Phone v3.3.0 GREEN scoped** (2026-12-21 09:52 WIB
   screenshot: banner v3.3.0 Termux ARM64, Rust 248, Go 24,
   harness `rss` 576/576, fallback asserted 2/3, OUT-OF-CLAIM
   32 KiB visible). v3.3.1 fixes the v3.3.0 audit LOWs: fatal
   runtime messages to stderr, TE parameter must carry
-  `=value`, real isatty. Phone v3.3.1 NOT VERIFIED (expect
-  banner v3.3.1, Rust 249, Go 25, harness 576/576 `rss`).
+  `=value`, real isatty. v3.4.0 fixes the v3.3.1 audit LOWs
+  (merged-pipe ordering, clippy `--all-targets`, v3.0.0
+  phone record) and adds substring/replace/path builtins.
+  Phone v3.4.0 NOT VERIFIED (expect
+  banner v3.4.0, Rust 253, Go 25, harness 578/578 `rss`).
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -706,7 +741,7 @@ primary     := number | string | "true" | "false" | ident | call
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
              | json_builtin "(" expr ["," expr] ")"   # json_parse etc.
              | http_builtin "(" expr ["," expr ["," expr]] ")"  # http_get(_h), http_post_json(_h)
-             | sys_builtin "(" [expr ["," expr]] ")"  # args, env, read_file, concat, ...
+             | sys_builtin "(" [expr ["," expr ["," expr]]] ")"  # args, env, read_file, concat, substring, ...
              | "(" expr ")"
 array_literal := "[" [expr ("," expr)*] "]"
 map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
@@ -718,7 +753,9 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `json_*` / `http_*` builtins, and the usable-pack builtins
 (`args`, `env`, `read_file`, `write_file`, `sleep_ms`, `concat`,
 `contains`, `starts_with`, `trim`, `to_int`, `exit_code`,
-`eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`) — variables cannot
+`eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`,
+`substring`, `replace`, `path_join`, `file_exists`, `mkdir`,
+`remove_file`) — variables cannot
 take those names.
 
 ## How it's built
@@ -775,7 +812,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-274 automated tests (249 Rust + 25 Go) plus the 576-program proof
+278 automated tests (253 Rust + 25 Go) plus the 578-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.3.1";
+const VERSION: &str = "3.4.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.3.1, maps + JSON + HTTP + usable pack + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.4.0, maps + JSON + HTTP + usable pack + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -5301,7 +5301,7 @@ int main(int argc, char **argv) {
             assert_eq!(code, 1, "{name}");
             assert_eq!(stderr, want_err, "{name}");
             assert!(
-                stdout == "" || stdout == "before\n",
+                stdout.is_empty() || stdout == "before\n",
                 "{name} stdout polluted: {stdout:?}"
             );
         }
@@ -5334,6 +5334,185 @@ int main(int argc, char **argv) {
         assert_eq!(
             stdout,
             "3\na.txt\nc\n{\"error\":\"list_dir failed: No such file or directory\"}\n{\"error\":\"list_dir failed: empty path\"}\n"
+        );
+    }
+
+    #[test]
+    fn audit340_merged_pipe_ordering() {
+        // v3.4 audit LOW: print flushes, fatal paths flush
+        // stdout before stderr, so a merged 2>&1 pipe keeps
+        // "before" ahead of the fatal. Fail-at-base: at
+        // 1b88766 the fatal came first (stdout fully buffered
+        // into the pipe). The pipeline makes stdout a pipe,
+        // not a file; exit codes are asserted separately in
+        // audit331_fatal_messages_go_to_stderr.
+        for (name, src, want) in [
+            (
+                "ord-index",
+                "fn main() { print(\"before\") a := [1] print(a[9]) }\n",
+                "before\ngrass: index 9 out of bounds (array length 1)\n",
+            ),
+            (
+                "ord-split",
+                "fn main() { print(\"before\") print(split(\"abc\", \"\")) }\n",
+                "before\ngrass: split separator must not be empty\n",
+            ),
+            (
+                "ord-json",
+                "fn main() { print(\"before\") print(json_parse(\"1.5\")) }\n",
+                "before\ngrass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n",
+            ),
+            (
+                "ord-key",
+                "fn main() { print(\"before\") m := {\"a\": 1} print(m[\"z\"]) }\n",
+                "before\ngrass: key not found: \"z\"\n",
+            ),
+            (
+                "ord-eprint",
+                "fn main() { print(\"one\") n := eprint(\"two\") print(\"three\") print(n) }\n",
+                "one\ntwo\nthree\n3\n",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "prog.grass", src);
+            let out = dir.join("prog");
+            compile_file(&input, &out, false).expect("program must compile");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("{} 2>&1 | cat", out.display()));
+            let (merged, _stderr, _code) = run_capture(cmd, &dir, 120);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(merged, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn string_path_builtins_run() {
+        // v3.4 substring/replace/path_join: byte indices
+        // clamped, end exclusive; replace non-overlapping;
+        // path_join single-slash/absolute/empty rules.
+        let (stdout, code) = compile_and_run(
+            "string-path",
+            "fn main() {\n \
+             print(substring(\"hello world\", 6, 11))\n \
+             print(substring(\"hello\", -5, 99))\n \
+             print(len(substring(\"hello\", 4, 2)))\n \
+             print(len(substring(\"hello\", 5, 5)))\n \
+             print(substring(\"caféx\", 3, 5))\n \
+             print(len(substring(\"caféx\", 4, 4)))\n \
+             print(replace(\"aaa\", \"aa\", \"b\"))\n \
+             print(replace(\"aaaa\", \"aa\", \"b\"))\n \
+             print(replace(\"a,b,c\", \",\", \" + \"))\n \
+             print(replace(\"keep\", \"x\", \"y\"))\n \
+             print(replace(\"abc\", \"abc\", \"\"))\n \
+             print(path_join(\"a/b/\", \"c.txt\"))\n \
+             print(path_join(\"a//\", \"b\"))\n \
+             print(path_join(\"/etc\", \"/var\"))\n \
+             print(path_join(\"\", \"x\"))\n \
+             print(path_join(\"x\", \"\"))\n \
+             print(path_join(\"/\", \"x\"))\n \
+             print(path_join(\"a\", \"b/c\"))\n \
+             print([substring(\"abcdef\", 1, 4), replace(\"x-x\", \"-\", \"_\")])\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "world\nhello\n0\n0\né\n0\nba\nbb\na + b + c\nkeep\n\na/b/c.txt\na/b\n/var\nx\nx\n/x\na/b/c\n[bcd, x_x]\n"
+        );
+    }
+
+    #[test]
+    fn string_path_fatals_and_replace_cap() {
+        // UTF-8 split at either boundary and empty replace
+        // search: clean fatal, stderr exact, exit 1, earlier
+        // stdout kept. Replace cap: exactly 16 MiB is ok,
+        // over is the concat-rule fatal.
+        for (name, src, want_out, want_err) in [
+            (
+                "sub-utf8-end",
+                "fn main() { print(\"before\") print(substring(\"caféx\", 0, 4)) }\n",
+                "before\n",
+                "grass: substring would split a UTF-8 character\n",
+            ),
+            (
+                "sub-utf8-start",
+                "fn main() { print(substring(\"caféx\", 4, 6)) }\n",
+                "",
+                "grass: substring would split a UTF-8 character\n",
+            ),
+            (
+                "replace-empty",
+                "fn main() { print(\"before\") print(replace(\"abc\", \"\", \"x\")) }\n",
+                "before\n",
+                "grass: replace search string must not be empty\n",
+            ),
+            (
+                "replace-cap",
+                "fn main() { s := \"x\" i := 0 while i < 23 { s = concat(s, s) i = i + 1 } print(len(replace(s, \"x\", \"xxxx\"))) }\n",
+                "",
+                "grass: replace result too large (limit 16 MiB)\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(stdout, want_out, "{name}");
+            assert_eq!(stderr, want_err, "{name}");
+        }
+        // Exactly at the cap: 4 MiB of x, each becomes xxxx.
+        let (stdout, code) = compile_and_run(
+            "replace-cap-exact",
+            "fn main() { s := \"x\" i := 0 while i < 22 { s = concat(s, s) i = i + 1 } print(len(replace(s, \"x\", \"xxxx\"))) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("16777216\n", 0));
+    }
+
+    #[test]
+    fn path_file_builtins_host() {
+        // v3.4 file_exists/mkdir/remove_file against a real
+        // temp dir: idempotent mkdir, file conflict, dir
+        // removal refused and untouched, missing is error.
+        let dir = test_dir("path-file-host");
+        std::fs::write(dir.join("a.txt"), "x").expect("write a.txt");
+        let src = format!(
+            "fn main() {{\n \
+             d := \"{}\"\n \
+             print(file_exists(path_join(d, \"a.txt\")))\n \
+             print(file_exists(d))\n \
+             print(file_exists(path_join(d, \"missing\")))\n \
+             print(file_exists(\"\"))\n \
+             print(mkdir(path_join(d, \"sub\")))\n \
+             print(mkdir(path_join(d, \"sub\")))\n \
+             print(mkdir(path_join(d, \"a.txt\")))\n \
+             print(mkdir(\"\"))\n \
+             print(mkdir(path_join(d, \"no/child\")))\n \
+             print(file_exists(path_join(d, \"sub\")))\n \
+             print(remove_file(path_join(d, \"a.txt\")))\n \
+             print(file_exists(path_join(d, \"a.txt\")))\n \
+             print(remove_file(path_join(d, \"a.txt\")))\n \
+             print(remove_file(path_join(d, \"sub\")))\n \
+             print(file_exists(path_join(d, \"sub\")))\n \
+             print(remove_file(\"\"))\n}}\n",
+            dir.display()
+        );
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let (stdout, code) = run_binary(&out);
+        let sub_is_dir = dir.join("sub").is_dir();
+        let a_gone = !dir.join("a.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(sub_is_dir && a_gone);
+        assert_eq!(
+            stdout,
+            "true\ntrue\nfalse\nfalse\n\
+             {\"ok\":true}\n{\"ok\":true}\n\
+             {\"error\":\"mkdir failed: File exists\"}\n\
+             {\"error\":\"mkdir failed: empty path\"}\n\
+             {\"error\":\"mkdir failed: No such file or directory\"}\n\
+             true\n{\"ok\":true}\nfalse\n\
+             {\"error\":\"remove_file failed: No such file or directory\"}\n\
+             {\"error\":\"remove_file failed: is a directory\"}\n\
+             true\n{\"error\":\"remove_file failed: empty path\"}\n"
         );
     }
 
@@ -5424,6 +5603,46 @@ int main(int argc, char **argv) {
                 "u-listdir",
                 "fn main() { print(list_dir(1)) }\n",
                 "list_dir(...) needs a string",
+            ),
+            (
+                "u-substring-s",
+                "fn main() { print(substring(1, 0, 1)) }\n",
+                "substring(...) needs a string",
+            ),
+            (
+                "u-substring-start",
+                "fn main() { print(substring(\"abc\", \"0\", 1)) }\n",
+                "substring(...) needs a number",
+            ),
+            (
+                "u-substring-end",
+                "fn main() { print(substring(\"abc\", 0, true)) }\n",
+                "substring(...) needs a number",
+            ),
+            (
+                "u-replace",
+                "fn main() { print(replace(\"abc\", 1, \"x\")) }\n",
+                "replace(...) needs a string",
+            ),
+            (
+                "u-path-join",
+                "fn main() { print(path_join(\"a\", 1)) }\n",
+                "path_join(...) needs a string",
+            ),
+            (
+                "u-file-exists",
+                "fn main() { print(file_exists(1)) }\n",
+                "file_exists(...) needs a string",
+            ),
+            (
+                "u-mkdir",
+                "fn main() { print(mkdir(1)) }\n",
+                "mkdir(...) needs a string",
+            ),
+            (
+                "u-remove-file",
+                "fn main() { print(remove_file(1)) }\n",
+                "remove_file(...) needs a string",
             ),
             (
                 "u-geth",

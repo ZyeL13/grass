@@ -1,0 +1,29 @@
+# v3.4 deterministic string/path builtins: substring clamp,
+# replace non-overlap, path_join slash rules.
+fn shout(s) => concat(replace(s, "grass", "GRASS"), "!")
+
+fn main() {
+    print(substring("hello world", 6, 11))
+    print(substring("hello", -5, 99))
+    print(len(substring("hello", 4, 2)))
+    print(substring("hello", 0, 5))
+    print(replace("aaa", "aa", "b"))
+    print(replace("a,b,c", ",", " + "))
+    print(replace("keep", "x", "y"))
+    print(shout("grass grows"))
+    print(path_join("a/b/", "c.txt"))
+    print(path_join("/etc", "/var"))
+    print(path_join("", "x"))
+    print(path_join("x", ""))
+    print(path_join("/", "x"))
+    print(path_join("a//", "b"))
+    parts := [substring("abcdef", 1, 4), replace("x-x", "-", "_")]
+    print(parts)
+    i := 0
+    total := 0
+    while i < 100 {
+        total = total + len(substring("0123456789", i % 5, 10))
+        i = i + 1
+    }
+    print(total)
+}

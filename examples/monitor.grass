@@ -3,7 +3,8 @@
 # the environment, save state atomically, print a summary,
 # exit nonzero on failure. No Python escape hatch.
 #
-# Usage: monitor [--config PATH] [--state PATH] [--help]
+# Usage: monitor [--config PATH | --config=PATH]
+#                [--state PATH | --state=PATH] [--help]
 # Config JSON: {"url": "https://...", "key_env": "API_KEY"}
 # The key is read from the named environment variable and
 # sent as an Authorization header; it is never printed.
@@ -26,9 +27,21 @@ fn run() {
     while i < len(argv) {
         arg := argv[i]
         if arg == "--help" {
-            print("usage: monitor [--config PATH] [--state PATH]")
+            print("usage: monitor [--config PATH | --config=PATH] [--state PATH | --state=PATH]")
             print("config: {\"url\": \"https://...\", \"key_env\": \"API_KEY\"}")
             return exit_code(0)
+        } else if starts_with(arg, "--config=") {
+            config_path = substring(arg, 9, len(arg))
+            if len(config_path) == 0 {
+                return fail("--config needs a path")
+            }
+            i = i + 1
+        } else if starts_with(arg, "--state=") {
+            state_path = substring(arg, 8, len(arg))
+            if len(state_path) == 0 {
+                return fail("--state needs a path")
+            }
+            i = i + 1
         } else if arg == "--config" {
             if i + 1 >= len(argv) {
                 return fail("--config needs a path")

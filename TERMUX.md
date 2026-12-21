@@ -70,7 +70,7 @@ Hello, Grass
 ------------------------------------
 RESULT: ALL CHECKS PASSED
 
-Grass v3.3.1 | Termux ARM64
+Grass v3.4.0 | Termux ARM64
 Toolchain ready.
 ```
 
@@ -235,8 +235,8 @@ threads=4 — probe started once, deep run died by signal).
 v3.0.0 declares the usable-pack surface stable (breaking
 changes only as a new major; honest limits unchanged) and
 makes that probe consistency-based. The v3.0.0 re-audit was
-sent by the user on 2026-12-21 (phone green not explicitly
-stated, not claimed). v3.1.0 adds the terminal identity
+sent by the user on 2026-12-21; phone v3.0.0 GREEN recorded
+(green screenshot on record). v3.1.0 adds the terminal identity
 (presentation only); phone v3.1.0 GREEN recorded. v3.2.0
 adds the usability builtins
 (exit_code/eprint/now_ms/to_string/split/join/list_dir) and
@@ -247,9 +247,13 @@ only at a call site is still refused). Phone v3.3.0 GREEN
 scoped (2026-12-21 09:52 WIB screenshot: Rust 248, Go 24,
 harness `rss` 576/576, asserted 2/3). v3.3.1 fixes audit
 LOWs (fatal messages to stderr, TE `=value` required,
-isatty). Phone v3.3.1 NOT VERIFIED (274 tests +
-576-program harness; expect banner v3.3.1, Rust 249,
-Go 25, harness 576/576;
+isatty). v3.4.0 fixes the v3.3.1 audit LOWs (merged-pipe
+ordering: print flushes, fatal paths flush stdout before
+stderr; clippy `--all-targets` clean; v3.0.0 phone GREEN
+recorded) and adds substring/replace/path_join/file_exists/
+mkdir/remove_file. Phone v3.4.0 NOT VERIFIED (278 tests +
+578-program harness; expect banner v3.4.0, Rust 253,
+Go 25, harness 578/578;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -1,0 +1,9 @@
+# v3.4: a substring boundary inside a multi-byte UTF-8
+# character is a clean fatal (stderr, exit 1), never a
+# silently split sequence. Byte indices: the accented
+# character occupies bytes 3..5, so end 4 splits it.
+fn main() {
+    print("before")
+    print(substring("caféx", 0, 4))
+    print("after")
+}

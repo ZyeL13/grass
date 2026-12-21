@@ -74,3 +74,10 @@ string builtins (`concat`/`contains`/`starts_with`/`trim`),
 through helpers, `sleep_ms` clamp returns. `args`/`env`/
 `read_file`/`write_file`/HTTP headers depend on the host and
 are covered by Rust tests instead, not the harness bound.
+
+String/path shapes (v3.4.0, `string_path_ops.grass`,
+`substring_utf8_fatal.grass`): substring clamp/byte indices,
+replace non-overlap, path_join slash rules, and the UTF-8
+split fatal (stderr exact). `file_exists`/`mkdir`/
+`remove_file` depend on the host and are covered by Rust
+tests instead, not the harness bound.

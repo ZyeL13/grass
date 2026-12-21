@@ -3090,3 +3090,91 @@ verified valid before fixing:
 Counts: 274 tests (249 Rust + 25 Go), harness 576/576 VA
 and forced RSS, leak-allowed 0. Phone v3.3.1 NOT VERIFIED:
 expect banner v3.3.1, Rust 249, Go 25, harness 576/576 rss.
+
+## 57. v3.4.0 — audit LOWs + substring/replace/path builtins
+
+Independent audit of v3.3.1 (302b129) PASS WITH WARNINGS,
+phone NOT VERIFIED. Residual LOWs, each verified before
+fixing:
+
+- Merged-pipe ordering: fatal stderr preceded buffered
+  stdout in a 2>&1 pipe (channel fixed in v3.3.1, ordering
+  not). Fail-at-base at 1b88766 by execution: merged output
+  was the index fatal first, `before` second. Fix at the
+  mechanism: codegen flushes stdout after every `print`
+  (fflush(stdout) in emit_print) and before every codegen
+  fatal (bounds/OOM/stack-overflow/map-get/pthread-join);
+  sys/json/http C runtimes fflush(stdout) before fatal
+  stderr (sys via fatal_msg, eprint included). Printed
+  lines now also survive a div-by-zero trap. New test
+  audit340_merged_pipe_ordering (index/split/json/key/
+  eprint through a real `2>&1 | cat` pipe, exact merged
+  text).
+- clippy `--all-targets` 1 warning (comparison_to_empty,
+  main.rs): fixed to is_empty(); clippy --all-targets
+  -D warnings clean, so the claim now holds with the flag.
+- Docs v3.0.0 phone hedge: README/TERMUX/ROADMAP now
+  record phone v3.0.0 GREEN as the evidence shows (green
+  screenshot on record; no counts invented beyond what
+  the docs already carried).
+
+Usability slice chosen: substring/replace + path ops.
+Reason: these close proven monitor/script friction —
+`--config=PATH` flag parsing was impossible without
+substring (§54 gap, now wired into examples/monitor.grass
+for --config=/--state=), and the file workflow had no
+exists/mkdir/remove/join, so a setup/cleanup script could
+not finish its job in Grass. JSON constructors deferred:
+a bigger design (constructed-tree ownership, mutation
+semantics, escaping) whose current workaround (splice
+json_stringify output, as monitor does) works; it deserves
+its own round rather than riding along.
+
+New keyword builtins, fixed signatures, type errors name
+the fix (`substring(...) needs a number`, etc., in the
+usable_type_errors_name_the_fix matrix for every argument
+position that can be wrong):
+
+- substring(s, start, end) -> string, interned. Byte
+  indices (len unit), end exclusive, clamped to [0, len];
+  start >= end after clamp is "". A boundary inside a
+  UTF-8 sequence is a clean fatal (stderr, exit 1) naming
+  substring; an empty slice at a split point is "".
+- replace(s, from, to) -> string, interned, all
+  non-overlapping occurrences left to right. Empty from
+  and result over 16 MiB are clean fatals (concat rule);
+  exactly 16 MiB succeeds (tested both sides).
+- path_join(a, b) -> string, interned. Absolute b wins,
+  empty side returns the other, trailing slashes on a
+  collapse to the single join slash; no ./.. normalization;
+  over 16 MiB clean fatal.
+- file_exists(path) -> bool: stat succeeds (file or dir,
+  symlinks followed); empty/failure is false.
+- mkdir(path) -> JSON ok/error: single level, 0777 before
+  umask, existing directory ok (idempotent), existing
+  file error value, empty error.
+- remove_file(path) -> JSON ok/error: refuses directories
+  (lstat; symlink-to-dir removes the link), dir untouched,
+  missing is an error value.
+
+Fail-at-base: at 1b88766 the new builtins are unknown
+(`function 'substring' is not defined`, verified) and the
+merged-ordering probe fails as above. Harness oracle
+models substring/replace/path_join (byte-index substring,
+UTF-8-split fatal exact); corpus +2 deterministic programs
+(string_path_ops, substring_utf8_fatal), corpus 63 -> 65,
+harness 576 -> 578. file_exists/mkdir/remove_file are
+host-dependent: Rust host test against a temp dir
+(idempotent mkdir, file conflict, dir removal refused +
+untouched, missing/empty errors, filesystem state checked
+after). Adversarial coverage: substring clamp/reversed/
+UTF-8 start+end split, replace empty/overlap/cap-exact/
+cap-over, path_join absolute/empty/slashes, type errors
+per builtin.
+
+Counts: 278 tests (253 Rust + 25 Go), harness 578/578 VA
+and forced RSS (GRASS_LEAK_CAP_MODE=rss), leak-allowed 0;
+clippy --all-targets -D warnings, go vet/gofmt, cargo fmt,
+grass fmt --check on examples, gcc -Wall -Wextra on
+sys/json/http runtimes clean. Phone v3.4.0 NOT VERIFIED:
+expect banner v3.4.0, Rust 253, Go 25, harness 578/578 rss.

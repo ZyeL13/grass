@@ -104,6 +104,14 @@ pub enum TokenKind {
     Split,
     Join,
     ListDir,
+    /// String/path builtins (v3.4): substring / replace /
+    /// path_join / file_exists / mkdir / remove_file.
+    Substring,
+    Replace,
+    PathJoin,
+    FileExists,
+    Mkdir,
+    RemoveFile,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -505,6 +513,12 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "split" => TokenKind::Split,
                     "join" => TokenKind::Join,
                     "list_dir" => TokenKind::ListDir,
+                    "substring" => TokenKind::Substring,
+                    "replace" => TokenKind::Replace,
+                    "path_join" => TokenKind::PathJoin,
+                    "file_exists" => TokenKind::FileExists,
+                    "mkdir" => TokenKind::Mkdir,
+                    "remove_file" => TokenKind::RemoveFile,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

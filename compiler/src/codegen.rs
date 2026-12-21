@@ -46,11 +46,33 @@ fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, S
     isa_builder.finish(flags).map_err(|e| e.to_string())
 }
 
+/// fflush(stdout) (v3.4): print flushes after each line and
+/// every fatal path flushes before writing stderr, so a
+/// merged 2>&1 pipe keeps program output ahead of the fatal
+/// message that follows it (buffered stdout used to lose).
+fn emit_flush_stdout(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    fflush_id: cranelift_module::FuncId,
+    stdout_id: DataId,
+    pointer_ty: Type,
+) {
+    let fflush_ref = module.declare_func_in_func(fflush_id, builder.func);
+    let stdout_local = module.declare_data_in_func(stdout_id, builder.func);
+    let stdout_addr = builder.ins().symbol_value(pointer_ty, stdout_local);
+    let stdout_ptr = builder
+        .ins()
+        .load(pointer_ty, MemFlagsData::new(), stdout_addr, 0);
+    builder.ins().call(fflush_ref, &[stdout_ptr]);
+}
+
 struct Emitter {
     slots: Vec<StackSlot>,
     funcs: HashMap<String, FuncRef>,
     puts_ref: FuncRef,
     printf_ref: FuncRef,
+    fflush_ref: FuncRef,
+    stdout_id: DataId,
     malloc_ref: Option<FuncRef>,
     release_ref: Option<FuncRef>,
     strlen_ref: Option<FuncRef>,
@@ -601,6 +623,16 @@ impl Emitter {
                 unreachable!("typechecker must reject printing an unknown-typed value")
             }
         }
+        // Flush after each print (v3.4): merged-pipe ordering
+        // against a later fatal/eprint, and a long-running
+        // monitor's lines reach a pipe/cron log promptly
+        // instead of sitting in the stdio buffer.
+        let stdout_local = module.declare_data_in_func(self.stdout_id, builder.func);
+        let stdout_addr = builder.ins().symbol_value(self.pointer_ty, stdout_local);
+        let stdout_ptr = builder
+            .ins()
+            .load(self.pointer_ty, MemFlagsData::new(), stdout_addr, 0);
+        builder.ins().call(self.fflush_ref, &[stdout_ptr]);
     }
 
     fn emit_print_elem(
@@ -1461,6 +1493,17 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     let stderr_data_id = module
         .declare_data("stderr", Linkage::Import, true, false)
         .map_err(|e| format!("declare stderr: {}", e))?;
+    // fflush(stdout) after each print and before fatal
+    // stderr (v3.4 merged-pipe ordering).
+    let mut fflush_sig = Signature::new(call_conv);
+    fflush_sig.params.push(AbiParam::new(pointer_ty));
+    fflush_sig.returns.push(AbiParam::new(types::I32));
+    let fflush_id = module
+        .declare_function("fflush", Linkage::Import, &fflush_sig)
+        .map_err(|e| format!("declare fflush: {}", e))?;
+    let stdout_data_id = module
+        .declare_data("stdout", Linkage::Import, true, false)
+        .map_err(|e| format!("declare stdout: {}", e))?;
 
     let declare_libc = |module: &mut ObjectModule,
                         name: &str,
@@ -1807,6 +1850,24 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (SysOp::Split, "grass_split", vec![pointer_ty, pointer_ty]),
             (SysOp::Join, "grass_join", vec![pointer_ty, pointer_ty]),
             (SysOp::ListDir, "grass_list_dir", vec![pointer_ty]),
+            (
+                SysOp::Substring,
+                "grass_substring",
+                vec![pointer_ty, types::I64, types::I64],
+            ),
+            (
+                SysOp::Replace,
+                "grass_replace",
+                vec![pointer_ty, pointer_ty, pointer_ty],
+            ),
+            (
+                SysOp::PathJoin,
+                "grass_path_join",
+                vec![pointer_ty, pointer_ty],
+            ),
+            (SysOp::FileExists, "grass_file_exists", vec![pointer_ty]),
+            (SysOp::Mkdir, "grass_mkdir", vec![pointer_ty]),
+            (SysOp::RemoveFile, "grass_remove_file", vec![pointer_ty]),
             (SysOp::StrEq, "grass_str_eq", vec![pointer_ty, pointer_ty]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
@@ -2050,6 +2111,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let stderr_ptr = builder
                 .ins()
                 .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            emit_flush_stdout(
+                &mut builder,
+                &mut module,
+                fflush_id,
+                stdout_data_id,
+                pointer_ty,
+            );
             for (fmt, value) in [
                 ("grass: index %lld out of bounds", index),
                 (" (array length %lld)\n", len),
@@ -2091,6 +2159,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 .ins()
                 .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
             let dummy = builder.ins().iconst(types::I64, 0);
+            emit_flush_stdout(
+                &mut builder,
+                &mut module,
+                fflush_id,
+                stdout_data_id,
+                pointer_ty,
+            );
             builder
                 .ins()
                 .call(fprintf_ref, &[stderr_ptr, msg_ptr, dummy]);
@@ -2131,6 +2206,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let stderr_ptr = builder
                 .ins()
                 .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            emit_flush_stdout(
+                &mut builder,
+                &mut module,
+                fflush_id,
+                stdout_data_id,
+                pointer_ty,
+            );
             builder.ins().call(fputs_ref, &[msg_ptr, stderr_ptr]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
@@ -2481,6 +2563,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let stderr_ptr = builder
                 .ins()
                 .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            emit_flush_stdout(
+                &mut builder,
+                &mut module,
+                fflush_id,
+                stdout_data_id,
+                pointer_ty,
+            );
             builder.ins().call(fprintf_ref, &[stderr_ptr, fmt_ptr, key]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);
@@ -3011,6 +3100,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let puts_ref = module.declare_func_in_func(puts_id, builder.func);
             let printf_ref = module.declare_func_in_func(printf_id, builder.func);
+            let fflush_ref = module.declare_func_in_func(fflush_id, builder.func);
             let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
             for (name, id) in &func_ids {
                 func_refs.insert(name.clone(), module.declare_func_in_func(*id, builder.func));
@@ -3020,6 +3110,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 funcs: func_refs,
                 puts_ref,
                 printf_ref,
+                fflush_ref,
+                stdout_id: stdout_data_id,
                 malloc_ref: malloc_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 release_ref: release_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 strlen_ref: strlen_id.map(|id| module.declare_func_in_func(id, builder.func)),
@@ -3421,6 +3513,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let stderr_ptr = builder
                 .ins()
                 .load(pointer_ty, MemFlagsData::new(), stderr_addr, 0);
+            emit_flush_stdout(
+                &mut builder,
+                &mut module,
+                fflush_id,
+                stdout_data_id,
+                pointer_ty,
+            );
             builder.ins().call(fputs_ref, &[msg_ptr, stderr_ptr]);
             let one = builder.ins().iconst(types::I32, 1);
             builder.ins().call(exit_ref, &[one]);

@@ -96,6 +96,7 @@ typedef int64_t word;
 #define MAX_REDIRECTS 5
 
 static void oom(void) {
+    fflush(stdout); /* merged-pipe ordering (v3.4) */
     fputs("grass: out of memory\n", stderr);
     exit(1);
 }
