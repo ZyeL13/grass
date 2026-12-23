@@ -3393,7 +3393,9 @@ VM load, not a target.
 ## 60. CI — independent execution proof (2026-12-21)
 
 `.github/workflows/ci.yml`: on push to `main` and on pull
-requests, `ubuntu-latest`, 30-minute timeout. Installs
+requests, `ubuntu-24.04` (pinned runner image), 30-minute
+timeout. All actions pinned to full commit SHAs and
+checkout runs with `persist-credentials: false`. Installs
 `libssl-dev` (HTTP runtime links system OpenSSL), Go from
 `cmd/grass/go.mod` via setup-go, and Rust 1.100.1 (the
 `rust-version` pinned in `compiler/Cargo.toml`) via
@@ -3727,3 +3729,28 @@ fmt --check, grass fmt --check on examples, gcc -Wall
 -Wextra on sys/json/http runtimes clean. Phone v3.7.0 NOT
 VERIFIED: expect banner v3.7.0, Rust 267, Go 25, harness
 585/585 rss.
+
+## 63. LOW fix — CI lint gate + stale docs (2026-12-23)
+
+CP2 audit LOWs, no code or version change (stays v3.7.0):
+
+- **LOW `CI-LINT-ABSENT` fixed:** CI now enforces the same
+  lints run locally, before test.sh: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings` (clippy +
+  rustfmt components added to the pinned toolchain install),
+  `go vet ./...` + gofmt-empty check, and
+  `gcc -Wall -Wextra -fsyntax-only` on the json/http/sys C
+  runtimes. A lint regression now fails the push instead of
+  relying on the builder remembering.
+- **LOW `DOC-STALE` fixed:** §60 runner wording corrected
+  to the pinned `ubuntu-24.04` (plus SHA pins /
+  persist-credentials), ROADMAP header version updated
+  v2.1.0 → v3.7.0, harness README history extended through
+  CP1/CP2 to the current 585 programs.
+
+Gate: YAML validated, all four lint commands green locally
+on this VM; full test.sh not re-run (workflow/docs only,
+no observable behavior change; last full gate §62:
+292 tests, harness 585/585). CI run after push is the
+execution proof for the new lint steps. Phone unchanged:
+v3.7.0 NOT VERIFIED.

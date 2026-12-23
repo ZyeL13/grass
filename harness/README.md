@@ -11,7 +11,9 @@ leak, RC-1 deep-nesting negatives, RC-3 gate integrity) and with
 JSON shapes in v2.2.0, >=16-key JSON leak shapes in v2.2.3 (569
 programs), deterministic usable-pack string shapes in v2.4.0
 (576 programs; args/env/file/HTTP depend on the host and stay
-outside the harness bound). No
+outside the harness bound), error-ergonomics shapes in
+v3.6.0 CP1 (582 programs) and JSON-construction shapes in
+v3.7.0 CP2 (585 programs). No
 compiler code is touched by this directory.
 
 ## Files
