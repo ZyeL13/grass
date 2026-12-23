@@ -87,7 +87,11 @@ typedef int64_t word;
 #define KIND_INT 2
 #define KIND_STRING 3
 #define KIND_OBJECT 5
-#define SHAPE_BRANCH 4
+/* Branch shape encodes depth (v3.7): 4 + 2 * depth,
+ * depth = edges to the deepest leaf (see
+ * json_runtime.c). Result trees here are shallow;
+ * each construction site states its exact depth. */
+#define SHAPE_BRANCH_DEPTH(d) (4 + 2 * (d))
 #define SHAPE_LEAF 5
 
 #define TOTAL_TIMEOUT_MS 30000
@@ -139,7 +143,7 @@ static word *result_error(const char *message) {
     word *node = xmalloc((5 + 2) * sizeof(word));
     node[0] = 1;
     node[1] = 1; /* one entry */
-    node[2] = SHAPE_BRANCH;
+    node[2] = SHAPE_BRANCH_DEPTH(1);
     node[3] = KIND_OBJECT;
     node[4] = 0; /* no hash index (small object) */
     node[5] = (word)(intptr_t)xstrdup("error");
@@ -154,7 +158,7 @@ static word *result_ok(word status, char *body, size_t body_len) {
     word *node = xmalloc((5 + 4) * sizeof(word));
     node[0] = 1;
     node[1] = 2;
-    node[2] = SHAPE_BRANCH;
+    node[2] = SHAPE_BRANCH_DEPTH(1);
     node[3] = KIND_OBJECT;
     node[4] = 0;
     node[5] = (word)(intptr_t)xstrdup("status");

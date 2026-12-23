@@ -1,0 +1,62 @@
+# v3.7 CP2 JSON construction: constructors plus functional
+# json_set/json_push (shallow copy; aliases unchanged, a
+# value set into itself is a child of the copy, never a
+# cycle). Depth/string caps and wrong-kind fatals are Rust
+# tests; this shape is the deterministic success surface.
+fn wrap(v) => json_push(json_arr(), v)
+
+fn main() {
+    print(json_obj())
+    print(json_arr())
+    print(json_null())
+    print(json_from_string("a\"b"))
+    print(json_from_int(-5))
+    print(json_from_bool(true))
+    o := json_set(json_obj(), "name", json_from_string("zyel"))
+    o = json_set(o, "age", json_from_int(30))
+    o = json_set(o, "tags", json_push(json_push(json_arr(), json_from_string("grass")), json_null()))
+    print(o)
+    a := json_set(json_obj(), "x", json_from_int(1))
+    b := a
+    c := json_set(b, "x", json_from_int(2))
+    c = json_set(c, "y", json_from_int(3))
+    print(a)
+    print(c)
+    arr := json_push(json_arr(), json_from_int(1))
+    arr2 := json_push(arr, json_from_int(2))
+    print(arr)
+    print(arr2)
+    nested := json_set(json_obj(), "inner", json_set(json_obj(), "n", json_from_int(1)))
+    nested2 := json_set(nested, "inner", json_set(json_get(nested, "inner"), "n", json_from_int(2)))
+    print(nested)
+    print(nested2)
+    s := json_set(json_obj(), "v", json_from_int(7))
+    print(json_set(s, "self", s))
+    print(s)
+    print(wrap(json_from_int(3)))
+    print(is_error(json_set(json_obj(), "error", json_from_string("boom"))))
+    big := json_obj()
+    i := 0
+    while i < 20 {
+        big = json_set(big, concat("k", to_string(i)), json_from_int(i))
+        i = i + 1
+    }
+    print(json_len(big))
+    print(json_as_int(json_get(json_set(big, "k0", json_from_int(99)), "k0")))
+    print(json_as_int(json_get(big, "k0")))
+    v := json_from_int(1)
+    i = 0
+    while i < 10 {
+        v = json_push(json_arr(), v)
+        i = i + 1
+    }
+    print(len(json_stringify(v)))
+    total := 0
+    i = 0
+    while i < 100 {
+        r := json_set(json_set(json_obj(), "a", json_from_int(i)), "a", json_from_string("x"))
+        total = total + json_len(json_push(json_arr(), r))
+        i = i + 1
+    }
+    print(total)
+}

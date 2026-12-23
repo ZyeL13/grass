@@ -44,7 +44,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.6.0**. Repo:
+Current version: **v3.7.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -244,8 +244,9 @@ fn main() {
 }
 ```
 
-JSON is one dynamic type, created only by `json_parse(string)` and
-consumed through keyword accessors: `json_stringify(v)`,
+JSON is one dynamic type, created by `json_parse(string)`, by the
+constructors below, or by the host builtins (HTTP, file, stdin,
+`to_int`), and consumed through keyword accessors: `json_stringify(v)`,
 `json_kind(v)` (`"null"`/`"bool"`/`"int"`/`"string"`/`"array"`/
 `"object"`), `json_get(v, "key")`, `json_at(v, i)`, `json_len(v)`,
 `json_has(v, "key")`, `json_as_int` / `json_as_string` /
@@ -267,9 +268,46 @@ through. Object parse and lookup are hash-indexed (~linear average
 case, per-process randomized seed). Wrong-kind access, a missing
 key, and an out-of-range index are clean runtime errors with exit
 1, never a crash. JSON values are reference-counted trees — cycles
-impossible, no mutation API yet — and a child taken with
-`json_get`/`json_at` stays valid after its parent is reassigned.
-See `examples/json.grass`.
+impossible — and a child taken with `json_get`/`json_at` stays
+valid after its parent is reassigned. See `examples/json.grass`.
+
+Construction (v3.7, CP2) is eight keyword builtins:
+`json_obj()` / `json_arr()` / `json_null()` for the empty and
+null values, `json_from_string(s)` / `json_from_int(n)` /
+`json_from_bool(b)` for leaves (the explicit inverse of
+`json_as_*`), and `json_set(obj, "key", val)` /
+`json_push(arr, val)` to build up objects and arrays:
+
+```grass
+fn main() {
+    o := json_set(json_obj(), "name", json_from_string("zyel"))
+    o = json_set(o, "tags", json_push(json_arr(), json_null()))
+    print(o)  # {"name":"zyel","tags":[null]}
+}
+```
+
+`json_set`/`json_push` are **functional, like `push`**: each
+returns a shallow copy of the base, so the base and every alias
+of it are unchanged — reassign the result to keep it
+(`o = json_set(o, ...)`). Setting an existing key replaces its
+value and keeps its position; a new key is appended. There is
+no in-place mutation and no key/element deletion builtin:
+alias-visible writes would let a value store itself and form
+exactly the cycle reference counting cannot reclaim, while the
+copy makes that a DAG (the old value as a child of the copy).
+Nested updates rebuild the path explicitly:
+`json_set(o, "inner", json_set(json_get(o, "inner"), "n", v))`.
+Bounds match the existing JSON limits: the result depth (edges
+to the deepest leaf; a leaf or empty branch is 0) is capped at
+128, the same limit `json_parse` enforces, and a constructed
+string leaf or `json_set` key is capped at 16 MiB like other
+string results (exactly the cap succeeds). Over either bound,
+or `json_set` on a non-object / `json_push` on a non-array, is
+a clean runtime error with exit 1 naming the builtin, never a
+crash. There is no element/entry count cap, matching
+`json_parse`, array `push`, and map insert; each copy is
+O(children), so building by repeated `json_push`/`json_set` is
+O(n^2) in the final size, stated plainly like `push`.
 
 ### HTTP that refuses to be unsafe
 
@@ -637,10 +675,9 @@ miscompile:
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
-- Not in v3.0.0: JSON constructors/mutation (JSON values come
-  from `json_parse`, HTTP, `read_file`/`write_file`/
-  `append_file`/`read_stdin`, and
-  `to_int`; there is no constructor or mutation API), package manager, modules, imports, shell exec/subprocess,
+- Not in v3.0.0: in-place JSON mutation or key/element
+  deletion (`json_set`/`json_push` copy, v3.7; there is no
+  `json_del`), package manager, modules, imports, shell exec/subprocess,
   HTTP methods beyond GET and POST-JSON, gzip bodies,
   LSP, `grass test`, `main:` as an entry point (`fn main()`
   stays), a user-facing `clone()` (sharing is the semantics; copy
@@ -732,20 +769,20 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **287 automated tests** (262 Rust + 25 Go) plus a
-  **582-program proof harness** (`harness/`): an independent
+- **292 automated tests** (267 Rust + 25 Go) plus a
+  **585-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  67-program corpus (audit triggers plus deterministic
-  usable-pack/usability/string-path/format/error-ergonomics
-  shapes; args/env/file/stdin/HTTP depend on the
-  host and stay outside the harness bound), and 41 leak
+  68-program corpus (audit triggers plus deterministic
+  usable-pack/usability/string-path/format/error-ergonomics/
+  JSON-construction shapes; args/env/file/stdin/HTTP depend on
+  the host and stay outside the harness bound), and 43 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 582/582
+  then-334 programs); under reference counting it passes 585/585
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -789,8 +826,10 @@ is bounded by the evidence:
   VERIFIED. v3.6.0 is CP1 error ergonomics
   (is_error/error_message/with_context/expect_ok over the
   existing error values; no new syntax). Phone v3.6.0 NOT
-  VERIFIED (expect banner v3.6.0, Rust 262, Go 25, harness
-  582/582 `rss`).
+  VERIFIED. v3.7.0 is CP2 JSON construction
+  (json_obj/json_arr/json_null/json_from_*/functional
+  json_set/json_push). Phone v3.7.0 NOT VERIFIED (expect
+  banner v3.7.0, Rust 267, Go 25, harness 585/585 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -803,7 +842,9 @@ is bounded by the evidence:
   x86_64) are stated in BUILD-REPORT §59. The freeze is
   docs-only and keeps version 3.5.0. **CP1 (v3.6.0) is
   done:** error ergonomics as four keyword builtins over
-  the existing error values, BUILD-REPORT §61.
+  the existing error values, BUILD-REPORT §61. **CP2
+  (v3.7.0) is done:** JSON construction with functional
+  copy semantics, BUILD-REPORT §62.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -850,7 +891,7 @@ primary     := number | string | "true" | "false" | ident | call
              | array_literal | map_literal | "len" "(" expr ")"
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
-             | json_builtin "(" expr ["," expr] ")"   # json_parse etc.
+             | json_builtin "(" [expr ["," expr ["," expr]]] ")"   # json_parse, json_obj(), json_set(o, k, v), is_error, ...
              | http_builtin "(" expr ["," expr ["," expr]] ")"  # http_get(_h), http_post_json(_h)
              | sys_builtin "(" [expr ["," expr ["," expr]]] ")"  # args, env, read_file, concat, substring, ...
              | "(" expr ")"
@@ -924,7 +965,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-287 automated tests (262 Rust + 25 Go) plus the 582-program proof
+292 automated tests (267 Rust + 25 Go) plus the 585-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

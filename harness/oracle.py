@@ -51,7 +51,12 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     by json_stringify/json_kind/json_get/json_at/json_len/json_has/
     json_as_int/json_as_string/json_as_bool/json_is_null, plus
     the v3.6 error-ergonomics builtins is_error/error_message/
-    with_context/expect_ok over {"error": "msg"} values. Numbers
+    with_context/expect_ok over {"error": "msg"} values, plus
+    v3.7 construction: json_obj/json_arr/json_null/
+    json_from_string/json_from_int/json_from_bool and the
+    functional json_set/json_push (each returns a shallow
+    copy; aliases never see the change, no cycles; result
+    depth capped at 128 edges, string leaf/key at 16 MiB). Numbers
     are 64-bit integers only (fraction/exponent/overflow are clean
     parse errors with byte position), invalid UTF-8 in strings is
     likewise rejected, nesting limit 128, duplicate
@@ -126,6 +131,10 @@ KEYWORDS = {
     # but corpus programs use its success path only (the
     # fatal path is covered by Rust tests).
     "is_error", "error_message", "with_context", "expect_ok",
+    # v3.7 JSON construction (CP2): deterministic; json_set/
+    # json_push are functional shallow copies.
+    "json_obj", "json_arr", "json_null", "json_from_string",
+    "json_from_int", "json_from_bool", "json_set", "json_push",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
@@ -140,6 +149,9 @@ JSON_BUILTINS = {
     "json_is_null": 1,
     "is_error": 1, "error_message": 1,
     "with_context": 2, "expect_ok": 2,
+    "json_obj": 0, "json_arr": 0, "json_null": 0,
+    "json_from_string": 1, "json_from_int": 1,
+    "json_from_bool": 1, "json_set": 3, "json_push": 2,
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
 SINGLE = set("+-*/%<>=!(){}[],;:")
@@ -444,9 +456,10 @@ class Parser:
             return ("push", a, v)
         if t.kind in JSON_BUILTINS:
             self.expect("(")
-            args = [self.parse_expr()]
-            if JSON_BUILTINS[t.kind] == 2:
-                self.expect(",")
+            args = []
+            for i in range(JSON_BUILTINS[t.kind]):
+                if i:
+                    self.expect(",")
                 args.append(self.parse_expr())
             self.expect(")")
             return ("json", t.kind, args)
@@ -618,6 +631,21 @@ def json_stringify(data):
     return "{" + ",".join(
         json_escape_str(k) + ":" + json_stringify(v.data)
         for k, v in data.items()) + "}"
+
+
+def json_depth(data):
+    # Edges to the deepest leaf (leaf/empty branch = 0),
+    # the v3.7 construction cap measure; json_parse's 128
+    # nesting limit is the same bound.
+    if isinstance(data, list):
+        if not data:
+            return 0
+        return 1 + max(json_depth(e.data) for e in data)
+    if isinstance(data, dict):
+        if not data:
+            return 0
+        return 1 + max(json_depth(v.data) for v in data.values())
+    return 0
 
 
 class JsonParseError(Exception):
@@ -1191,6 +1219,61 @@ class Oracle:
             except JsonParseError as e:
                 self.json_error(
                     f"grass: json parse error at byte {e.pos}: {e.msg}")
+        if op == "json_obj":
+            return JsonVal({})
+        if op == "json_arr":
+            return JsonVal([])
+        if op == "json_null":
+            return JsonVal(None)
+        if op == "json_from_string":
+            if not isinstance(args[0], str):
+                raise GrassError("json_from_string of non-string")
+            if len(args[0].encode("utf-8")) > 16 * 1024 * 1024:
+                self.json_error(
+                    "grass: json_from_string result too large "
+                    "(limit 16 MiB)")
+            return JsonVal(args[0])
+        if op == "json_from_int":
+            if not is_int(args[0]):
+                raise GrassError("json_from_int of non-int")
+            return JsonVal(args[0])
+        if op == "json_from_bool":
+            if not isinstance(args[0], bool):
+                raise GrassError("json_from_bool of non-bool")
+            return JsonVal(args[0])
+        if op in ("json_set", "json_push"):
+            # Functional shallow copy (v3.7): the base and
+            # its aliases are unchanged; children are shared
+            # but no operation mutates them, so sharing is
+            # unobservable and cycles cannot form.
+            base, value = args[0], args[-1]
+            if not isinstance(base, JsonVal) \
+                    or not isinstance(value, JsonVal):
+                raise GrassError(f"{op} on non-JSON value")
+            kind = json_kind_name(base.data)
+            if op == "json_push":
+                if not isinstance(base.data, list):
+                    self.json_error(
+                        f"grass: json_push needs an array "
+                        f"(found {kind})")
+                result = list(base.data) + [value]
+            else:
+                if not isinstance(base.data, dict):
+                    self.json_error(
+                        f"grass: json_set needs an object "
+                        f"(found {kind})")
+                if not isinstance(args[1], str):
+                    raise GrassError("json_set key is not a string")
+                if len(args[1].encode("utf-8")) > 16 * 1024 * 1024:
+                    self.json_error(
+                        "grass: json_set key too large "
+                        "(limit 16 MiB)")
+                result = dict(base.data)
+                result[args[1]] = value
+            if json_depth(result) > 128:
+                self.json_error(
+                    f"grass: {op} result too deep (limit 128)")
+            return JsonVal(result)
         v = args[0]
         if not isinstance(v, JsonVal):
             raise GrassError(f"{op} on non-JSON value")

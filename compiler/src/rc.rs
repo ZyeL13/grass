@@ -24,16 +24,19 @@
 //! (-1 scalar/string, >= 0 container shape); retain/release of such
 //! a value is conditional on the tag, so polymorphic values are
 //! exact too — no declared-leak corner, no boundary clones, no
-//! dialog. JSON values (v2.2) are counted containers (shape
-//! 4/5 nodes, see ir.rs): the same store rule applies, get/at
-//! return a retained child, and parse returns a fresh tree.
+//! dialog. JSON values (v2.2) are counted containers (node
+//! shape at least 4, see ir.rs): the same store rule
+//! applies, get/at return a retained child, parse and the
+//! v3.7 constructors return a fresh tree, and functional
+//! json_set/json_push return a shallow copy retaining what
+//! they store.
 //! `--interactive` / `--strict` / `grass.policy` are
 //! accepted but inert: there is no ownership trade-off left to
 //! ask about.
 
 use std::collections::HashMap;
 
-use crate::ast::{HttpOp, JsonOp, SysOp};
+use crate::ast::{HttpOp, SysOp};
 use crate::ir::{IrBinOp, IrExpr, IrFunction, IrInstr, IrModule, IrParam, ShapeSpec};
 use crate::types::{HirBody, HirExpr, HirFunction, HirModule, HirStmt, IrType};
 
@@ -153,9 +156,9 @@ fn shape_of_ty(ty: &IrType) -> i64 {
                 1
             }
         }
-        // Tag only: a JSON node's header shape is 4 (branch) or
-        // 5 (leaf); both are >= 0, i.e. counted. The exact value
-        // travels in the header, never in the tag.
+        // Tag only: a JSON node's header shape is >= 4 (even
+        // branch encoding depth, 5 leaf); counted either way.
+        // The exact value travels in the header, never the tag.
         IrType::Json => 4,
         _ => -1,
     }
@@ -445,10 +448,11 @@ impl<'a> Infer<'a> {
             }
             HirExpr::JsonBuiltin { op, args, .. } => {
                 for (i, arg) in args.iter().enumerate() {
-                    // json_parse's argument is a string; every
-                    // other op's first argument is a JSON value
-                    // (counted), second arguments are scalars.
-                    let ctx = if i == 0 && *op != JsonOp::Parse {
+                    // Counted JSON arguments per op (json_set's
+                    // value and json_push's value are counted
+                    // too, v3.7); scalars are strings/numbers/
+                    // bools (json_parse, json_from_*, keys).
+                    let ctx = if op.arg_is_counted_json(i) {
                         Proof::container()
                     } else {
                         Proof::scalar()
@@ -1382,11 +1386,16 @@ impl<'a> Lower<'a> {
                 // retains its argument on passthrough, and
                 // expect_ok retains its argument, so the result
                 // survives the argument temp's release at the
-                // enclosing flush.
+                // enclosing flush. Construction (v3.7) is the
+                // same shape: constructors allocate a fresh
+                // node, json_set/json_push allocate a shallow
+                // copy retaining every child they store
+                // (copied children and the new value), so the
+                // result survives both argument temps.
                 let mut arg_slots = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
                     let e = self.eval(arg, out);
-                    let dest = if i == 0 && *op != JsonOp::Parse {
+                    let dest = if op.arg_is_counted_json(i) {
                         Kind::Container
                     } else {
                         Kind::Scalar

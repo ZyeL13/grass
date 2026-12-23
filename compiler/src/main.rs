@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.6.0";
+const VERSION: &str = "3.7.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.6.0, maps + JSON + HTTP + usable pack + error ergonomics + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.7.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -6118,6 +6118,404 @@ fn main() {
         let (stdout, code) =
             compile_and_run_capped_mode("error-ergonomics-leak", src, 32768, Some(CapMode::Rss));
         assert_eq!((stdout.as_str(), code), ("240000\n", 0));
+    }
+
+    #[test]
+    fn json_constructors_run() {
+        // CP2 (v3.7): json_obj/json_arr/json_null and
+        // json_from_string/int/bool build leaf/empty values;
+        // json_set/json_push are functional: each returns a
+        // shallow copy, so aliases of the original never see
+        // the change and no cycle can form (setting a value
+        // into itself copies the old value in as a child).
+        let (stdout, code) = compile_and_run(
+            "json-constructors",
+            r#"fn wrap(v) => json_push(json_arr(), v)
+fn main() {
+    print(json_obj())
+    print(json_arr())
+    print(json_null())
+    print(json_from_string("a\"b\nc"))
+    print(json_from_int(-5))
+    print(json_from_bool(true))
+    print(json_from_bool(false))
+    print(json_kind(json_obj()))
+    print(json_kind(json_arr()))
+    print(json_kind(json_null()))
+    o := json_set(json_obj(), "name", json_from_string("zyel"))
+    o = json_set(o, "age", json_from_int(30))
+    o = json_set(o, "tags", json_push(json_push(json_arr(), json_from_string("grass")), json_null()))
+    print(o)
+    a := json_set(json_obj(), "x", json_from_int(1))
+    b := a
+    c := json_set(b, "x", json_from_int(2))
+    c = json_set(c, "y", json_from_int(3))
+    print(a)
+    print(b)
+    print(c)
+    arr := json_push(json_arr(), json_from_int(1))
+    alias := arr
+    arr2 := json_push(alias, json_from_int(2))
+    print(arr)
+    print(alias)
+    print(arr2)
+    nested := json_set(json_obj(), "inner", json_set(json_obj(), "n", json_from_int(1)))
+    nested2 := json_set(nested, "inner", json_set(json_get(nested, "inner"), "n", json_from_int(2)))
+    print(nested)
+    print(nested2)
+    s := json_set(json_obj(), "v", json_from_int(7))
+    s2 := json_set(s, "self", s)
+    print(s)
+    print(s2)
+    child := json_push(json_arr(), json_from_int(9))
+    parent := json_set(json_obj(), "child", child)
+    child = json_arr()
+    print(parent)
+    got := json_get(parent, "child")
+    parent = json_obj()
+    print(got)
+    print(wrap(json_from_int(3)))
+    box := [o, json_arr()]
+    print(box)
+    print(is_error(json_set(json_obj(), "error", json_from_string("boom"))))
+    state := json_set(json_set(json_obj(), "checked_ms", json_from_int(123)), "response", json_parse("{\"status\": 200}"))
+    print(state)
+    print(json_set(json_obj(), "", json_from_int(1)))
+    print(json_set(json_obj(), "a\"b", json_from_bool(true)))
+    big := json_obj()
+    i := 0
+    while i < 20 {
+        big = json_set(big, concat("k", to_string(i)), json_from_int(i))
+        i = i + 1
+    }
+    print(json_len(big))
+    print(json_as_int(json_get(big, "k19")))
+    big2 := json_set(big, "k0", json_from_int(99))
+    print(json_as_int(json_get(big, "k0")))
+    print(json_as_int(json_get(big2, "k0")))
+    print(json_len(big2))
+}
+"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "{}\n[]\nnull\n\"a\\\"b\\nc\"\n-5\ntrue\nfalse\nobject\narray\nnull\n\
+             {\"name\":\"zyel\",\"age\":30,\"tags\":[\"grass\",null]}\n\
+             {\"x\":1}\n{\"x\":1}\n{\"x\":2,\"y\":3}\n[1]\n[1]\n[1,2]\n\
+             {\"inner\":{\"n\":1}}\n{\"inner\":{\"n\":2}}\n\
+             {\"v\":7}\n{\"v\":7,\"self\":{\"v\":7}}\n\
+             {\"child\":[9]}\n[9]\n[3]\n\
+             [{\"name\":\"zyel\",\"age\":30,\"tags\":[\"grass\",null]}, []]\n\
+             true\n{\"checked_ms\":123,\"response\":{\"status\":200}}\n\
+             {\"\":1}\n{\"a\\\"b\":true}\n20\n19\n0\n99\n20\n"
+        );
+    }
+
+    #[test]
+    fn json_construction_runtime_errors_are_clean() {
+        // CP2: wrong-kind json_set/json_push bases are clean
+        // fatals naming the op and the found kind, earlier
+        // stdout kept. Depth is edges to the deepest leaf
+        // (leaf/empty = 0), capped at 128 like json_parse:
+        // exactly 128 wrappers succeed, 129 is a clean fatal,
+        // and replacing a deep child recomputes the depth
+        // exactly (the shallow result can be wrapped again).
+        for (name, src, want) in [
+            (
+                "json-set-array",
+                "fn main() { print(\"before\") print(json_set(json_arr(), \"k\", json_null())) }\n",
+                "grass: json_set needs an object (found array)\n",
+            ),
+            (
+                "json-set-int",
+                "fn main() { print(json_set(json_from_int(1), \"k\", json_null())) }\n",
+                "grass: json_set needs an object (found int)\n",
+            ),
+            (
+                "json-push-object",
+                "fn main() { print(\"before\") print(json_push(json_obj(), json_null())) }\n",
+                "grass: json_push needs an array (found object)\n",
+            ),
+            (
+                "json-push-string",
+                "fn main() { print(json_push(json_from_string(\"x\"), json_null())) }\n",
+                "grass: json_push needs an array (found string)\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(stderr, want, "{name}");
+            assert!(
+                stdout.is_empty() || stdout == "before\n",
+                "{name} stdout: {stdout:?}"
+            );
+        }
+        let (stdout, code) = compile_and_run(
+            "json-construct-depth-exact",
+            r#"fn main() {
+    v := json_from_int(1)
+    i := 0
+    while i < 128 {
+        v = json_push(json_arr(), v)
+        i = i + 1
+    }
+    print(len(json_stringify(v)))
+    o := json_from_int(1)
+    i = 0
+    while i < 128 {
+        o = json_set(json_obj(), "a", o)
+        i = i + 1
+    }
+    print(len(json_stringify(o)))
+    shallow := json_set(o, "a", json_from_int(2))
+    print(shallow)
+    i = 0
+    while i < 127 {
+        shallow = json_push(json_arr(), shallow)
+        i = i + 1
+    }
+    print(len(json_stringify(shallow)))
+}
+"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "257\n769\n{\"a\":2}\n261\n");
+        for (name, src, want) in [
+            (
+                "json-push-depth-over",
+                r#"fn main() {
+    v := json_from_int(1)
+    i := 0
+    while i < 129 {
+        v = json_push(json_arr(), v)
+        i = i + 1
+    }
+    print(v)
+}
+"#,
+                "grass: json_push result too deep (limit 128)\n",
+            ),
+            (
+                "json-set-depth-over",
+                r#"fn main() {
+    v := json_from_int(1)
+    i := 0
+    while i < 129 {
+        v = json_set(json_obj(), "a", v)
+        i = i + 1
+    }
+    print(v)
+}
+"#,
+                "grass: json_set result too deep (limit 128)\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                ("", want, 1),
+                "{name}"
+            );
+        }
+        // A parsed value at the parse depth limit (128 arrays
+        // around a leaf) cannot be wrapped once more, but a
+        // leaf can still be pushed onto it (depth unchanged).
+        let deep = "[".repeat(128) + "1" + &"]".repeat(128);
+        let src = format!(
+            "fn main() {{ v := json_parse(\"{deep}\") print(json_len(json_push(v, json_null()))) }}\n"
+        );
+        let (stdout, code) = compile_and_run("json-push-parsed-deep", &src);
+        assert_eq!((stdout.as_str(), code), ("2\n", 0));
+        let src = format!("fn main() {{ print(json_push(json_arr(), json_parse(\"{deep}\"))) }}\n");
+        let (stdout, stderr, code) = compile_and_run_capture("json-wrap-parsed-deep", &src);
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", "grass: json_push result too deep (limit 128)\n", 1)
+        );
+    }
+
+    #[test]
+    fn json_construction_string_caps() {
+        // CP2: a constructed string leaf and a json_set key
+        // are capped at 16 MiB like other string results:
+        // exactly the cap succeeds; over it is a clean fatal
+        // naming the op. The over-cap string is json_stringify
+        // of an exact-cap leaf (the quotes push it past the
+        // cap), since the string builtins themselves cap at
+        // 16 MiB. The big string is built by doubling.
+        let build = r#"    s := "a"
+    i := 0
+    while i < 24 {
+        s = concat(s, s)
+        i = i + 1
+    }
+"#;
+        let src = format!(
+            "fn main() {{\n{build}    print(len(json_as_string(json_from_string(s))))\n    k := json_set(json_obj(), s, json_null())\n    print(json_len(k))\n    print(json_has(k, s))\n}}\n"
+        );
+        let (stdout, code) = compile_and_run("json-construct-cap-exact", &src);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "16777216\n1\ntrue\n");
+        for (name, tail, want) in [
+            (
+                "json-from-string-cap-over",
+                "    print(json_from_string(json_stringify(json_from_string(s))))\n",
+                "grass: json_from_string result too large (limit 16 MiB)\n",
+            ),
+            (
+                "json-set-key-cap-over",
+                "    print(json_set(json_obj(), json_stringify(json_from_string(s)), json_null()))\n",
+                "grass: json_set key too large (limit 16 MiB)\n",
+            ),
+        ] {
+            let src = format!("fn main() {{\n{build}    print(\"before\")\n{tail}}}\n");
+            let (stdout, stderr, code) = compile_and_run_capture(name, &src);
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                ("before\n", want, 1),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_construction_type_errors_name_the_fix() {
+        // CP2: each argument's type error names that argument
+        // and the fix (wrap scalars with json_from_*); wrong
+        // counts use the same parser diagnostics as the
+        // existing JSON builtins; the names are keywords.
+        for (name, src, needle) in [
+            (
+                "c-obj-arg",
+                "fn main() { print(json_obj(1)) }\n",
+                "expected ')' after the arguments in json_obj(...)",
+            ),
+            (
+                "c-arr-arg",
+                "fn main() { print(json_arr(1)) }\n",
+                "expected ')' after the arguments in json_arr(...)",
+            ),
+            (
+                "c-null-arg",
+                "fn main() { print(json_null(1)) }\n",
+                "expected ')' after the arguments in json_null(...)",
+            ),
+            (
+                "c-from-string-type",
+                "fn main() { print(json_from_string(1)) }\n",
+                "json_from_string(...) argument must be a string (found a number",
+            ),
+            (
+                "c-from-int-type",
+                "fn main() { print(json_from_int(\"x\")) }\n",
+                "json_from_int(...) argument must be a number (found a string",
+            ),
+            (
+                "c-from-bool-type",
+                "fn main() { print(json_from_bool(1)) }\n",
+                "json_from_bool(...) argument must be a bool (found a number",
+            ),
+            (
+                "c-from-string-none",
+                "fn main() { print(json_from_string()) }\n",
+                "expected a value but found ')'",
+            ),
+            (
+                "c-set-first",
+                "fn main() { print(json_set(1, \"k\", json_null())) }\n",
+                "json_set(...) first argument (object) must be a JSON value (found a number",
+            ),
+            (
+                "c-set-second",
+                "fn main() { print(json_set(json_obj(), 1, json_null())) }\n",
+                "json_set(...) second argument (key) must be a string (found a number",
+            ),
+            (
+                "c-set-third",
+                "fn main() { print(json_set(json_obj(), \"k\", 1)) }\n",
+                "json_set(...) third argument (value) must be a JSON value (found a number; wrap",
+            ),
+            (
+                "c-set-two",
+                "fn main() { print(json_set(json_obj(), \"k\")) }\n",
+                "expected ',' between the arguments in json_set(...)",
+            ),
+            (
+                "c-set-four",
+                "fn main() { print(json_set(json_obj(), \"k\", json_null(), json_null())) }\n",
+                "expected ')' after the argument in json_set(...)",
+            ),
+            (
+                "c-push-first",
+                "fn main() { print(json_push(1, json_null())) }\n",
+                "json_push(...) first argument (array) must be a JSON value (found a number",
+            ),
+            (
+                "c-push-second",
+                "fn main() { print(json_push(json_arr(), \"x\")) }\n",
+                "json_push(...) second argument (value) must be a JSON value (found a string; wrap",
+            ),
+            (
+                "c-push-one",
+                "fn main() { print(json_push(json_arr())) }\n",
+                "expected ',' between the two arguments in json_push(...)",
+            ),
+            (
+                "c-push-pin",
+                "fn f(v) => json_push(v, json_null())\nfn main() { print(f(1)) }\n",
+                "expects a JSON value",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
+        for (name, src) in [
+            (
+                "c-obj-shadow",
+                "fn main() { json_obj := 1 print(json_obj) }\n",
+            ),
+            (
+                "c-set-shadow",
+                "fn main() { json_set := 1 print(json_set) }\n",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(!diags.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn json_construction_rc_loop_does_not_leak() {
+        // CP2 RC, both json_set branches (new key and replace
+        // existing) plus json_push and every constructor,
+        // looped under an RSS cap. A missing retain on a
+        // copied child or the stored value double-frees; an
+        // extra retain leaks. The alias kept across a
+        // reassignment must stay valid.
+        let src = r#"fn main() {
+    i := 0
+    s := 0
+    while i < 20000 {
+        o := json_set(json_obj(), "a", json_from_int(i))
+        o2 := json_set(o, "a", json_from_string("x"))
+        o3 := json_set(o2, "b", json_push(json_push(json_arr(), json_null()), json_from_bool(true)))
+        a := json_push(json_arr(), o3)
+        a2 := json_push(a, json_from_int(1))
+        keep := o3
+        o3 = json_obj()
+        s = s + json_len(keep) + json_len(a2) + len(json_as_string(json_get(o2, "a"))) + json_len(o)
+        i = i + 1
+    }
+    print(s)
+}
+"#;
+        let (stdout, code) =
+            compile_and_run_capped_mode("json-construct-leak", src, 32768, Some(CapMode::Rss));
+        assert_eq!((stdout.as_str(), code), ("120000\n", 0));
     }
 
     #[test]

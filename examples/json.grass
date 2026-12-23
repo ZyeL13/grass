@@ -1,6 +1,9 @@
 # JSON values (v2.2): one dynamic type from json_parse,
 # consumed through the json_* accessors. Numbers are
 # 64-bit integers only; print(json) is the stringify form.
+# Construction (v3.7): json_obj/json_arr/json_null and
+# json_from_* build values; json_set/json_push return a
+# shallow copy, so aliases of the original never change.
 fn main() {
     v := json_parse("{\"name\": \"zyel\", \"age\": 30, \"tags\": [\"grass\", true, null]}")
     print(json_kind(v))
@@ -11,4 +14,13 @@ fn main() {
     print(json_has(v, "age"))
     print(json_stringify(v))
     print(v)
+    o := json_set(json_obj(), "name", json_from_string("zyel"))
+    o = json_set(o, "age", json_from_int(30))
+    o = json_set(o, "tags", json_push(json_push(json_arr(), json_from_string("grass")), json_null()))
+    print(o)
+    alias := o
+    o = json_set(o, "age", json_from_int(31))
+    print(alias)
+    print(o)
+    print(json_from_bool(true))
 }

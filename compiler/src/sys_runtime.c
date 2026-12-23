@@ -86,7 +86,11 @@ typedef int64_t word;
 #define KIND_BOOL 1
 #define KIND_INT 2
 #define KIND_STRING 3
-#define SHAPE_BRANCH 4
+/* Branch shape encodes depth (v3.7): 4 + 2 * depth,
+ * depth = edges to the deepest leaf (see
+ * json_runtime.c). Result trees here are shallow;
+ * each construction site states its exact depth. */
+#define SHAPE_BRANCH_DEPTH(d) (4 + 2 * (d))
 #define SHAPE_LEAF 5
 
 #define READ_CAP (4u * 1024u * 1024u)
@@ -197,7 +201,7 @@ static word *result_error(const char *message) {
     word *node = xmalloc((5 + 2) * sizeof(word));
     node[0] = 1;
     node[1] = 1; /* one entry */
-    node[2] = SHAPE_BRANCH;
+    node[2] = SHAPE_BRANCH_DEPTH(1);
     node[3] = 5; /* object */
     node[4] = 0; /* no hash index (small object) */
     node[5] = (word)(intptr_t)xstrdup("error");
@@ -216,7 +220,7 @@ static word *result_ok(const char *second_key, word *second_leaf) {
     word *node = xmalloc((5 + 2 * (size_t)entries) * sizeof(word));
     node[0] = 1;
     node[1] = entries;
-    node[2] = SHAPE_BRANCH;
+    node[2] = SHAPE_BRANCH_DEPTH(1);
     node[3] = 5; /* object */
     node[4] = 0;
     node[5] = (word)(intptr_t)xstrdup("ok");
@@ -717,7 +721,7 @@ word *grass_list_dir(const char *path) {
     word *entries = xmalloc((5 + count) * sizeof(word));
     entries[0] = 1;
     entries[1] = (word)count;
-    entries[2] = SHAPE_BRANCH;
+    entries[2] = SHAPE_BRANCH_DEPTH(count > 0 ? 1 : 0);
     entries[3] = 4; /* array */
     entries[4] = 0;
     for (size_t i = 0; i < count; i++)
@@ -731,7 +735,7 @@ word *grass_list_dir(const char *path) {
     word *node = xmalloc((5 + 4) * sizeof(word));
     node[0] = 1;
     node[1] = 2;
-    node[2] = SHAPE_BRANCH;
+    node[2] = SHAPE_BRANCH_DEPTH(count > 0 ? 2 : 1);
     node[3] = 5; /* object */
     node[4] = 0;
     node[5] = (word)(intptr_t)xstrdup("ok");

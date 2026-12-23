@@ -74,8 +74,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 67,
-                   "leak": 41}
+EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 68,
+                   "leak": 43}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -818,6 +818,26 @@ LEAK_BODIES = [
      'r := json_parse("{\\"outer\\": {'
      + ",".join(f'\\"k{i}\\": {i}' for i in range(20))
      + '}, \\"n\\": 1}")\n s = s + json_len(json_get(r, "outer"))\n',
+     LEAK_DEEP_ITERS),
+    # JSON construction (v3.7, CP2): both json_set branches
+    # (new key, replace existing) and json_push must retain
+    # copied children and the stored value exactly once; a
+    # missing retain double-frees, an extra one leaks. The
+    # big shape copies a >=16-key object, so the copy's
+    # rebuilt hash index must also free exactly once.
+    ("leak_json_construct", "",
+     'r := json_set(json_set(json_obj(), "a", json_from_int(1)),'
+     ' "a", json_from_string("x"))\n'
+     ' m := json_push(json_push(json_arr(), r), json_null())\n'
+     ' s = s + json_len(r) + json_len(m)'
+     ' + len(json_as_string(json_get(r, "a")))\n'),
+    ("leak_json_construct_big", "",
+     'r := json_set(json_parse("{'
+     + ",".join(f'\\"k{i}\\"' + f': {i}' for i in range(20))
+     + '}"), "k0", json_from_int(99))\n'
+     ' m := json_set(r, "new", json_push(json_arr(),'
+     ' json_from_string("x")))\n'
+     ' s = s + json_len(m) + json_as_int(json_get(m, "k0"))\n',
      LEAK_DEEP_ITERS),
 ]
 

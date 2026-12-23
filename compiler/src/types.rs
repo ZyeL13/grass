@@ -1767,6 +1767,12 @@ impl<'a> Checker<'a> {
                     JsonOp::WithContext | JsonOp::ExpectOk => {
                         (&[Ty::Json, Ty::Str], Ty::Json)
                     }
+                    JsonOp::Obj | JsonOp::Arr | JsonOp::Null => (&[], Ty::Json),
+                    JsonOp::FromString => (&[Ty::Str], Ty::Json),
+                    JsonOp::FromInt => (&[Ty::Int], Ty::Json),
+                    JsonOp::FromBool => (&[Ty::Bool], Ty::Json),
+                    JsonOp::Push => (&[Ty::Json, Ty::Json], Ty::Json),
+                    JsonOp::Set => (&[Ty::Json, Ty::Str, Ty::Json], Ty::Json),
                 };
                 let mut hir_args = Vec::new();
                 for (i, (arg, want)) in args.iter().zip(expected.iter()).enumerate() {
@@ -1785,6 +1791,41 @@ impl<'a> Checker<'a> {
                         (JsonOp::WithContext | JsonOp::ExpectOk, _) => format!(
                             "{}(...) second argument (context) must be a string (found {})",
                             op.name(),
+                            ad
+                        ),
+                        // CP2 construction: name the argument
+                        // and the fix (wrap scalars with
+                        // json_from_* / json_null).
+                        (JsonOp::Set, 0) => format!(
+                            "json_set(...) first argument (object) must be a JSON value (found {}; build one with json_obj() or json_parse(...))",
+                            ad
+                        ),
+                        (JsonOp::Set, 1) => format!(
+                            "json_set(...) second argument (key) must be a string (found {})",
+                            ad
+                        ),
+                        (JsonOp::Set, _) => format!(
+                            "json_set(...) third argument (value) must be a JSON value (found {}; wrap a string/number/bool with json_from_string(...)/json_from_int(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
+                            ad
+                        ),
+                        (JsonOp::Push, 0) => format!(
+                            "json_push(...) first argument (array) must be a JSON value (found {}; build one with json_arr() or json_parse(...))",
+                            ad
+                        ),
+                        (JsonOp::Push, _) => format!(
+                            "json_push(...) second argument (value) must be a JSON value (found {}; wrap a string/number/bool with json_from_string(...)/json_from_int(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
+                            ad
+                        ),
+                        (JsonOp::FromString, _) => format!(
+                            "json_from_string(...) argument must be a string (found {}; use json_from_int(...)/json_from_bool(...)/json_null() for other JSON kinds)",
+                            ad
+                        ),
+                        (JsonOp::FromInt, _) => format!(
+                            "json_from_int(...) argument must be a number (found {}; use json_from_string(...)/json_from_bool(...)/json_null() for other JSON kinds)",
+                            ad
+                        ),
+                        (JsonOp::FromBool, _) => format!(
+                            "json_from_bool(...) argument must be a bool (found {}; use json_from_string(...)/json_from_int(...)/json_null() for other JSON kinds)",
                             ad
                         ),
                         _ => format!("{}(...) needs {} (found {})", op.name(), wd, ad),

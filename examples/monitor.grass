@@ -87,9 +87,12 @@ fn run() {
     status := json_as_int(json_get(r, "status"))
     body := json_as_string(json_get(r, "body"))
     # State is the response JSON plus when it was checked.
-    # There is no JSON constructor yet, so the timestamp is
-    # spliced in as text; url/body stay inside the stringify
-    # output, correctly escaped by the runtime.
+    # Constructors exist since v3.7, but building the state
+    # with json_set would stringify compactly and change
+    # this file's established spaced format, so the
+    # timestamp is still spliced in as text to keep the
+    # state bytes identical; url/body stay inside the
+    # stringify output, correctly escaped by the runtime.
     state := concat("{\"checked_ms\": ", to_string(now_ms()))
     state = concat(state, ", \"response\": ")
     state = concat(state, json_stringify(r))

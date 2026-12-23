@@ -1795,6 +1795,26 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 "grass_expect_ok",
                 vec![pointer_ty, pointer_ty],
             ),
+            (JsonOp::Obj, "grass_json_obj", vec![]),
+            (JsonOp::Arr, "grass_json_arr", vec![]),
+            (JsonOp::Null, "grass_json_null", vec![]),
+            (
+                JsonOp::FromString,
+                "grass_json_from_string",
+                vec![pointer_ty],
+            ),
+            (JsonOp::FromInt, "grass_json_from_int", vec![types::I64]),
+            (JsonOp::FromBool, "grass_json_from_bool", vec![types::I64]),
+            (
+                JsonOp::Set,
+                "grass_json_set",
+                vec![pointer_ty, pointer_ty, pointer_ty],
+            ),
+            (
+                JsonOp::Push,
+                "grass_json_push",
+                vec![pointer_ty, pointer_ty],
+            ),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);
@@ -2280,9 +2300,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.seal_block(free_block);
             let shape = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 16);
             let len = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 8);
-            // JSON node (shape 4 branch / 5 leaf, v2.2): dispatch
-            // before the array/map kind-bit logic below, whose
-            // counted/kind reading only covers shapes 0..=3.
+            // JSON node (shape >= 4, v2.2; even = branch with
+            // depth (shape - 4) / 2, odd 5 = leaf, v3.7):
+            // dispatch before the array/map kind-bit logic
+            // below, whose counted/kind reading only covers
+            // shapes 0..=3.
             let is_json = builder
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shape, 4);
@@ -2358,7 +2380,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().jump(done, &[]);
             builder.switch_to_block(jbranch_check);
             builder.seal_block(jbranch_check);
-            let is_branch = builder.ins().icmp_imm_s(IntCC::Equal, shape, 4);
+            let shape_parity = builder.ins().band_imm_s(shape, 1);
+            let is_branch = builder.ins().icmp_imm_s(IntCC::Equal, shape_parity, 0);
             let jloop_header = builder.create_block();
             builder.append_block_param(jloop_header, types::I64);
             let jfree_block = builder.create_block();
@@ -2420,7 +2443,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             // and their payload is a plain value.
             let jpayload = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 32);
             let jzero = builder.ins().iconst(types::I64, 0);
-            let j_is_branch = builder.ins().icmp_imm_s(IntCC::Equal, shape, 4);
+            let j_shape_parity = builder.ins().band_imm_s(shape, 1);
+            let j_is_branch = builder.ins().icmp_imm_s(IntCC::Equal, j_shape_parity, 0);
             let jto_free = builder.ins().select(j_is_branch, jpayload, jzero);
             builder.ins().call(free_ref, &[jto_free]);
             builder.ins().call(free_ref, &[ptr]);

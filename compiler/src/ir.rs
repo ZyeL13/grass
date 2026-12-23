@@ -119,7 +119,8 @@ pub enum IrExpr {
     },
     /// A JSON builtin call (v2.2) on materialised argument slots.
     /// `ty` is the result type; a Json result is an owned (+1)
-    /// reference (parse allocates it, get/at retain the child).
+    /// reference (parse/constructors allocate it, get/at retain
+    /// the child, json_set/json_push copy retaining children).
     JsonCall {
         op: JsonOp,
         args: Vec<usize>,

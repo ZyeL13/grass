@@ -3552,3 +3552,178 @@ fmt --check, grass fmt --check on examples, gcc -Wall
 -Wextra on sys/json/http runtimes clean. Phone v3.6.0 NOT
 VERIFIED: expect banner v3.6.0, Rust 262, Go 25, harness
 582/582 rss.
+
+## 62. v3.7.0 — CP2 JSON construction
+
+CP2, the second usability slice after the CP0 freeze
+(§59) and CP1 error ergonomics (§61): building JSON
+values in-program instead of splicing text. Until now a
+JSON value could only come from json_parse or a host
+builtin, so examples/monitor.grass assembled its state
+file by concatenating a timestamp around
+json_stringify(response) — correct only because the
+runtime escaped the spliced part. The smallest coherent
+design is eight keyword builtins in the existing JsonOp
+pattern, no new syntax and no new type:
+
+- `json_obj()` / `json_arr()` / `json_null()` — the empty
+  object/array and null.
+- `json_from_string(s)` / `json_from_int(n)` /
+  `json_from_bool(b)` — leaves, the explicit inverse of
+  json_as_string/json_as_int/json_as_bool. (json_null,
+  not json_from_null: there is no Grass null value to
+  convert from. json_string/json_int were rejected as
+  names — they read as accessors, and the from_/as_ pair
+  states the direction.)
+- `json_set(obj, key, val)` / `json_push(arr, val)` —
+  build up an object/array. Setting an existing key
+  replaces its value and keeps its position (the
+  duplicate-key rule of json_parse and map literals); a
+  new key appends.
+
+**Design choice: functional shallow copy, no in-place
+mutation.** json_set/json_push return a new node copying
+the base's child pointers and retaining every child they
+store (copied children and the new value); the base and
+every alias of it are unchanged, and the caller reassigns
+to keep the result (`o = json_set(o, ...)`), exactly
+like Grass push(a, v). This is the safer semantics here
+for three reasons. First, aliasing of JSON values is
+pervasive and invisible: json_get/json_at hand out
+retained children, values sit in arrays/maps and cross
+function boundaries, so an in-place write would surface
+through names the writer cannot see — the opposite of
+the stated sharing semantics for arrays/maps, where the
+write sites (index-assign, del) are at least syntactically
+mutation. Second, in-place mutation admits cycles
+(`json_set(a, "self", a)` mutating a), which exact RC
+cannot reclaim and stringify/release cannot terminate
+on; preventing them needs a reachability check per store
+(exponential on a shared DAG without a visited set).
+Under copy semantics the same program stores the old a
+as a child of the copy — a DAG, acyclic by construction,
+refcounts still reach zero. Third, depth stays bounded
+by construction (below) instead of growing through
+alias writes nobody checks. The cost is stated: each
+copy is O(children), building by repeated
+json_push/json_set is O(n^2) in the final size (the same
+honest bound as push), and a nested update rebuilds the
+path explicitly
+(`json_set(o, "inner", json_set(json_get(o, "inner"), "n", v))`).
+Shallow rather than deep copy is safe precisely because
+no operation mutates a node: shared children cannot
+change under either parent.
+
+Bounds, consistent with the existing JSON limits: the
+result depth — edges to the deepest leaf, leaf/empty
+branch = 0 — is capped at 128, the same limit json_parse
+enforces (128 wrappers around a leaf succeed, the 129th
+is a clean fatal `grass: json_push result too deep
+(limit 128)`, likewise json_set), so a constructed value
+stringifies and releases within the same stack bound as
+a parsed one. A constructed string leaf and a json_set
+key are capped at 16 MiB like other string results
+(exactly the cap succeeds; over it,
+`grass: json_from_string result too large (limit 16 MiB)`
+/ `grass: json_set key too large (limit 16 MiB)`).
+Wrong-kind bases are the same clean fatal convention as
+json_get/json_at/json_len (`grass: json_set needs an
+object (found array)`, stdout flushed first, exit 1) —
+construction failure is a programmer error, not a host
+failure, so it is not an error value. There is
+deliberately no element/entry count cap: json_parse,
+array push and map insert have none, and allocation
+failure is already the clean OOM fatal. Type errors name
+the argument and the fix per argument (the value
+arguments say to wrap scalars with json_from_*/json_null;
+the base arguments say to build one with
+json_obj()/json_arr() or json_parse(...)); wrong counts
+use the established parser diagnostics (zero-argument
+constructors follow args()/read_stdin wording).
+
+Implementation follows the JsonOp pattern end to end
+(lexer keywords, AST/parser fixed arity 0–3, typechecker
+fixed signatures, RC/IR JsonCall, codegen symbols into
+json_runtime.c). RC: every JSON result is one owned
+reference — constructors allocate a fresh node, the copy
+retains what it stores, so a stored value and a copied
+child both survive their variables being reassigned
+(tested), and the argument temps' releases cannot
+double-free the result. A copied object at/above the
+16-entry threshold rebuilds its hash index over its own
+key copies, so json_get/json_has stay ~linear on
+constructed objects and the index frees with the node.
+Depth is encoded in the node's shape word (branch shape
+= 4 + 2*depth, leaf 5; the release helper now dispatches
+branch on shape parity, and the counted/tag reading —
+shape >= 4, tag sign — is unchanged): the parser
+computes it bottom-up, sys/http result trees state their
+exact shallow depths at their construction sites, and
+json_set/json_push recompute the result depth from child
+headers only. That makes the cap check O(children)
+instead of a tree walk (a naive depth scan is exponential
+on a shared DAG built by repeated self-store), and exact
+under replacement: replacing a deep child with a leaf
+shrinks the recorded depth, so the shallow result can be
+wrapped again (tested). The harness oracle models all
+eight builtins with the same copy semantics and caps;
+corpus +1 deterministic program (json_construct) and
+leak +2 shapes (both json_set branches + json_push; a
+>=16-key copy rebuilding its index), corpus 67 -> 68,
+leak 41 -> 43, harness 582 -> 585.
+
+Alternatives rejected, and why:
+
+- **In-place mutation** (`json_set` mutates and returns
+  the same object, like map index-assign/del). Rejected
+  above: invisible alias writes, self-store cycles RC
+  cannot reclaim, unbounded depth through aliases. The
+  map precedent does not carry: map writes are syntactic
+  mutation on a value whose aliases the program made,
+  while JSON children escape through accessors.
+- **Deep copy on json_set/json_push.** Functional like
+  the chosen design but O(tree) per call and destroys
+  sharing for no safety gain: with no mutation API, a
+  shared child cannot change, so the deep copy buys
+  nothing and makes nested rebuilds quadratic in depth
+  as well as size.
+- **A mutable builder handle type** (build, then freeze
+  to JSON). A new type, a second JSON representation to
+  convert between, and a freeze step every call site must
+  remember — for a slice whose job is constructing the
+  values the language already has.
+- **JSON literal syntax** (bare `{...}`/`[...]` as JSON).
+  Those literals already mean homogeneous maps and
+  arrays; overloading them by context would make the
+  same text two types and break the v3.0 stability
+  promise. Constructors keep extraction and construction
+  equally explicit.
+- **Error values for wrong-kind/over-cap construction.**
+  Host failures are values because a script can retry
+  them; json_set on an array is a bug in the script, and
+  the existing wrong-kind accessors already fatal
+  cleanly. Two conventions for the same class of mistake
+  would be worse than either.
+
+examples/monitor.grass deliberately keeps splicing its
+state text: building it with json_set would stringify
+compactly (`{"checked_ms":123,...}`) and change the
+state file's established spaced format, so the output
+would not be byte-identical; the comment there now says
+so instead of claiming no constructor exists.
+examples/json.grass shows construction and the alias
+rule.
+
+Fail-at-base by execution: the five new Rust tests added
+on ba2cb42 (tests only, no implementation) failed 5/5
+with unknown-function diagnostics (`function 'json_push'
+is not defined`, likewise json_set/json_obj/
+json_from_string) before any implementation landed.
+
+Counts: 292 tests (267 Rust + 25 Go), harness 585/585 VA
+and forced RSS (GRASS_LEAK_CAP_MODE=rss), leak-allowed 0;
+clippy --all-targets -D warnings, go vet/gofmt, cargo
+fmt --check, grass fmt --check on examples, gcc -Wall
+-Wextra on sys/json/http runtimes clean. Phone v3.7.0 NOT
+VERIFIED: expect banner v3.7.0, Rust 267, Go 25, harness
+585/585 rss.

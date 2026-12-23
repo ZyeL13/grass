@@ -124,6 +124,19 @@ pub enum TokenKind {
     ErrorMessage,
     WithContext,
     ExpectOk,
+    /// JSON construction builtins (v3.7, CP2): json_obj(),
+    /// json_arr(), json_null(), json_from_string(s),
+    /// json_from_int(n), json_from_bool(b), and the
+    /// functional json_set(obj, key, val) /
+    /// json_push(arr, val) (each returns a shallow copy).
+    JsonObj,
+    JsonArr,
+    JsonNull,
+    JsonFromString,
+    JsonFromInt,
+    JsonFromBool,
+    JsonSet,
+    JsonPush,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -538,6 +551,14 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "error_message" => TokenKind::ErrorMessage,
                     "with_context" => TokenKind::WithContext,
                     "expect_ok" => TokenKind::ExpectOk,
+                    "json_obj" => TokenKind::JsonObj,
+                    "json_arr" => TokenKind::JsonArr,
+                    "json_null" => TokenKind::JsonNull,
+                    "json_from_string" => TokenKind::JsonFromString,
+                    "json_from_int" => TokenKind::JsonFromInt,
+                    "json_from_bool" => TokenKind::JsonFromBool,
+                    "json_set" => TokenKind::JsonSet,
+                    "json_push" => TokenKind::JsonPush,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

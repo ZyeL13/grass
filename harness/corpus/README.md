@@ -94,3 +94,11 @@ is_error/error_message/with_context over error values
 passthrough), expect_ok on its success path only; the
 expect_ok fatal path and the with_context 16 MiB cap are
 covered by Rust tests instead, not the harness bound.
+
+JSON-construction shape (v3.7.0, `json_construct.grass`):
+json_obj/json_arr/json_null/json_from_* constructors and
+functional json_set/json_push (shallow copy, alias
+unchanged, existing-key position kept, nested rebuild,
+self-store as DAG, >=16-key object); the depth-128 and
+16 MiB caps and wrong-kind fatals are covered by Rust
+tests instead, not the harness bound.

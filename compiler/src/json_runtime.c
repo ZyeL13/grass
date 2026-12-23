@@ -1,4 +1,5 @@
-/* Grass JSON runtime (v2.2): parser, stringifier, accessors.
+/* Grass JSON runtime (v2.2; construction v3.7): parser,
+ * stringifier, accessors, constructors.
  *
  * Linked into a Grass program only when it uses a json_* builtin
  * (codegen writes this file next to the object and the system cc
@@ -7,7 +8,12 @@
  *
  *   word 0: refcount
  *   word 1: length (child/entry count; string byte length)
- *   word 2: shape (5 = leaf, 4 = branch)
+ *   word 2: shape (5 = leaf; branch = 4 + 2 * depth, where
+ *           depth is edges to the deepest leaf, empty
+ *           branch/leaf = 0, capped at 128 — v3.7 encodes
+ *           the depth here so json_set/json_push check the
+ *           cap in O(1) from child headers, never by walking
+ *           a shared subtree)
  *   word 3: kind (0 null, 1 bool, 2 int, 3 string, 4 array,
  *           5 object)
  *   word 4: payload (int/bool value, owned string copy, or for
@@ -32,9 +38,12 @@
  * result is an owned reference that survives the parent. The
  * v3.6 error-ergonomics builtins (is_error/error_message/
  * with_context/expect_ok) follow the same rule; see their
- * section at the end of this file. There
- * is no mutation API, so trees are acyclic and refcounts always
- * reach zero. Strings returned to Grass (json_stringify,
+ * section at the end of this file. Construction (v3.7, CP2)
+ * is functional, like Grass push: json_set/json_push return
+ * a shallow copy retaining every child they store, so the
+ * original and its aliases never change, a value set into
+ * itself becomes a child of the copy (a DAG, never a cycle),
+ * and refcounts always reach zero. Strings returned to Grass (json_stringify,
  * json_as_string) are interned in a process-lifetime table:
  * Grass strings are never freed, so returning a fresh malloc'd
  * string per call would leak per call; interning bounds the
@@ -65,9 +74,9 @@ enum {
     KIND_OBJECT = 5
 };
 
-#define SHAPE_BRANCH 4
 #define SHAPE_LEAF 5
 #define MAX_DEPTH 128
+#define JSON_STRING_CAP (16u * 1024u * 1024u)
 
 static void oom(void) {
     fflush(stdout); /* merged-pipe ordering (v3.4) */
@@ -280,16 +289,43 @@ static void free_obj_index(void *ptr) {
 }
 
 /* ---- node construction ---- */
-static word *new_node(word kind, word len, word payload, size_t child_words) {
+/* Depth of a node from its shape word (see header): leaf 0,
+ * branch (shape - 4) / 2. Every JSON source maintains it:
+ * the parser computes it bottom-up, sys/http result trees
+ * are shallow and stated at their construction sites, and
+ * json_set/json_push recompute it from child headers. */
+static word node_depth(const word *node) {
+    return node[2] == SHAPE_LEAF ? 0 : (node[2] - 4) / 2;
+}
+
+static word *new_node(word kind, word len, word payload,
+                      size_t child_words, word depth) {
     if (child_words > (SIZE_MAX / sizeof(word)) - 5) oom();
     word *node = xmalloc((5 + child_words) * sizeof(word));
     node[0] = 1; /* refcount */
     node[1] = len;
-    node[2] = (kind == KIND_ARRAY || kind == KIND_OBJECT) ? SHAPE_BRANCH
-                                                          : SHAPE_LEAF;
+    node[2] = (kind == KIND_ARRAY || kind == KIND_OBJECT)
+                  ? 4 + 2 * depth
+                  : SHAPE_LEAF;
     node[3] = kind;
     node[4] = payload;
     return node;
+}
+
+/* Depth of a branch over children already in a word array:
+ * 0 when empty, else 1 + the deepest child. `stride` is 1
+ * for array children, 2 for object [key][child] pairs (the
+ * child is the second word). O(children), reading headers
+ * only — shared subtrees are never walked. */
+static word branch_depth(const word *items, size_t count,
+                         size_t stride) {
+    word deepest = -1;
+    for (size_t i = 0; i < count; i++) {
+        word d = node_depth(
+            (const word *)(intptr_t)items[stride * i + (stride - 1)]);
+        if (d > deepest) deepest = d;
+    }
+    return deepest + 1;
 }
 
 /* Free a fresh parse tree (every node rc=1, children owned).
@@ -615,7 +651,7 @@ static word *parse_number(struct parser *p) {
     } else {
         result = (word)value;
     }
-    return new_node(KIND_INT, 0, result, 0);
+    return new_node(KIND_INT, 0, result, 0, 0);
 }
 
 struct children {
@@ -638,7 +674,7 @@ static word *parse_array(struct parser *p, int depth) {
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == ']') {
         p->pos++;
-        word *node = new_node(KIND_ARRAY, 0, 0, 0);
+        word *node = new_node(KIND_ARRAY, 0, 0, 0, 0);
         return node;
     }
     for (;;) {
@@ -662,7 +698,9 @@ static word *parse_array(struct parser *p, int depth) {
         goto fail;
     }
     {
-        word *node = new_node(KIND_ARRAY, (word)kids.count, 0, kids.count);
+        word *node = new_node(KIND_ARRAY, (word)kids.count, 0,
+                              kids.count,
+                              branch_depth(kids.items, kids.count, 1));
         memcpy(&node[5], kids.items, kids.count * sizeof(word));
         free(kids.items);
         return node;
@@ -681,7 +719,7 @@ static word *parse_object(struct parser *p, int depth) {
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == '}') {
         p->pos++;
-        return new_node(KIND_OBJECT, 0, 0, 0);
+        return new_node(KIND_OBJECT, 0, 0, 0, 0);
     }
     for (;;) {
         skip_ws(p);
@@ -756,8 +794,10 @@ static word *parse_object(struct parser *p, int depth) {
         goto fail;
     }
     {
-        word *node = new_node(KIND_OBJECT, (word)(pairs.count / 2),
-                              (word)(intptr_t)index, pairs.count);
+        word *node = new_node(
+            KIND_OBJECT, (word)(pairs.count / 2),
+            (word)(intptr_t)index, pairs.count,
+            branch_depth(pairs.items, pairs.count / 2, 2));
         memcpy(&node[5], pairs.items, pairs.count * sizeof(word));
         free(pairs.items);
         return node;
@@ -789,20 +829,20 @@ static word *parse_value(struct parser *p, int depth) {
         size_t len;
         char *text = parse_string(p, &len);
         if (!text) return NULL;
-        return new_node(KIND_STRING, (word)len, (word)(intptr_t)text, 0);
+        return new_node(KIND_STRING, (word)len, (word)(intptr_t)text, 0, 0);
     }
     if (c == 't') {
-        if (consume(p, "true")) return new_node(KIND_BOOL, 0, 1, 0);
+        if (consume(p, "true")) return new_node(KIND_BOOL, 0, 1, 0, 0);
         fail(p, "unexpected character");
         return NULL;
     }
     if (c == 'f') {
-        if (consume(p, "false")) return new_node(KIND_BOOL, 0, 0, 0);
+        if (consume(p, "false")) return new_node(KIND_BOOL, 0, 0, 0, 0);
         fail(p, "unexpected character");
         return NULL;
     }
     if (c == 'n') {
-        if (consume(p, "null")) return new_node(KIND_NULL, 0, 0, 0);
+        if (consume(p, "null")) return new_node(KIND_NULL, 0, 0, 0, 0);
         fail(p, "unexpected character");
         return NULL;
     }
@@ -998,6 +1038,148 @@ word grass_json_is_null(const word *node) {
     return node[3] == KIND_NULL ? 1 : 0;
 }
 
+/* ---- construction (v3.7, CP2) ----
+ * json_obj/json_arr/json_null/json_from_* allocate a fresh
+ * node (rc=1). json_set/json_push are functional, like
+ * Grass push(a, v): each returns a shallow copy of the base
+ * retaining every child it stores (copied children and the
+ * new value), so the base and its aliases are unchanged, a
+ * stored value survives its own variable being reassigned,
+ * and setting a value into itself stores the old value as a
+ * child of the copy — a DAG, never a cycle, so refcounts
+ * still reach zero and stringify/release terminate. There
+ * is deliberately no in-place mutation: alias-visible
+ * writes plus a self-store would create exactly the cycle
+ * RC cannot reclaim.
+ *
+ * Bounds, consistent with the existing JSON limits: the
+ * result depth (edges to the deepest leaf) is capped at
+ * MAX_DEPTH 128, the same limit json_parse enforces, so a
+ * constructed value stringifies/releases within the same
+ * stack bound as a parsed one; a constructed string leaf
+ * and a json_set key are capped at 16 MiB like other string
+ * results (exactly the cap succeeds). Over either bound is
+ * a clean fatal naming the op, stdout flushed first, exit
+ * 1 — the same convention as wrong-kind access above.
+ * There is no element/entry count cap, matching json_parse,
+ * Grass array push and map insert; the copy is O(children)
+ * per call, so building by repeated json_push/json_set is
+ * O(n^2) in the final size, stated in README like push.
+ * Allocation failure is the existing clean OOM fatal. */
+
+static void construct_fatal(const char *message) {
+    fflush(stdout); /* merged-pipe ordering (v3.4) */
+    fputs(message, stderr);
+    exit(1);
+}
+
+static char *dup_bytes(const char *text, size_t len) {
+    char *copy = xmalloc(len + 1);
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+word *grass_json_obj(void) {
+    return new_node(KIND_OBJECT, 0, 0, 0, 0);
+}
+
+word *grass_json_arr(void) {
+    return new_node(KIND_ARRAY, 0, 0, 0, 0);
+}
+
+word *grass_json_null(void) {
+    return new_node(KIND_NULL, 0, 0, 0, 0);
+}
+
+word *grass_json_from_string(const char *text) {
+    size_t len = strlen(text);
+    if (len > JSON_STRING_CAP)
+        construct_fatal(
+            "grass: json_from_string result too large (limit 16 MiB)\n");
+    return new_node(KIND_STRING, (word)len,
+                    (word)(intptr_t)dup_bytes(text, len), 0, 0);
+}
+
+word *grass_json_from_int(word value) {
+    return new_node(KIND_INT, 0, value, 0, 0);
+}
+
+word *grass_json_from_bool(word value) {
+    return new_node(KIND_BOOL, 0, value ? 1 : 0, 0, 0);
+}
+
+word *grass_json_push(word *node, word *value) {
+    if (node[3] != KIND_ARRAY) wrong_kind("json_push", "an array", node);
+    /* Result depth from child headers only: the deepest
+     * existing child is node_depth(node) - 1 (or none), the
+     * new child is value. Exact, O(1) beyond the copy. */
+    word deepest = node_depth(value);
+    if (node[1] > 0 && node_depth(node) - 1 > deepest)
+        deepest = node_depth(node) - 1;
+    if (deepest + 1 > MAX_DEPTH)
+        construct_fatal("grass: json_push result too deep (limit 128)\n");
+    word *result = new_node(KIND_ARRAY, node[1] + 1, 0,
+                            (size_t)(node[1] + 1), deepest + 1);
+    for (word i = 0; i < node[1]; i++) {
+        word *child = (word *)(intptr_t)node[5 + i];
+        child[0]++; /* the copy owns a reference */
+        result[5 + i] = (word)(intptr_t)child;
+    }
+    value[0]++; /* the copy owns a reference */
+    result[5 + node[1]] = (word)(intptr_t)value;
+    return result;
+}
+
+word *grass_json_set(word *node, const char *key, word *value) {
+    if (node[3] != KIND_OBJECT)
+        wrong_kind("json_set", "an object", node);
+    size_t key_len = strlen(key);
+    if (key_len > JSON_STRING_CAP)
+        construct_fatal("grass: json_set key too large (limit 16 MiB)\n");
+    size_t entry = obj_find(node, key);
+    word result_len = node[1] + (entry == SIZE_MAX ? 1 : 0);
+    /* Result depth exact from child headers: the deepest
+     * retained child (a replaced entry no longer counts)
+     * or the new value, whichever is deeper. O(entries),
+     * the same order as the copy below. */
+    word deepest = node_depth(value);
+    for (word i = 0; i < node[1]; i++) {
+        if ((size_t)i == entry) continue;
+        word d = node_depth((const word *)(intptr_t)node[6 + 2 * i]);
+        if (d > deepest) deepest = d;
+    }
+    if (deepest + 1 > MAX_DEPTH)
+        construct_fatal("grass: json_set result too deep (limit 128)\n");
+    word *result = new_node(KIND_OBJECT, result_len, 0,
+                            (size_t)(2 * result_len), deepest + 1);
+    for (word i = 0; i < node[1]; i++) {
+        const char *old_key = (const char *)(intptr_t)node[5 + 2 * i];
+        result[5 + 2 * i] =
+            (word)(intptr_t)dup_bytes(old_key, strlen(old_key));
+        word *child = (size_t)i == entry
+                          ? value
+                          : (word *)(intptr_t)node[6 + 2 * i];
+        child[0]++; /* the copy owns a reference */
+        result[6 + 2 * i] = (word)(intptr_t)child;
+    }
+    if (entry == SIZE_MAX) {
+        result[5 + 2 * node[1]] =
+            (word)(intptr_t)dup_bytes(key, key_len);
+        value[0]++; /* the copy owns a reference */
+        result[6 + 2 * node[1]] = (word)(intptr_t)value;
+    }
+    /* Same hash-index rule as the parser: at the threshold
+     * the copy carries an index over its own key copies, so
+     * json_get/json_has stay ~linear on constructed objects
+     * and the release helper frees it with the node. */
+    if (result_len >= OBJ_INDEX_THRESHOLD) {
+        result[4] = (word)(intptr_t)obj_index_build(
+            &result[5], (size_t)result_len);
+    }
+    return result;
+}
+
 /* ---- error ergonomics (v3.6, CP1) ----
  * An error value is an object whose "error" entry is a
  * string: {"error": "msg"}, the shape every host/network
@@ -1036,8 +1218,6 @@ const char *grass_error_message(const word *node) {
     return intern(message, len);
 }
 
-#define WITH_CONTEXT_CAP (16u * 1024u * 1024u)
-
 word *grass_with_context(word *node, const char *ctx) {
     size_t msg_len;
     const char *message = error_message_of(node, &msg_len);
@@ -1049,8 +1229,8 @@ word *grass_with_context(word *node, const char *ctx) {
     /* The constructed "ctx: msg" is capped at 16 MiB like
      * other string results; exactly the cap succeeds. The
      * checks are ordered so no addition can overflow. */
-    if (ctx_len > WITH_CONTEXT_CAP || msg_len > WITH_CONTEXT_CAP ||
-        ctx_len + 2 > WITH_CONTEXT_CAP - msg_len) {
+    if (ctx_len > JSON_STRING_CAP || msg_len > JSON_STRING_CAP ||
+        ctx_len + 2 > JSON_STRING_CAP - msg_len) {
         fflush(stdout);
         fputs("grass: with_context result too large (limit 16 MiB)\n",
               stderr);
@@ -1069,8 +1249,8 @@ word *grass_with_context(word *node, const char *ctx) {
     char *key = xmalloc(6);
     memcpy(key, "error", 6);
     word *leaf = new_node(KIND_STRING, (word)total,
-                          (word)(intptr_t)joined, 0);
-    word *result = new_node(KIND_OBJECT, 1, 0, 2);
+                          (word)(intptr_t)joined, 0, 0);
+    word *result = new_node(KIND_OBJECT, 1, 0, 2, 1);
     result[5] = (word)(intptr_t)key;
     result[6] = (word)(intptr_t)leaf;
     return result;

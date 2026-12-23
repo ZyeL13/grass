@@ -147,6 +147,18 @@ pub enum JsonOp {
     ErrorMessage,
     WithContext,
     ExpectOk,
+    /// JSON construction (v3.7, CP2): empty/leaf constructors
+    /// plus functional json_set/json_push, which return a
+    /// shallow copy of the base (aliases never see the
+    /// change, cycles cannot form). See README.
+    Obj,
+    Arr,
+    Null,
+    FromString,
+    FromInt,
+    FromBool,
+    Set,
+    Push,
 }
 
 impl JsonOp {
@@ -167,12 +179,45 @@ impl JsonOp {
             JsonOp::ErrorMessage => "error_message",
             JsonOp::WithContext => "with_context",
             JsonOp::ExpectOk => "expect_ok",
+            JsonOp::Obj => "json_obj",
+            JsonOp::Arr => "json_arr",
+            JsonOp::Null => "json_null",
+            JsonOp::FromString => "json_from_string",
+            JsonOp::FromInt => "json_from_int",
+            JsonOp::FromBool => "json_from_bool",
+            JsonOp::Set => "json_set",
+            JsonOp::Push => "json_push",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            JsonOp::Get | JsonOp::At | JsonOp::Has | JsonOp::WithContext | JsonOp::ExpectOk => 2,
+            JsonOp::Obj | JsonOp::Arr | JsonOp::Null => 0,
+            JsonOp::Set => 3,
+            JsonOp::Get
+            | JsonOp::At
+            | JsonOp::Has
+            | JsonOp::WithContext
+            | JsonOp::ExpectOk
+            | JsonOp::Push => 2,
             _ => 1,
+        }
+    }
+    /// Whether argument `i` is a counted JSON value (as
+    /// opposed to a scalar string/number/bool). The RC pass
+    /// materialises counted arguments as containers so the
+    /// runtime result can retain what it stores.
+    pub fn arg_is_counted_json(&self, i: usize) -> bool {
+        match self {
+            JsonOp::Parse
+            | JsonOp::Obj
+            | JsonOp::Arr
+            | JsonOp::Null
+            | JsonOp::FromString
+            | JsonOp::FromInt
+            | JsonOp::FromBool => false,
+            JsonOp::Push => true,
+            JsonOp::Set => i != 1,
+            _ => i == 0,
         }
     }
 }
@@ -595,6 +640,14 @@ fn describe_token(t: &Token) -> String {
         TokenKind::ErrorMessage => "'error_message'".to_string(),
         TokenKind::WithContext => "'with_context'".to_string(),
         TokenKind::ExpectOk => "'expect_ok'".to_string(),
+        TokenKind::JsonObj => "'json_obj'".to_string(),
+        TokenKind::JsonArr => "'json_arr'".to_string(),
+        TokenKind::JsonNull => "'json_null'".to_string(),
+        TokenKind::JsonFromString => "'json_from_string'".to_string(),
+        TokenKind::JsonFromInt => "'json_from_int'".to_string(),
+        TokenKind::JsonFromBool => "'json_from_bool'".to_string(),
+        TokenKind::JsonSet => "'json_set'".to_string(),
+        TokenKind::JsonPush => "'json_push'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -1566,7 +1619,15 @@ impl<'a> Parser<'a> {
             | TokenKind::IsError
             | TokenKind::ErrorMessage
             | TokenKind::WithContext
-            | TokenKind::ExpectOk => {
+            | TokenKind::ExpectOk
+            | TokenKind::JsonObj
+            | TokenKind::JsonArr
+            | TokenKind::JsonNull
+            | TokenKind::JsonFromString
+            | TokenKind::JsonFromInt
+            | TokenKind::JsonFromBool
+            | TokenKind::JsonSet
+            | TokenKind::JsonPush => {
                 let op = match tok.kind {
                     TokenKind::JsonParse => JsonOp::Parse,
                     TokenKind::JsonStringify => JsonOp::Stringify,
@@ -1582,19 +1643,49 @@ impl<'a> Parser<'a> {
                     TokenKind::IsError => JsonOp::IsError,
                     TokenKind::ErrorMessage => JsonOp::ErrorMessage,
                     TokenKind::WithContext => JsonOp::WithContext,
-                    _ => JsonOp::ExpectOk,
+                    TokenKind::ExpectOk => JsonOp::ExpectOk,
+                    TokenKind::JsonObj => JsonOp::Obj,
+                    TokenKind::JsonArr => JsonOp::Arr,
+                    TokenKind::JsonNull => JsonOp::Null,
+                    TokenKind::JsonFromString => JsonOp::FromString,
+                    TokenKind::JsonFromInt => JsonOp::FromInt,
+                    TokenKind::JsonFromBool => JsonOp::FromBool,
+                    TokenKind::JsonSet => JsonOp::Set,
+                    _ => JsonOp::Push,
                 };
                 let name = op.name();
                 self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
-                let mut args = vec![self.parse_expr()?];
-                if op.arity() == 2 {
-                    self.expect(
-                        &TokenKind::Comma,
-                        &format!("',' between the two arguments in {}(...)", name),
-                    )?;
+                let mut args = Vec::new();
+                for i in 0..op.arity() {
+                    if i > 0 {
+                        // The two-argument wording is the
+                        // established diagnostic; three
+                        // arguments (json_set) generalise it.
+                        let between = if op.arity() == 2 {
+                            "the two arguments"
+                        } else {
+                            "the arguments"
+                        };
+                        self.expect(
+                            &TokenKind::Comma,
+                            &format!("',' between {} in {}(...)", between, name),
+                        )?;
+                    }
                     args.push(self.parse_expr()?);
                 }
-                self.expect(&TokenKind::RParen, &format!("')' after the argument in {}(...)", name))?;
+                // Zero-argument constructors follow args() /
+                // read_stdin() ("after the arguments"); the
+                // established one/two-argument wording is
+                // singular and stays byte-identical.
+                let after = if op.arity() == 0 {
+                    "the arguments"
+                } else {
+                    "the argument"
+                };
+                self.expect(
+                    &TokenKind::RParen,
+                    &format!("')' after {} in {}(...)", after, name),
+                )?;
                 Ok(Expr::JsonBuiltin {
                     op,
                     args,

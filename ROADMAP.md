@@ -439,9 +439,27 @@ exception, error code ditolak (alasan: §61). HP v3.6.0
 belum terverifikasi (expect banner v3.6.0, Rust 262, Go
 25, harness 582/582 rss). Detail: §61.
 
-**Yang belum:** verifikasi HP v3.6.0; optimasi elisi
-retain/release (belum perlu); `clone()` user-facing (belum
-diputuskan); konstruktor/mutasi JSON; shell exec
+**v3.7.0 — CP2 konstruktor JSON:** delapan keyword builtin
+`json_obj()`/`json_arr()`/`json_null()`/
+`json_from_string(s)`/`json_from_int(n)`/`json_from_bool(b)`
+plus `json_set(obj, key, val)`/`json_push(arr, val)` yang
+FUNGSIONAL seperti `push`: return shallow copy, alias base
+tidak berubah, self-store jadi DAG bukan cycle (mutasi
+in-place ditolak, alasan §62). Bound sama dengan JSON yang
+ada: depth hasil (edge ke leaf terdalam) cap 128 seperti
+`json_parse`, string leaf/key cap 16 MiB; lewat bound atau
+base salah kind = fatal bersih exit 1 nama builtin. Tanpa
+cap jumlah elemen/entry (sama seperti parse/push/map),
+copy O(children) jadi bangun berulang O(n^2) dinyatakan.
+Monitor tetap splice teks state (format spasi-nya tidak
+byte-identical dengan stringify kompak, §62). HP v3.7.0
+belum terverifikasi (expect banner v3.7.0, Rust 267, Go
+25, harness 585/585 rss). Detail: §62.
+
+**Yang belum:** verifikasi HP v3.7.0 (v3.6.0 juga belum,
+superseded); optimasi elisi retain/release (belum perlu);
+`clone()` user-facing (belum diputuskan); hapus key/elemen
+JSON (`json_del`, belum diputuskan); shell exec
 (keputusan terpisah); verifier read-only.
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
@@ -594,7 +612,8 @@ klaim performa, bukan angka HP).
 Roadmap usability CP0–CP8 (yang sudah jadi tidak
 diulang): CP0 freeze ini; CP1 error ergonomics ✅ v3.6.0
 (context/propagation di atas error value, §61); CP2
-konstruktor/mutasi JSON (ownership diputuskan dulu);
+konstruktor JSON ✅ v3.7.0 (fungsional shallow-copy,
+ownership diputuskan di §62);
 CP3 modules/import lokal Termux; CP4 biaya struktur
 data (hash map, capacity push, diukur lawan §59);
 CP5 keputusan angka (float atau fixed-point, termasuk
