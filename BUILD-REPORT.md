@@ -3754,3 +3754,63 @@ no observable behavior change; last full gate §62:
 292 tests, harness 585/585). CI run after push is the
 execution proof for the new lint steps. Phone unchanged:
 v3.7.0 NOT VERIFIED.
+
+## 64. CP3 — local modules / import (v3.8.0, 2026-12-23)
+
+Design (smallest coherent slice): `import "lib.grass"`
+lines at the top of a file, before the first `fn`.
+Imported files contribute their functions to one flat
+namespace; the entry file alone owns `fn main` (a module
+defining `main` is a clean error). Paths resolve relative
+to the importing file; absolute local paths are allowed.
+There is no network, registry, search path or package
+concept: a URL-shaped path (`://`) is rejected naming the
+fix, and the path must end in `.grass`. Imports are
+transitive; diamond imports merge once by canonical path
+(so symlinked aliases of one file also merge once);
+an import cycle is a clean diagnostic naming the chain
+(`a.grass -> b.grass -> a.grass`), detected on canonical
+paths so symlink cycles count too. Duplicate function
+names across files are errors naming both files — silent
+shadowing would make call sites lie about which body runs.
+Diagnostics name the file a function came from: `FnDef`
+carries its source file, the typechecker sets its current
+file per function, and pending equality checks carry
+their file too, so an imported-file type error points at
+that file, not the entry. Bounds, all clean diagnostics:
+import depth 16, 64 files per program, 32 MiB per
+source file (entry included; above the 16 MiB string
+literal cap tests), 64 MiB total source bytes.
+
+Rejected alternatives: namespaced modules
+(`lib.double(x)`, visibility/`pub`) — a bigger design
+round; the flat merge is what single-file Grass already
+means, extended across files, and namespacing can layer
+on later without breaking import lines. Textual include
+(preprocessor-style splice) — diagnostics would point at
+spliced text and duplicate definitions would be
+order-dependent; parsing per file keeps spans honest.
+Search paths / `GRASS_PATH` / registry — CP8 ecosystem
+decision, not needed for local Termux scripts and a
+supply-chain surface this slice does not open.
+
+Harness limit stated: the proof harness compiles
+single-file programs, so multi-file shapes are outside
+its bound; the six new Rust integration tests cover
+basic relative import, transitive + diamond dedupe,
+cycle, missing/duplicate/module-main errors, diagnostic
+file naming, and depth/no-network bounds. Harness count
+unchanged at 585. Example: `examples/modules/`
+(main.grass imports lib.grass).
+
+Fail-at-base by execution: the six new tests on 3dee337
+(tests only, no implementation) failed 6/6 with
+`expected 'fn' but found identifier 'import'` before any
+implementation landed.
+
+Counts: 298 tests (273 Rust + 25 Go), harness 585/585 VA
+and forced RSS, leak-allowed 0; clippy --all-targets
+-D warnings, go vet/gofmt, cargo fmt --check, grass fmt
+--check on examples, gcc -Wall -Wextra clean. Phone
+v3.8.0 NOT VERIFIED: expect banner v3.8.0, Rust 273,
+Go 25, harness 585/585 rss.

@@ -1,0 +1,5 @@
+import "lib.grass"
+fn main() {
+    print(greet("grass"))
+    print(double(21))
+}

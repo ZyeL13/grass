@@ -137,6 +137,9 @@ pub enum TokenKind {
     JsonFromBool,
     JsonSet,
     JsonPush,
+    /// The keyword `import` (v3.8, CP3): `import "lib.grass"`
+    /// at the top of a file, local files only.
+    Import,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -559,6 +562,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_from_bool" => TokenKind::JsonFromBool,
                     "json_set" => TokenKind::JsonSet,
                     "json_push" => TokenKind::JsonPush,
+                    "import" => TokenKind::Import,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

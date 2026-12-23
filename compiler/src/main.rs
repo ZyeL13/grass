@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.7.0";
+const VERSION: &str = "3.8.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.7.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.8.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -209,6 +209,221 @@ fn compile_file_with(
     }
 }
 
+/// Import bounds (v3.8, CP3): a module graph is local files
+/// on a phone, so depth, file count and bytes are capped and
+/// every cap is a clean diagnostic, never a stack overflow
+/// or an unbounded read.
+const MAX_IMPORT_DEPTH: usize = 16;
+const MAX_MODULE_FILES: usize = 64;
+const MAX_MODULE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+struct Loader {
+    /// Canonical paths already merged (diamond imports merge
+    /// once, so their functions are defined once).
+    visited: std::collections::HashSet<PathBuf>,
+    /// Canonical path + display of files on the current
+    /// import chain, for cycle detection.
+    stack: Vec<(PathBuf, String)>,
+    functions: Vec<ast::FnDef>,
+    /// Function name -> file that defined it, for duplicate
+    /// diagnostics that name both files.
+    fn_origin: std::collections::HashMap<String, String>,
+    file_count: usize,
+    total_bytes: u64,
+}
+
+impl Loader {
+    fn add_functions(
+        &mut self,
+        funcs: Vec<ast::FnDef>,
+        display: &str,
+    ) -> Result<(), Vec<Diagnostic>> {
+        for func in funcs {
+            if let Some(origin) = self.fn_origin.get(&func.name) {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    func.line,
+                    func.column,
+                    format!(
+                        "function '{}' is already defined in {} (rename one of them; imports merge into one namespace)",
+                        func.name, origin
+                    ),
+                )]);
+            }
+            self.fn_origin
+                .insert(func.name.clone(), display.to_string());
+            self.functions.push(func);
+        }
+        Ok(())
+    }
+
+    fn read_source(&mut self, path: &Path, display: &str) -> Result<String, Vec<Diagnostic>> {
+        self.file_count += 1;
+        if self.file_count > MAX_MODULE_FILES {
+            return Err(vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!(
+                    "too many imported files (limit {} files per program)",
+                    MAX_MODULE_FILES
+                ),
+            )]);
+        }
+        let meta = std::fs::metadata(path).map_err(|e| {
+            vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!("could not read file: {}", e),
+            )]
+        })?;
+        if meta.len() > MAX_MODULE_BYTES {
+            return Err(vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!(
+                    "file too large: {} bytes (limit {} bytes per source file)",
+                    meta.len(),
+                    MAX_MODULE_BYTES
+                ),
+            )]);
+        }
+        self.total_bytes += meta.len();
+        if self.total_bytes > MAX_TOTAL_BYTES {
+            return Err(vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!(
+                    "imported sources too large in total (limit {} bytes)",
+                    MAX_TOTAL_BYTES
+                ),
+            )]);
+        }
+        std::fs::read_to_string(path).map_err(|e| {
+            vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!("could not read file: {}", e),
+            )]
+        })
+    }
+
+    fn load_imports(
+        &mut self,
+        imports: &[ast::Import],
+        importing_display: &str,
+        importing_dir: &Path,
+        depth: usize,
+    ) -> Result<(), Vec<Diagnostic>> {
+        for import in imports {
+            let at = |msg: String| {
+                vec![Diagnostic::new(
+                    importing_display,
+                    import.line,
+                    import.column,
+                    msg,
+                )]
+            };
+            if import.path.contains("://") {
+                return Err(at(format!(
+                    "import '{}' looks like a URL: imports are local files only (no network); use a relative path like import \"lib.grass\"",
+                    import.path
+                )));
+            }
+            if !import.path.ends_with(".grass") {
+                return Err(at(format!(
+                    "import '{}' must name a .grass file (e.g. import \"lib.grass\")",
+                    import.path
+                )));
+            }
+            if depth + 1 > MAX_IMPORT_DEPTH {
+                return Err(at(format!(
+                    "import depth exceeds the limit of {} (flatten the import chain)",
+                    MAX_IMPORT_DEPTH
+                )));
+            }
+            let raw = Path::new(&import.path);
+            let resolved = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                importing_dir.join(raw)
+            };
+            let display = resolved.display().to_string();
+            let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
+                at(format!(
+                    "cannot read imported file '{}' ({}): {}",
+                    import.path, display, e
+                ))
+            })?;
+            if let Some(pos) = self.stack.iter().position(|(p, _)| *p == canonical) {
+                let mut chain: Vec<String> =
+                    self.stack[pos..].iter().map(|(_, d)| d.clone()).collect();
+                chain.push(display.clone());
+                return Err(at(format!(
+                    "import cycle: {} (break the cycle; modules must form a tree)",
+                    chain.join(" -> ")
+                )));
+            }
+            if self.visited.contains(&canonical) {
+                continue;
+            }
+            self.visited.insert(canonical.clone());
+            let source = self.read_source(&resolved, &display)?;
+            let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
+            let module = ast::parse_module(&display, &tokens).map_err(|d| vec![d])?;
+            let dir = resolved
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            self.stack.push((canonical, display.clone()));
+            let nested = self.load_imports(&module.imports, &display, &dir, depth + 1);
+            self.stack.pop();
+            nested?;
+            self.add_functions(module.functions, &display)?;
+        }
+        Ok(())
+    }
+}
+
+/// Load the entry file plus its transitive imports (v3.8,
+/// CP3) into one merged program. Paths resolve relative to
+/// the importing file; absolute local paths are allowed;
+/// there is no network, package registry or search path.
+fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnostic>> {
+    let mut loader = Loader {
+        visited: std::collections::HashSet::new(),
+        stack: Vec::new(),
+        functions: Vec::new(),
+        fn_origin: std::collections::HashMap::new(),
+        file_count: 0,
+        total_bytes: 0,
+    };
+    if let Ok(canonical) = std::fs::canonicalize(input) {
+        loader.visited.insert(canonical.clone());
+        loader.stack.push((canonical, display.to_string()));
+    }
+    let source = loader.read_source(input, display)?;
+    let tokens = lexer::lex(display, &source).map_err(|d| vec![d])?;
+    let mut program = ast::parse(display, &tokens).map_err(|d| vec![d])?;
+    let dir = input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    loader.load_imports(&program.imports, display, &dir, 0)?;
+    // Imported functions first, then the entry file's own;
+    // duplicate names across files are errors either way.
+    let entry_functions = std::mem::take(&mut program.functions);
+    loader.add_functions(entry_functions, display)?;
+    program.functions = loader.functions;
+    Ok(program)
+}
+
 fn compile_file_inner(
     input: &Path,
     output: &Path,
@@ -217,22 +432,8 @@ fn compile_file_inner(
     policy: rc::Policy,
 ) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
     let display = input.display().to_string();
-    let source = match std::fs::read_to_string(input) {
-        Ok(s) => s,
-        Err(e) => {
-            return Err(vec![Diagnostic::new(
-                &display,
-                0,
-                0,
-                format!("could not read file: {}", e),
-            )]);
-        }
-    };
-
-    // 1. Lex.
-    let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
-    // 2. Parse.
-    let program = ast::parse(&display, &tokens).map_err(|d| vec![d])?;
+    // 1+2. Load entry + imports (lex/parse per file, merged).
+    let program = load_program(input, &display)?;
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
     // 4. Reference-counting placement (rc.rs): retain/release at
@@ -7666,6 +7867,153 @@ fn main() {
             stdout.contains("asserted at 2/3"),
             "quiet gate must show asserted count: {stdout:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_basic_relative_to_importing_file() {
+        let dir = test_dir("cp3-basic");
+        let sub = dir.join("lib");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_source(&sub, "math.grass", "fn double(x) => x * 2\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"lib/math.grass\"\nfn main() { print(double(21)) }\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("compile with import");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("42\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_transitive_and_diamond_dedupes() {
+        let dir = test_dir("cp3-diamond");
+        write_source(&dir, "base.grass", "fn base() => 10\n");
+        write_source(
+            &dir,
+            "a.grass",
+            "import \"base.grass\"\nfn a() => base() + 1\n",
+        );
+        write_source(
+            &dir,
+            "b.grass",
+            "import \"base.grass\"\nfn b() => base() + 2\n",
+        );
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\"\nimport \"b.grass\"\nfn main() { print(a() + b()) }\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("diamond compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("23\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_cycle_is_clean_error() {
+        let dir = test_dir("cp3-cycle");
+        write_source(&dir, "a.grass", "import \"b.grass\"\nfn a() => 1\n");
+        write_source(&dir, "b.grass", "import \"a.grass\"\nfn b() => 2\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\"\nfn main() { print(a()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("prog"), false).expect_err("cycle must fail");
+        assert!(
+            diags[0].message.contains("import cycle"),
+            "got: {}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_missing_duplicate_and_main_in_module() {
+        let dir = test_dir("cp3-errors");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"nope.grass\"\nfn main() { print(1) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p1"), false).expect_err("missing");
+        assert!(
+            diags[0].message.contains("nope.grass"),
+            "{}",
+            diags[0].message
+        );
+        write_source(&dir, "dup.grass", "fn f() => 1\n");
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"dup.grass\"\nfn f() => 2\nfn main() { print(f()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("dup fn");
+        assert!(
+            diags[0].message.contains("'f'") && diags[0].message.contains("dup.grass"),
+            "{}",
+            diags[0].message
+        );
+        write_source(&dir, "withmain.grass", "fn main() { print(9) }\n");
+        let input = write_source(
+            &dir,
+            "main3.grass",
+            "import \"withmain.grass\"\nfn main() { print(1) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p3"), false).expect_err("module main");
+        assert!(diags[0].message.contains("main"), "{}", diags[0].message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_diagnostic_names_imported_file() {
+        let dir = test_dir("cp3-diag");
+        write_source(&dir, "bad.grass", "fn f() => 1 + \"x\"\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"bad.grass\"\nfn main() { print(f()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("prog"), false).expect_err("type error");
+        assert!(
+            diags[0].file.ends_with("bad.grass"),
+            "diagnostic file: {}",
+            diags[0].file
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp3_import_bounds_and_no_network() {
+        let dir = test_dir("cp3-bounds");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"https://example.com/x.grass\"\nfn main() { print(1) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p1"), false).expect_err("network");
+        assert!(diags[0].message.contains("local"), "{}", diags[0].message);
+        // Depth: chain of 40 modules exceeds the import depth cap.
+        for i in 0..40 {
+            let src = if i == 39 {
+                "fn leaf() => 1\n".to_string()
+            } else {
+                format!("import \"m{}.grass\"\nfn f{}() => 1\n", i + 1, i)
+            };
+            write_source(&dir, &format!("m{}.grass", i), &src);
+        }
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"m0.grass\"\nfn main() { print(f0()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("depth");
+        assert!(diags[0].message.contains("depth"), "{}", diags[0].message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

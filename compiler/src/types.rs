@@ -472,7 +472,7 @@ struct FnSig {
     /// (audit H1 — the rejection used to inspect only the resolved
     /// type at body-check time, so `fn eq(a, b) => a == b` accepted
     /// arrays and pointer-compared them).
-    eq_vars: Vec<(usize, String, usize, usize)>,
+    eq_vars: Vec<EqVar>,
     /// True once the function's group has been checked and
     /// generalized. Calls before that (inside the group) unify with
     /// the signature directly, so constraints flow both ways.
@@ -489,11 +489,17 @@ enum UnifyFail {
     Infinite,
 }
 
+/// One equality-constrained variable: (var id, operator,
+/// line, column, source file) — file since v3.8 (CP3).
+type EqVar = (usize, String, usize, usize, String);
+
 /// The typechecker. One instance per program.
 /// Type errors point at the exact line and column the value came
 /// from — the AST carries both since v0.4.
-struct Checker<'a> {
-    file: &'a str,
+struct Checker {
+    /// Current function's source file (v3.8, CP3): set per
+    /// function so imported-file errors name that file.
+    file: String,
     /// Type-variable bindings: `None` is an unbound variable,
     /// `Some(ty)` is what it unified to (which may itself contain
     /// variables — `resolve` follows them).
@@ -513,11 +519,11 @@ struct Checker<'a> {
     /// Pending equality checks: types that must not resolve to a
     /// string or array, with the comparison's span and operator.
     /// Checked once everything is pinned down.
-    eq_checks: Vec<(Ty, usize, usize, String)>,
+    eq_checks: Vec<(Ty, usize, usize, String, String)>,
     /// Equality-constrained variables per function, collected while
     /// its body is checked; the quantified ones move into the
     /// signature at generalization.
-    eq_vars_by_fn: HashMap<String, Vec<(usize, String, usize, usize)>>,
+    eq_vars_by_fn: HashMap<String, Vec<EqVar>>,
     current_fn: Option<String>,
     loop_depth: usize,
     /// Enclosing `for` variables, for nested same-name loops (L-A).
@@ -561,10 +567,10 @@ struct Checker<'a> {
     occurs_cache: HashMap<usize, (Weak<Ty>, Option<usize>)>,
 }
 
-impl<'a> Checker<'a> {
-    fn new(file: &'a str) -> Self {
+impl Checker {
+    fn new(file: &str) -> Self {
         Checker {
-            file,
+            file: file.to_string(),
             vars: Vec::new(),
             sigs: HashMap::new(),
             env: HashMap::new(),
@@ -580,7 +586,7 @@ impl<'a> Checker<'a> {
     }
 
     fn err(&self, line: usize, column: usize, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::new(self.file, line, column, message)
+        Diagnostic::new(&self.file, line, column, message)
     }
 
     /// A fresh, unbound type variable.
@@ -945,13 +951,18 @@ impl<'a> Checker<'a> {
             let fresh = self.fresh_var();
             map.insert(*v, fresh);
         }
-        for (v, op, eq_line, eq_column) in &sig.eq_vars {
+        for (v, op, eq_line, eq_column, eq_file) in &sig.eq_vars {
             if let Some(fresh) = map.get(v) {
                 // Audit L-F: point at the comparison operator in
                 // the body, not at this call site.
                 let _ = (line, column);
-                self.eq_checks
-                    .push((fresh.clone(), *eq_line, *eq_column, op.clone()));
+                self.eq_checks.push((
+                    fresh.clone(),
+                    *eq_line,
+                    *eq_column,
+                    op.clone(),
+                    eq_file.clone(),
+                ));
             }
         }
         let params = sig
@@ -1043,12 +1054,12 @@ impl<'a> Checker<'a> {
         for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
             collect_unbound_vars(&self.vars, ty, &mut quantified);
         }
-        let mut eq_vars: Vec<(usize, String, usize, usize)> = self
+        let mut eq_vars: Vec<EqVar> = self
             .eq_vars_by_fn
             .get(name)
             .map(|vars| {
                 vars.iter()
-                    .filter(|(v, _, _, _)| quantified.contains(v))
+                    .filter(|(v, _, _, _, _)| quantified.contains(v))
                     .cloned()
                     .collect()
             })
@@ -1057,10 +1068,10 @@ impl<'a> Checker<'a> {
         // (`fn wrap(x) => eq(x, x)`): the pending check's variable
         // resolved to one of this function's quantified variables,
         // so the constraint becomes this function's too.
-        for (ty, eq_line, eq_column, op) in &self.eq_checks {
+        for (ty, eq_line, eq_column, op, eq_file) in &self.eq_checks {
             if let Ty::Var(v) = self.head(ty) {
-                if quantified.contains(&v) && !eq_vars.iter().any(|(e, _, _, _)| *e == v) {
-                    eq_vars.push((v, op.clone(), *eq_line, *eq_column));
+                if quantified.contains(&v) && !eq_vars.iter().any(|(e, _, _, _, _)| *e == v) {
+                    eq_vars.push((v, op.clone(), *eq_line, *eq_column, eq_file.clone()));
                 }
             }
         }
@@ -1246,12 +1257,13 @@ impl<'a> Checker<'a> {
                                     *line,
                                     *column,
                                     op_str(*op).to_string(),
+                                    self.file.clone(),
                                 ));
                                 if let Some(current) = &self.current_fn {
                                     self.eq_vars_by_fn
                                         .entry(current.clone())
                                         .or_default()
-                                        .push((v, op_str(*op).to_string(), *line, *column));
+                                        .push((v, op_str(*op).to_string(), *line, *column, self.file.clone()));
                                 }
                             }
                             _ => {}
@@ -2819,6 +2831,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
     let mut hir_by_name: HashMap<String, HirFunction> = HashMap::new();
     for group in callee_first_groups(&names, &edges) {
         for name in &group {
+            checker.file = by_name[name.as_str()].file.clone();
             let hir_func = checker
                 .check_function(by_name[name.as_str()])
                 .map_err(|d| vec![d])?;
@@ -2840,15 +2853,16 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                 .expect("every function was checked")
         })
         .collect();
+    checker.file = prog.main_fn.file.clone();
     let main_hir = checker.check_main(&prog.main_fn).map_err(|d| vec![d])?;
     hir_functions.push(main_hir);
     // Equality constraints whose type was only pinned down later
     // (a call site instantiating a polymorphic comparison).
-    for (ty, line, column, op) in &checker.eq_checks {
+    for (ty, line, column, op, eq_file) in &checker.eq_checks {
         match checker.head(ty) {
             Ty::Str => {
                 return Err(vec![Diagnostic::new(
-                    file,
+                    eq_file,
                     *line,
                     *column,
                     format!(
@@ -2859,7 +2873,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
             }
             Ty::Array(_) => {
                 return Err(vec![Diagnostic::new(
-                    file,
+                    eq_file,
                     *line,
                     *column,
                     format!(
@@ -2870,7 +2884,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
             }
             Ty::Map(_) => {
                 return Err(vec![Diagnostic::new(
-                    file,
+                    eq_file,
                     *line,
                     *column,
                     format!(
@@ -2881,7 +2895,7 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
             }
             Ty::Json => {
                 return Err(vec![Diagnostic::new(
-                    file,
+                    eq_file,
                     *line,
                     *column,
                     format!(

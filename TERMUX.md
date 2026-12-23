@@ -70,7 +70,7 @@ Hello, Grass
 ------------------------------------
 RESULT: ALL CHECKS PASSED
 
-Grass v3.7.0 | Termux ARM64
+Grass v3.8.0 | Termux ARM64
 Toolchain ready.
 ```
 
@@ -259,8 +259,10 @@ VERIFIED. v3.6.0 is CP1 error ergonomics
 (is_error/error_message/with_context/expect_ok). Phone
 v3.6.0 NOT VERIFIED. v3.7.0 is CP2 JSON construction
 (json_obj/json_arr/json_null/json_from_*/functional
-json_set/json_push). Phone v3.7.0 NOT VERIFIED (292 tests
-+ 585-program harness; expect banner v3.7.0, Rust 267,
+json_set/json_push). Phone v3.7.0 NOT VERIFIED. v3.8.0
+is CP3 local modules (import "lib.grass"). Phone v3.8.0
+NOT VERIFIED (298 tests
++ 585-program harness; expect banner v3.8.0, Rust 273,
 Go 25, harness 585/585;
 leak enforcement
 should print `rss`; expect a

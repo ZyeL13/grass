@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.7.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.8.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -456,7 +456,21 @@ byte-identical dengan stringify kompak, §62). HP v3.7.0
 belum terverifikasi (expect banner v3.7.0, Rust 267, Go
 25, harness 585/585 rss). Detail: §62.
 
-**Yang belum:** verifikasi HP v3.7.0 (v3.6.0 juga belum,
+**v3.8.0 — CP3 modules/import lokal:** `import "lib.grass"`
+di atas file (sebelum `fn` pertama) menggabungkan fungsi
+dari file lokal; path relatif ke file pengimpor (absolut
+lokal boleh), tanpa network/registry/search path.
+Transitif, diamond merge sekali (canonical path), cycle =
+error bersih dengan rantai file, modul tidak boleh punya
+`fn main`, nama fungsi duplikat antar file = error yang
+menyebut kedua file, diagnostic type menunjuk file asal
+fungsi. Bound: depth 16, 64 file, 32 MiB/file, 64 MiB
+total. Satu namespace datar (tanpa prefix/visibility) —
+slice terkecil yang coherent, alasan §64. HP v3.8.0 belum
+terverifikasi (expect banner v3.8.0, Rust 273, Go 25,
+harness 585/585 rss). Detail: §64.
+
+**Yang belum:** verifikasi HP v3.8.0 (v3.7.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
@@ -614,7 +628,8 @@ diulang): CP0 freeze ini; CP1 error ergonomics ✅ v3.6.0
 (context/propagation di atas error value, §61); CP2
 konstruktor JSON ✅ v3.7.0 (fungsional shallow-copy,
 ownership diputuskan di §62);
-CP3 modules/import lokal Termux; CP4 biaya struktur
+CP3 modules/import lokal Termux ✅ v3.8.0
+(`import "lib.grass"`, §64); CP4 biaya struktur
 data (hash map, capacity push, diukur lawan §59);
 CP5 keputusan angka (float atau fixed-point, termasuk
 cerita angka JSON); CP6 testing/debugging (assertions,

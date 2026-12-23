@@ -36,15 +36,16 @@ fn main() {
 }
 ```
 
-That is a whole program. No imports, no annotations, no build
-file. Fetching is https-only with certificate verification that
+That is a whole program. No annotations, no build
+file; split across local files with `import "lib.grass"`
+when it grows (v3.8, see `examples/modules/`). Fetching is https-only with certificate verification that
 cannot be switched off, a network failure comes back as a value
 your program can retry on instead of an exit, and the result is a
 JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.7.0**. Repo:
+Current version: **v3.8.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -677,7 +678,7 @@ miscompile:
   tree and are freed with it, never interned.
 - Not in v3.0.0: in-place JSON mutation or key/element
   deletion (`json_set`/`json_push` copy, v3.7; there is no
-  `json_del`), package manager, modules, imports, shell exec/subprocess,
+  `json_del`), package manager, shell exec/subprocess,
   HTTP methods beyond GET and POST-JSON, gzip bodies,
   LSP, `grass test`, `main:` as an entry point (`fn main()`
   stays), a user-facing `clone()` (sharing is the semantics; copy
@@ -769,7 +770,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **292 automated tests** (267 Rust + 25 Go) plus a
+- **298 automated tests** (273 Rust + 25 Go) plus a
   **585-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
@@ -828,8 +829,11 @@ is bounded by the evidence:
   existing error values; no new syntax). Phone v3.6.0 NOT
   VERIFIED. v3.7.0 is CP2 JSON construction
   (json_obj/json_arr/json_null/json_from_*/functional
-  json_set/json_push). Phone v3.7.0 NOT VERIFIED (expect
-  banner v3.7.0, Rust 267, Go 25, harness 585/585 `rss`).
+  json_set/json_push). Phone v3.7.0 NOT VERIFIED. v3.8.0
+  is CP3 local modules (`import "lib.grass"` merges
+  functions from local files; cycle/diamond/bounds rules
+  in BUILD-REPORT §64). Phone v3.8.0 NOT VERIFIED (expect
+  banner v3.8.0, Rust 273, Go 25, harness 585/585 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -844,7 +848,8 @@ is bounded by the evidence:
   done:** error ergonomics as four keyword builtins over
   the existing error values, BUILD-REPORT §61. **CP2
   (v3.7.0) is done:** JSON construction with functional
-  copy semantics, BUILD-REPORT §62.
+  copy semantics, BUILD-REPORT §62. **CP3 (v3.8.0) is
+  done:** local `import` modules, BUILD-REPORT §64.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -864,7 +869,8 @@ usable-pack builtins and header forms in v2.4.0) is
 exactly this shape:
 
 ```text
-program     := fn_def+
+program     := import* fn_def+
+import      := "import" string  # v3.8: local .grass file, functions merged
 fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
              | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
 statement   := declaration | assignment | index_assignment
@@ -965,7 +971,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-292 automated tests (267 Rust + 25 Go) plus the 585-program proof
+298 automated tests (273 Rust + 25 Go) plus the 585-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

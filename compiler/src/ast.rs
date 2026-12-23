@@ -4,7 +4,8 @@
 //! grammar changes since the freeze, hence the minor bumps):
 //!
 //! ```text
-//! program     := fn_def+
+//! program     := import* fn_def+
+//! import      := "import" string  (v3.8, CP3: local file, functions merged)
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
 //!              | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
 //! statement   := declaration | assignment | index_assignment
@@ -77,6 +78,29 @@ pub struct Program {
     /// Every function except `main`, in definition order.
     pub functions: Vec<FnDef>,
     pub main_fn: FnDef,
+    /// `import "..."` lines (v3.8, CP3), in source order.
+    /// The loader in main.rs resolves and merges them; the
+    /// parser only records them.
+    pub imports: Vec<Import>,
+}
+
+/// One `import "path.grass"` line (v3.8, CP3).
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// (functions, main if entry, imports) from one file.
+type TopLevel = (Vec<FnDef>, Option<FnDef>, Vec<Import>);
+
+/// A parsed module file (imported, so no `main`): its
+/// functions plus its own imports.
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub functions: Vec<FnDef>,
+    pub imports: Vec<Import>,
 }
 
 /// A function body: a block of statements (`main` only) or one
@@ -98,6 +122,10 @@ pub struct FnDef {
     pub body: FnBody,
     pub line: usize,
     pub column: usize,
+    /// Source file this function came from (v3.8, CP3), so
+    /// type diagnostics name the imported file, not the
+    /// entry file.
+    pub file: String,
 }
 
 /// A binary operator.
@@ -648,6 +676,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonFromBool => "'json_from_bool'".to_string(),
         TokenKind::JsonSet => "'json_set'".to_string(),
         TokenKind::JsonPush => "'json_push'".to_string(),
+        TokenKind::Import => "'import'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
@@ -797,37 +826,110 @@ impl<'a> Parser<'a> {
     /// function is allowed: silently dropping code would be a safety
     /// lie, so a stray token is an error, not ignored.
     pub fn parse_program(&mut self) -> Result<Program, Diagnostic> {
+        let (functions, main_fn, imports) = self.parse_top_level(true)?;
+        Ok(Program {
+            functions,
+            main_fn: main_fn.expect("entry file checked for main"),
+            imports,
+        })
+    }
+
+    /// Parse an imported module file (v3.8, CP3): imports and
+    /// functions, but no `main` — the entry file owns it.
+    pub fn parse_module(&mut self) -> Result<Module, Diagnostic> {
+        let (functions, _main, imports) = self.parse_top_level(false)?;
+        Ok(Module { functions, imports })
+    }
+
+    fn parse_top_level(&mut self, is_entry: bool) -> Result<TopLevel, Diagnostic> {
         if self.tokens.is_empty() {
             return Err(Diagnostic::new(
                 self.file,
                 1,
                 1,
-                "empty file: expected 'fn main() { ... }'",
+                if is_entry {
+                    "empty file: expected 'fn main() { ... }'"
+                } else {
+                    "empty module file: expected at least one 'fn' or 'import'"
+                },
             ));
         }
         let mut functions = Vec::new();
         let mut main_fn: Option<FnDef> = None;
+        let mut imports = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         while self.peek().is_some() {
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Import)) {
+                if !functions.is_empty() || main_fn.is_some() {
+                    let tok = self.peek().unwrap().clone();
+                    return Err(Diagnostic::new(
+                        self.file,
+                        tok.line,
+                        tok.column,
+                        "'import' must come before any 'fn' definition (move it to the top of the file)",
+                    ));
+                }
+                imports.push(self.parse_import()?);
+                continue;
+            }
             let func = self.parse_fn_def(&mut seen)?;
             if func.name == "main" {
+                if !is_entry {
+                    return Err(Diagnostic::new(
+                        self.file,
+                        func.line,
+                        func.column,
+                        "imported module must not define 'fn main' (only the entry file has main; rename or remove it)",
+                    ));
+                }
                 main_fn = Some(func);
             } else {
                 functions.push(func);
             }
         }
-        let main_fn = match main_fn {
-            Some(f) => f,
+        if is_entry && main_fn.is_none() {
+            return Err(Diagnostic::new(
+                self.file,
+                1,
+                1,
+                "no 'fn main' found: Grass needs exactly one 'fn main() { ... }' as the entry point",
+            ));
+        }
+        Ok((functions, main_fn, imports))
+    }
+
+    /// `import "path.grass"` — a string literal path, nothing
+    /// else. Resolution, bounds and cycle checks live in the
+    /// loader (main.rs); the parser records the line.
+    fn parse_import(&mut self) -> Result<Import, Diagnostic> {
+        let tok = self.next().unwrap().clone(); // 'import'
+        let path = match self.next().cloned() {
+            Some(t) => match &t.kind {
+                TokenKind::Str(s) => s.clone(),
+                _ => {
+                    return Err(Diagnostic::new(
+                        self.file,
+                        t.line,
+                        t.column,
+                        format!(
+                            "expected a string path after 'import' (e.g. import \"lib.grass\") but found {}",
+                            describe_token(&t)
+                        ),
+                    ))
+                }
+            },
             None => {
-                return Err(Diagnostic::new(
-                    self.file,
-                    1,
-                    1,
-                    "no 'fn main' found: Grass needs exactly one 'fn main() { ... }' as the entry point",
-                ));
+                return Err(self.err_here(
+                    "expected a string path after 'import' (e.g. import \"lib.grass\") but found end of file",
+                ))
             }
         };
-        Ok(Program { functions, main_fn })
+        self.optional_semi();
+        Ok(Import {
+            path,
+            line: tok.line,
+            column: tok.column,
+        })
     }
 
     /// Parse one `fn` definition. `main` takes no parameters and has
@@ -937,6 +1039,7 @@ impl<'a> Parser<'a> {
                 body: FnBody::Block(body),
                 line: name_tok.line,
                 column: name_tok.column,
+                file: self.file.to_string(),
             })
         } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBrace)) {
             // Block-bodied function (v0.9): statements + `return`.
@@ -949,6 +1052,7 @@ impl<'a> Parser<'a> {
                 body: FnBody::Block(body),
                 line: name_tok.line,
                 column: name_tok.column,
+                file: self.file.to_string(),
             })
         } else {
             self.expect(&TokenKind::FatArrow, "'=>' or '{' after the parameter list")?;
@@ -961,6 +1065,7 @@ impl<'a> Parser<'a> {
                 body: FnBody::Expr(expr),
                 line: name_tok.line,
                 column: name_tok.column,
+                file: self.file.to_string(),
             })
         }
     }
@@ -1832,6 +1937,11 @@ impl<'a> Parser<'a> {
 /// Parse tokens into a program.
 pub fn parse(file: &str, tokens: &[Token]) -> Result<Program, Diagnostic> {
     Parser::new(file, tokens).parse_program()
+}
+
+/// Parse tokens into an imported module (no `main` allowed).
+pub fn parse_module(file: &str, tokens: &[Token]) -> Result<Module, Diagnostic> {
+    Parser::new(file, tokens).parse_module()
 }
 
 #[cfg(test)]

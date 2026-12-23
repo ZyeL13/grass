@@ -1,0 +1,2 @@
+fn greet(name) => concat("hello, ", name)
+fn double(x) => x * 2
