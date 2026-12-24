@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.8.0";
+const VERSION: &str = "3.8.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.8.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.8.1, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -111,13 +111,60 @@ fn compile_file(
     )
 }
 
+/// Read a whole file bounded (v3.8.1): open non-blocking so
+/// a FIFO cannot hang the open, fstat the open handle and
+/// reject anything that is not a regular file (a symlink to
+/// /dev/zero reports len 0 in metadata, then reads forever),
+/// and read at most cap+1 bytes so a file that grows between
+/// stat and read still hits the cap. Every compiler/CLI file
+/// read goes through this shape; the C runtime read_file
+/// already did (O_NONBLOCK + S_ISREG + cap+1).
+fn read_bounded_regular(path: &Path, cap: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK = 0o4000 on Linux/Android.
+        opts.custom_flags(0o4000);
+    }
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!(
+            "'{}' is not a regular file (refusing to read a device, pipe or directory as source)",
+            path.display()
+        ));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "file too large: {} bytes (limit {} bytes)",
+            meta.len(),
+            cap
+        ));
+    }
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > cap {
+        return Err(format!(
+            "file too large: over {} bytes (limit {} bytes)",
+            cap, cap
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
 /// Parse `grass.policy`: `key = "value"` lines, `#` comments.
 /// Unknown keys/values are errors, never silently ignored — a
 /// policy the compiler does not understand must not look applied.
 fn parse_policy(path: &Path) -> Result<rc::Policy, Vec<Diagnostic>> {
     let display = path.display().to_string();
     let mut policy = rc::Policy::default();
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_bounded_regular(path, 1024 * 1024) {
         Ok(text) => text,
         // An explicitly named policy file that does not exist is
         // an error, not silently no policy (audit SEC6-7). The Go
@@ -271,7 +318,7 @@ impl Loader {
                 ),
             )]);
         }
-        let meta = std::fs::metadata(path).map_err(|e| {
+        let source = read_bounded_regular(path, MAX_MODULE_BYTES).map_err(|e| {
             vec![Diagnostic::new(
                 display,
                 0,
@@ -279,19 +326,7 @@ impl Loader {
                 format!("could not read file: {}", e),
             )]
         })?;
-        if meta.len() > MAX_MODULE_BYTES {
-            return Err(vec![Diagnostic::new(
-                display,
-                0,
-                0,
-                format!(
-                    "file too large: {} bytes (limit {} bytes per source file)",
-                    meta.len(),
-                    MAX_MODULE_BYTES
-                ),
-            )]);
-        }
-        self.total_bytes += meta.len();
+        self.total_bytes += source.len() as u64;
         if self.total_bytes > MAX_TOTAL_BYTES {
             return Err(vec![Diagnostic::new(
                 display,
@@ -303,14 +338,7 @@ impl Loader {
                 ),
             )]);
         }
-        std::fs::read_to_string(path).map_err(|e| {
-            vec![Diagnostic::new(
-                display,
-                0,
-                0,
-                format!("could not read file: {}", e),
-            )]
-        })
+        Ok(source)
     }
 
     fn load_imports(
@@ -361,9 +389,11 @@ impl Loader {
                 ))
             })?;
             if let Some(pos) = self.stack.iter().position(|(p, _)| *p == canonical) {
-                let mut chain: Vec<String> =
-                    self.stack[pos..].iter().map(|(_, d)| d.clone()).collect();
-                chain.push(display.clone());
+                let mut chain: Vec<String> = self.stack[pos..]
+                    .iter()
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
+                chain.push(canonical.display().to_string());
                 return Err(at(format!(
                     "import cycle: {} (break the cycle; modules must form a tree)",
                     chain.join(" -> ")
@@ -8014,6 +8044,81 @@ fn main() {
         );
         let diags = compile_file(&input, &dir.join("p2"), false).expect_err("depth");
         assert!(diags[0].message.contains("depth"), "{}", diags[0].message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit381_nonregular_source_is_clean_diagnostic() {
+        // MEDIUM CP3-NONREGULAR-UNBOUNDED-READ: a FIFO import
+        // hung the compiler, a /dev/zero symlink OOMed it, for
+        // imports and the entry file alike. Every source read
+        // must reject non-regular files before reading.
+        let dir = test_dir("audit381-nonregular");
+        let fifo = dir.join("pipe.grass");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"pipe.grass\"\nfn main() { print(1) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p1"), false).expect_err("fifo import");
+        assert!(
+            diags[0].message.contains("not a regular file"),
+            "{}",
+            diags[0].message
+        );
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero.grass")).unwrap();
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"zero.grass\"\nfn main() { print(1) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("dev-zero import");
+        assert!(
+            diags[0].message.contains("not a regular file"),
+            "{}",
+            diags[0].message
+        );
+        let diags = compile_file(&dir.join("zero.grass"), &dir.join("p3"), false)
+            .expect_err("dev-zero entry");
+        assert!(
+            diags[0].message.contains("not a regular file"),
+            "{}",
+            diags[0].message
+        );
+        // Policy file is the same read class.
+        let policy_fifo = dir.join("grass.policy");
+        assert!(Command::new("mkfifo")
+            .arg(&policy_fifo)
+            .status()
+            .unwrap()
+            .success());
+        let diags = parse_policy(&policy_fifo).expect_err("fifo policy");
+        assert!(
+            diags[0].message.contains("not a regular file"),
+            "{}",
+            diags[0].message
+        );
+        // Cycle chain displays canonical paths, no ./ spellings.
+        write_source(&dir, "a.grass", "import \"./b.grass\"\nfn a() => 1\n");
+        write_source(&dir, "b.grass", "import \"./a.grass\"\nfn b() => 2\n");
+        let input = write_source(
+            &dir,
+            "main3.grass",
+            "import \"./a.grass\"\nfn main() { print(a()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p4"), false).expect_err("cycle");
+        assert!(
+            diags[0].message.contains("import cycle"),
+            "{}",
+            diags[0].message
+        );
+        assert!(!diags[0].message.contains("/./"), "{}", diags[0].message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

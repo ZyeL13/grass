@@ -11,6 +11,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 	"syscall"
 )
 
-const version = "3.8.0"
+const version = "3.8.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -216,13 +217,44 @@ func parseModeFlags(args []string) ([]string, string, bool) {
 	return rest, mode, true
 }
 
+// readBoundedRegular reads a whole file bounded (v3.8.1):
+// non-blocking open, fstat regular-file check, cap+1 read.
+// A FIFO or /dev/zero symlink is a clean error, never a
+// hang or unbounded read, in fmt and diagnostic snippets
+// alike (the compiler loader has the same shape).
+func readBoundedRegular(path string, cap int64) ([]byte, error) {
+	f, err := openNonblock(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (refusing to read a device, pipe or directory as source)", path)
+	}
+	if info.Size() > cap {
+		return nil, fmt.Errorf("%s is too large: %d bytes (limit %d bytes)", path, info.Size(), cap)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, cap+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > cap {
+		return nil, fmt.Errorf("%s is too large (limit %d bytes)", path, cap)
+	}
+	return data, nil
+}
+
 // printDiagnostics renders diagnostics the way a human reads them,
 // with the offending source line and a caret under the column (v0.10).
 func printDiagnostics(diags []diagnostic) {
 	for _, d := range diags {
 		if d.Line > 0 {
 			fmt.Fprintf(os.Stderr, "%s:%d:%d: error: %s\n", d.File, d.Line, d.Column, d.Message)
-			if src, err := os.ReadFile(d.File); err == nil {
+			if src, err := readBoundedRegular(d.File, 32*1024*1024); err == nil {
 				lines := strings.Split(string(src), "\n")
 				if d.Line <= len(lines) {
 					text := strings.TrimRight(lines[d.Line-1], " \t\r")
@@ -340,7 +372,7 @@ func cmdFmt(args []string) int {
 		fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", files[0])
 		return 1
 	}
-	src, err := os.ReadFile(files[0])
+	src, err := readBoundedRegular(files[0], 32*1024*1024)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
 		return 1

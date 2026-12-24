@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.8.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.8.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -470,7 +470,14 @@ slice terkecil yang coherent, alasan §64. HP v3.8.0 belum
 terverifikasi (expect banner v3.8.0, Rust 273, Go 25,
 harness 585/585 rss). Detail: §64.
 
-**Yang belum:** verifikasi HP v3.8.0 (v3.7.0 juga belum,
+**v3.8.1 — fix MEDIUM+LOW audit CP3:** semua read file
+compiler/CLI bounded + regular-file-only (import/entry/
+policy/fmt FIFO atau symlink `/dev/zero` = diagnostic
+bersih, bukan hang/OOM), C lint `-Werror`, cycle chain
+canonical. HP v3.8.1 belum terverifikasi (expect banner
+v3.8.1, Rust 274, Go 26, harness 585/585 rss). Detail: §65.
+
+**Yang belum:** verifikasi HP v3.8.1 (v3.8.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec

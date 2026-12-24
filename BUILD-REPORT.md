@@ -3814,3 +3814,39 @@ and forced RSS, leak-allowed 0; clippy --all-targets
 --check on examples, gcc -Wall -Wextra clean. Phone
 v3.8.0 NOT VERIFIED: expect banner v3.8.0, Rust 273,
 Go 25, harness 585/585 rss.
+
+## 65. v3.8.1 — CP3 audit MEDIUM+LOW fix (2026-12-24)
+
+MEDIUM `CP3-NONREGULAR-UNBOUNDED-READ` fixed by mechanism
+class, not by trigger: every file read in the compiler and
+CLI now goes through a bounded regular-file reader —
+non-blocking open (a FIFO cannot hang the open), fstat on
+the open handle rejecting non-regular files (a symlink to
+/dev/zero reports len 0 in metadata, then reads forever),
+and a cap+1 read so a file growing between stat and read
+still hits the cap. Sites: module/entry loader
+(`read_source`, 32 MiB/file, 64 MiB total unchanged),
+policy file (1 MiB), Go CLI `fmt` and diagnostic source
+snippets (32 MiB). The C runtime `read_file` already had
+this shape (O_NONBLOCK + S_ISREG + cap+1) and is unchanged.
+Remaining `read_to_string` sites are test-only captures of
+files the tests themselves wrote, and /proc status reads.
+
+LOW `CI-C-GATE-SOFT`: C lint step is now
+`gcc -Wall -Wextra -Werror -fsyntax-only`. LOW
+`CP3-CYCLE-CHAIN-DISPLAY`: cycle chains display canonical
+paths, no `./` spellings.
+
+Fail-at-base by execution: the new
+`audit381_nonregular_source_is_clean_diagnostic` test on
+7151fe7 hung on the FIFO import and was timeout-killed
+before any fix landed. New Go test
+`TestFmtNonRegularIsCleanError` covers fmt on a /dev/zero
+symlink.
+
+Counts: 300 tests (274 Rust + 26 Go), harness 585/585 VA
+and forced RSS, leak-allowed 0; clippy --all-targets
+-D warnings, cargo fmt --check, go vet/gofmt,
+gcc -Wall -Wextra -Werror clean. Phone v3.8.1 NOT
+VERIFIED: expect banner v3.8.1, Rust 274, Go 26, harness
+585/585 rss.

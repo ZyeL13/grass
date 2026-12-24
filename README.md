@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.8.0**. Repo:
+Current version: **v3.8.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -832,8 +832,13 @@ is bounded by the evidence:
   json_set/json_push). Phone v3.7.0 NOT VERIFIED. v3.8.0
   is CP3 local modules (`import "lib.grass"` merges
   functions from local files; cycle/diamond/bounds rules
-  in BUILD-REPORT §64). Phone v3.8.0 NOT VERIFIED (expect
-  banner v3.8.0, Rust 273, Go 25, harness 585/585 `rss`).
+  in BUILD-REPORT §64). Phone v3.8.0 NOT VERIFIED. v3.8.1
+  fixes the CP3 audit MEDIUM: every compiler/CLI file read
+  is bounded and regular-file-only (FIFO/`/dev/zero`
+  imports are clean diagnostics, never hang/OOM), C lint
+  gate `-Werror`, canonical cycle chains (§65). Phone
+  v3.8.1 NOT VERIFIED (expect banner v3.8.1, Rust 274,
+  Go 26, harness 585/585 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,

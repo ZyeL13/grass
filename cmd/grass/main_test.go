@@ -556,8 +556,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.8.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.8.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.8.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.8.1", code, stdout)
 	}
 }
 
@@ -620,7 +620,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.8.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.8.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -633,8 +633,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.8.0" ||
-			lines[1] != "grassc 3.8.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.8.1" ||
+			lines[1] != "grassc 3.8.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -674,5 +674,21 @@ func TestFindGrasscEnvDirectoryRejected(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "GRASS_GRASSC") || strings.Contains(stderr, "fork/exec") {
 		t.Fatalf("unclear GRASS_GRASSC error:\n%s", stderr)
+	}
+}
+
+// TestFmtNonRegularIsCleanError — v3.8.1 MEDIUM class:
+// fmt on a /dev/zero symlink must error cleanly, not read
+// forever (bounded regular-file read).
+func TestFmtNonRegularIsCleanError(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	link := filepath.Join(dir, "zero.grass")
+	if err := os.Symlink("/dev/zero", link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	code, _, stderr := runGrass(t, bin, nil, "fmt", "--check", link)
+	if code == 0 || !strings.Contains(stderr, "not a regular file") {
+		t.Fatalf("code=%d stderr=%q, want clean non-regular error", code, stderr)
 	}
 }
