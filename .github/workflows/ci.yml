@@ -78,7 +78,7 @@ jobs:
           test -z "$(gofmt -l .)"
 
       - name: Lint C runtimes (gcc -Wall -Wextra -Werror)
-        run: gcc -Wall -Wextra -Werror -fsyntax-only compiler/src/json_runtime.c compiler/src/http_runtime.c compiler/src/sys_runtime.c
+        run: gcc -Wall -Wextra -Werror -fsyntax-only compiler/src/*_runtime.c
 
       - name: Run full test suite
         run: ./scripts/test.sh
