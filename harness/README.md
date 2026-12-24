@@ -12,8 +12,10 @@ JSON shapes in v2.2.0, >=16-key JSON leak shapes in v2.2.3 (569
 programs), deterministic usable-pack string shapes in v2.4.0
 (576 programs; args/env/file/HTTP depend on the host and stay
 outside the harness bound), error-ergonomics shapes in
-v3.6.0 CP1 (582 programs) and JSON-construction shapes in
-v3.7.0 CP2 (585 programs). No
+v3.6.0 CP1 (582 programs), JSON-construction shapes in
+v3.7.0 CP2 (585 programs), data-structure shapes in
+v3.9.0 CP4 (589 programs), and float shapes in v3.10.0
+CP5 (614 programs). No
 compiler code is touched by this directory.
 
 ## Files
@@ -38,11 +40,12 @@ compiler code is touched by this directory.
   defs (`=>` and block, `return`, recursion), `main`,
   `:=`/`let`/`let mut`/assign/index-assign, if/else/else-if
   (statement and expression), while, for-in, break/continue,
-  print, int/string/bool/array/map literals, indexing, `len`,
+  print, int/float/string/bool/array/map literals, indexing, `len`,
   `push`, `has`, `del`, arithmetic/comparison/`&&`/`||`/unary,
   `#` comments. JSON (v2.2.0): a `JsonVal` tree mirroring the
-  runtime grammar, limits and error messages (integer-only
-  numbers, 128 nesting, duplicate keys last-wins); error byte
+  runtime grammar, limits and error messages (integer and
+  float number kinds, strict accessors, 128 nesting,
+  duplicate keys last-wins); error byte
   positions assume ASCII at the error point.
 
   ```bash
@@ -70,13 +73,13 @@ compiler code is touched by this directory.
   separately; each failure shows source, expected vs actual.
   Gate integrity (v2.1.2, audit RC-3): duplicate program names
   refuse the run; the full gate (`--corpus --leak`, no `--limit`)
-  asserts exact counts per kind (462 enum + 12 negative + 68 corpus
-  + 43 leak = 585), so deleting a corpus file or template row
+  asserts exact counts per kind (476 enum + 18 negative + 72 corpus
+  + 48 leak = 614), so deleting a corpus file or template row
   fails loudly instead of shrinking the gate; `--limit` prints a
   PARTIAL RUN warning and skips the count assertion — it is a dev
   loop, never the acceptance gate.
 
-- `corpus/` — 68 programs: 44 audit shapes, rounds 4–11
+- `corpus/` — 72 programs: 44 audit shapes, rounds 4–11
   (`r<round>_<id>.grass`), 6 map shapes (`map_*.grass`, v2.1.0),
   2 v2.1-audit F1 shapes (`r212_f1*.grass`, v2.1.2), 4 JSON
   shapes (`json_*.grass`, v2.2.0), 4 usable-pack string
@@ -93,7 +96,9 @@ compiler code is touched by this directory.
   test), plus 1 JSON-construction shape (v3.7.0:
   constructors + functional json_set/json_push alias/copy
   semantics deterministic; depth/string caps and
-  wrong-kind fatals are Rust tests);
+  wrong-kind fatals are Rust tests), plus 2 data-structure
+  shapes (v3.9.0 CP4) and 2 float shapes (v3.10.0 CP5:
+  `float_ops.grass`, `json_float.grass`);
   expected output from the oracle, never hand-written.
   See `corpus/README.md` for sources and the
   compile-error-by-design shapes deliberately skipped.
@@ -103,8 +108,8 @@ compiler code is touched by this directory.
 
 ## Enumeration bound (what "exhaustive" means here)
 
-462 generated programs (438 placement-grammar + 24 JSON), plus
-12 compile-error-expected negatives:
+476 generated programs (438 placement-grammar + 24 JSON +
+14 float), plus 18 compile-error-expected negatives:
 
 - **Producers** (15): element read, `first`, `id(elem)`,
   `[m[0]][0]`, `wrap(m[0])[0]`, `push([], m[0])[0]`, if-value
@@ -165,6 +170,14 @@ compiler code is touched by this directory.
   stash, map self/stash — load-bearing for RC), polymorphic
   container equality, and deep-nesting/flat-chain diagnostics
   (audit RC-1). Compile must fail cleanly with the named substring.
+  Plus JSON mixing negatives and, since v3.10.0 CP5, float
+  negatives: int/float mixing, non-finite/malformed float
+  literals, polymorphic equality at float, float index.
+- **Float shapes** (14, v3.10.0 CP5): literals, IEEE
+  arithmetic/division-by-zero/NaN, fmod, comparisons,
+  conversions, homogeneous arrays/maps, pinned/polymorphic
+  functions, deterministic printing, JSON float kind and
+  its strict-accessor runtime errors.
 
 Bound statement: ≤2 helper functions + `main`, ≤~10 statements in
 main, container depth ≤3, exactly one suspect value placed in exactly
@@ -189,13 +202,16 @@ not closed by assertion.
 
 ## Leak mode
 
-`--leak` adds 43 loop-amplified variants (18 array + 8 map + 8 JSON incl. 2 >=16-key hash-index shapes + 4
+`--leak` adds 48 loop-amplified variants (18 array + 8 map + 8 JSON incl. 2 >=16-key hash-index shapes + 4
 deep-nesting past the old shape word's ~62-level overflow ceiling
 (array/map/mixed/polymorphic depth 70, audit F2) + 1 F1
 for-name-reuse leak shape + 2 error-ergonomics shapes
 (v3.6.0) + 2 JSON-construction shapes (v3.7.0: both
 json_set branches + json_push, and a >=16-key copy whose
-rebuilt hash index must free exactly once)): the suspect shape
+rebuilt hash index must free exactly once) + 2 CP4
+data-structure shapes (map hash index, push reuse) + 3 CP5
+float shapes (float array/map, JSON float, float %/push)):
+the suspect shape
 repeated 4× per iteration (locals renamed per repeat — Grass
 rejects redeclaration) for 200,000 iterations, run under
 leak enforcement (default cap 16384 KB): `ulimit -v` (RLIMIT_AS)
@@ -227,7 +243,7 @@ comments) marks named leak failures as allowed — that is where
 the announced (b)(1) unproven-type-element corner goes if RC
 retains it, so the allowance is explicit and reviewable, never a
 silent skip. (RC as shipped needs no allowance: shape tagging is
-exact, so the gate is 585/585 with zero allow-leak entries.)
+exact, so the gate is 614/614 with zero allow-leak entries.)
 
 ## Integrating into the test suite
 

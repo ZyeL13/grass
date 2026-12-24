@@ -165,6 +165,7 @@ pub enum JsonOp {
     Len,
     Has,
     AsInt,
+    AsFloat,
     AsString,
     AsBool,
     IsNull,
@@ -184,6 +185,7 @@ pub enum JsonOp {
     Null,
     FromString,
     FromInt,
+    FromFloat,
     FromBool,
     Set,
     Push,
@@ -200,6 +202,7 @@ impl JsonOp {
             JsonOp::Len => "json_len",
             JsonOp::Has => "json_has",
             JsonOp::AsInt => "json_as_int",
+            JsonOp::AsFloat => "json_as_float",
             JsonOp::AsString => "json_as_string",
             JsonOp::AsBool => "json_as_bool",
             JsonOp::IsNull => "json_is_null",
@@ -212,6 +215,7 @@ impl JsonOp {
             JsonOp::Null => "json_null",
             JsonOp::FromString => "json_from_string",
             JsonOp::FromInt => "json_from_int",
+            JsonOp::FromFloat => "json_from_float",
             JsonOp::FromBool => "json_from_bool",
             JsonOp::Set => "json_set",
             JsonOp::Push => "json_push",
@@ -242,6 +246,7 @@ impl JsonOp {
             | JsonOp::Null
             | JsonOp::FromString
             | JsonOp::FromInt
+            | JsonOp::FromFloat
             | JsonOp::FromBool => false,
             JsonOp::Push => true,
             JsonOp::Set => i != 1,
@@ -315,6 +320,12 @@ pub enum SysOp {
     AppendFile,
     ReadStdin,
     FormatMs,
+    /// Float conversions (v3.10, CP5): to_float(n) /
+    /// float_to_int(x). Lowered in codegen (fcvt), never a
+    /// sys-runtime call, so a float-only program links no C
+    /// for the conversions themselves.
+    ToFloat,
+    FloatToInt,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -349,6 +360,8 @@ impl SysOp {
             SysOp::AppendFile => "append_file",
             SysOp::ReadStdin => "read_stdin",
             SysOp::FormatMs => "format_ms",
+            SysOp::ToFloat => "to_float",
+            SysOp::FloatToInt => "float_to_int",
             SysOp::StrEq => "str_eq",
         }
     }
@@ -381,6 +394,14 @@ pub enum Expr {
     #[allow(dead_code)]
     IntLit {
         value: i64,
+        line: usize,
+        column: usize,
+    },
+    /// An f64 float literal (v3.10, CP5): `1.5`, `1e3`. The
+    /// parser rejects a literal that overflows to infinity.
+    #[allow(dead_code)]
+    FloatLit {
+        value: f64,
         line: usize,
         column: usize,
     },
@@ -631,6 +652,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonLen => "'json_len'".to_string(),
         TokenKind::JsonHas => "'json_has'".to_string(),
         TokenKind::JsonAsInt => "'json_as_int'".to_string(),
+        TokenKind::JsonAsFloat => "'json_as_float'".to_string(),
         TokenKind::JsonAsString => "'json_as_string'".to_string(),
         TokenKind::JsonAsBool => "'json_as_bool'".to_string(),
         TokenKind::JsonIsNull => "'json_is_null'".to_string(),
@@ -673,12 +695,16 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonNull => "'json_null'".to_string(),
         TokenKind::JsonFromString => "'json_from_string'".to_string(),
         TokenKind::JsonFromInt => "'json_from_int'".to_string(),
+        TokenKind::JsonFromFloat => "'json_from_float'".to_string(),
         TokenKind::JsonFromBool => "'json_from_bool'".to_string(),
         TokenKind::JsonSet => "'json_set'".to_string(),
         TokenKind::JsonPush => "'json_push'".to_string(),
         TokenKind::Import => "'import'".to_string(),
+        TokenKind::ToFloat => "'to_float'".to_string(),
+        TokenKind::FloatToInt => "'float_to_int'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
+        TokenKind::Float(s) => format!("float '{}'", s),
         TokenKind::Str(_) => "a string".to_string(),
         TokenKind::LParen => "'('".to_string(),
         TokenKind::RParen => "')'".to_string(),
@@ -1581,7 +1607,26 @@ impl<'a> Parser<'a> {
                     tok.line,
                     tok.column,
                     format!(
-                        "number '{}' is too large (numbers are 64-bit, -9223372036854775808 to 9223372036854775807)",
+                        "integer '{}' is too large (integers are 64-bit, -9223372036854775808 to 9223372036854775807; write it with an exponent, e.g. '{}e0', for a float)",
+                        s, s
+                    ),
+                )),
+            },
+            TokenKind::Float(s) => match s.parse::<f64>() {
+                // CP5 bound: a literal that overflows f64 is a
+                // clean diagnostic, never a silent infinity.
+                // Underflow to a subnormal or zero is accepted
+                // (the value is finite and stated in README).
+                Ok(value) if value.is_finite() => Ok(Expr::FloatLit {
+                    value,
+                    line: tok.line, column: tok.column,
+                }),
+                _ => Err(Diagnostic::new(
+                    self.file,
+                    tok.line,
+                    tok.column,
+                    format!(
+                        "float literal '{}' is out of range (floats are finite 64-bit f64, up to about 1.7976931348623157e308; an overflowing literal is rejected, not rounded to infinity)",
                         s
                     ),
                 )),
@@ -1718,6 +1763,7 @@ impl<'a> Parser<'a> {
             | TokenKind::JsonLen
             | TokenKind::JsonHas
             | TokenKind::JsonAsInt
+            | TokenKind::JsonAsFloat
             | TokenKind::JsonAsString
             | TokenKind::JsonAsBool
             | TokenKind::JsonIsNull
@@ -1730,6 +1776,7 @@ impl<'a> Parser<'a> {
             | TokenKind::JsonNull
             | TokenKind::JsonFromString
             | TokenKind::JsonFromInt
+            | TokenKind::JsonFromFloat
             | TokenKind::JsonFromBool
             | TokenKind::JsonSet
             | TokenKind::JsonPush => {
@@ -1742,6 +1789,7 @@ impl<'a> Parser<'a> {
                     TokenKind::JsonLen => JsonOp::Len,
                     TokenKind::JsonHas => JsonOp::Has,
                     TokenKind::JsonAsInt => JsonOp::AsInt,
+                    TokenKind::JsonAsFloat => JsonOp::AsFloat,
                     TokenKind::JsonAsString => JsonOp::AsString,
                     TokenKind::JsonAsBool => JsonOp::AsBool,
                     TokenKind::JsonIsNull => JsonOp::IsNull,
@@ -1754,6 +1802,7 @@ impl<'a> Parser<'a> {
                     TokenKind::JsonNull => JsonOp::Null,
                     TokenKind::JsonFromString => JsonOp::FromString,
                     TokenKind::JsonFromInt => JsonOp::FromInt,
+                    TokenKind::JsonFromFloat => JsonOp::FromFloat,
                     TokenKind::JsonFromBool => JsonOp::FromBool,
                     TokenKind::JsonSet => JsonOp::Set,
                     _ => JsonOp::Push,
@@ -1849,7 +1898,9 @@ impl<'a> Parser<'a> {
             | TokenKind::RemoveFile
             | TokenKind::AppendFile
             | TokenKind::ReadStdin
-            | TokenKind::FormatMs => {
+            | TokenKind::FormatMs
+            | TokenKind::ToFloat
+            | TokenKind::FloatToInt => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1876,6 +1927,8 @@ impl<'a> Parser<'a> {
                     TokenKind::AppendFile => SysOp::AppendFile,
                     TokenKind::ReadStdin => SysOp::ReadStdin,
                     TokenKind::FormatMs => SysOp::FormatMs,
+                    TokenKind::ToFloat => SysOp::ToFloat,
+                    TokenKind::FloatToInt => SysOp::FloatToInt,
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

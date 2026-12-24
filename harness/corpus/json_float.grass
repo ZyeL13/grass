@@ -1,0 +1,10 @@
+fn main() {
+    v := json_parse("{\"price\": 1.5, \"count\": 2, \"ratio\": 2.0, \"big\": 1e3}")
+    print(json_kind(json_get(v, "price")))
+    print(json_kind(json_get(v, "count")))
+    print(json_as_float(json_get(v, "price")) * 2.0)
+    print(json_stringify(v))
+    built := json_set(json_obj(), "x", json_from_float(0.25))
+    print(json_stringify(built))
+    print(json_as_float(json_get(built, "x")))
+}

@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.9.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.10.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -490,10 +490,27 @@ penuh hilang, loop concat tetap O(n^2) dinyatakan). Tanpa
 perubahan sintaks/semantik. Diukur sebelum/sesudah lawan
 metode baseline §59: lookup map n=10000 73,5 us -> 89 ns/op,
 push n=10000 4,88 us -> 39 ns/op (§66). HP v3.9.0 belum
-terverifikasi (expect banner v3.9.0, Rust 282, Go 26,
-harness 589/589 rss). Detail: §66.
+terverifikasi. Detail: §66.
 
-**Yang belum:** verifikasi HP v3.9.0 (v3.8.x juga belum,
+**v3.10.0 — CP5 angka (float f64, bukan fixed-point):**
+tipe skalar float IEEE-754 (literal `1.5`/`1e3`, aritmetika
+`+ - * / %` fmod, perbandingan IEEE, unary `-`, print
+deterministik shortest-round-trip), array/map homogen
+float, int/float tidak pernah campur implisit (error
+menyebut `to_float(...)`/`float_to_int(...)`, konversi
+eksplisit: round-to-nearest / truncating-saturating),
+pembagian nol float = inf/nan IEEE, literal overflow
+ditolak bersih. JSON: fraksi/eksponen jadi kind float
+terpisah (`2` vs `2.0`), `json_as_float`/`json_from_float`,
+stringify roundtrip mempertahankan kind, accessor ketat
+per kind dengan fix disebut. Representasi: bit f64 di word
+skalar i64 yang sama, RC/layout/ABI tidak berubah; print
+float + `%` saja yang link runtime C kecil + `-lm`.
+Fixed-point helper ditolak (alasan §67). HP v3.10.0 belum
+terverifikasi (expect banner v3.10.0, Rust 292, Go 26,
+harness 614/614 rss). Detail: §67.
+
+**Yang belum:** verifikasi HP v3.10.0 (v3.8.x/v3.9.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
@@ -655,8 +672,9 @@ CP3 modules/import lokal Termux ✅ v3.8.0
 (`import "lib.grass"`, §64); CP4 biaya struktur
 data ✅ v3.9.0 (hash index map, capacity push,
 diukur lawan §59, §66);
-CP5 keputusan angka (float atau fixed-point, termasuk
-cerita angka JSON); CP6 testing/debugging (assertions,
+CP5 keputusan angka ✅ v3.10.0 (float f64, bukan
+fixed-point, termasuk angka JSON kind float, §67);
+CP6 testing/debugging (assertions,
 diagnostic runtime ber-lokasi); CP7 tooling (formatter,
 highlighting, LSP hanya kalau CP3 membuatnya layak);
 CP8 ekosistem (package/dependency + verifier read-only,

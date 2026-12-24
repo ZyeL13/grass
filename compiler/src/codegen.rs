@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot,
     StackSlotData, StackSlotKind, Type, Value,
@@ -117,6 +117,12 @@ struct Emitter {
     /// Usable-pack runtime helpers by op (v2.4), imported
     /// from the embedded C runtime (sys_runtime.c).
     sys_refs: HashMap<SysOp, FuncRef>,
+    /// Float runtime helpers (v3.10, CP5): deterministic
+    /// printing and fmod, from the embedded float_runtime.c.
+    /// Declared only when a program prints a float or uses
+    /// float `%`; plain float arithmetic is native code.
+    float_print_ref: Option<FuncRef>,
+    float_mod_ref: Option<FuncRef>,
     json_stringify_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
@@ -206,6 +212,9 @@ impl Emitter {
     ) -> Value {
         match expr {
             IrExpr::Int(n) => builder.ins().iconst(types::I64, *n),
+            // A float rides in the scalar word as its f64 bit
+            // pattern (CP5); only float operations reinterpret.
+            IrExpr::Float(x) => builder.ins().iconst(types::I64, x.to_bits() as i64),
             IrExpr::Str(s) => {
                 let data_id = self.strings[s];
                 let local = module.declare_data_in_func(data_id, builder.func);
@@ -213,15 +222,63 @@ impl Emitter {
             }
             IrExpr::Bool(b) => builder.ins().iconst(types::I64, *b as i64),
             IrExpr::Var { slot, .. } => self.load_slot(builder, *slot),
-            IrExpr::Neg(inner) => {
-                let v = self.emit_expr(builder, module, inner);
-                builder.ins().ineg(v)
+            IrExpr::Neg { value, is_float } => {
+                let v = self.emit_expr(builder, module, value);
+                if *is_float {
+                    let f = builder.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                    let neg = builder.ins().fneg(f);
+                    builder.ins().bitcast(types::I64, MemFlagsData::new(), neg)
+                } else {
+                    builder.ins().ineg(v)
+                }
             }
             IrExpr::Bin {
-                op, left, right, ..
+                op,
+                left,
+                right,
+                is_float,
+                ..
             } => {
                 let l = self.emit_expr(builder, module, left);
                 let r = self.emit_expr(builder, module, right);
+                if *is_float {
+                    // IEEE f64 arithmetic/comparisons (CP5):
+                    // division by zero is inf/NaN, NaN
+                    // comparisons are false (except !=), and
+                    // -0.0 == 0.0. `%` is C fmod via the float
+                    // runtime (Cranelift has no frem).
+                    let lf = builder.ins().bitcast(types::F64, MemFlagsData::new(), l);
+                    let rf = builder.ins().bitcast(types::F64, MemFlagsData::new(), r);
+                    let arith = match op {
+                        IrBinOp::Add => Some(builder.ins().fadd(lf, rf)),
+                        IrBinOp::Sub => Some(builder.ins().fsub(lf, rf)),
+                        IrBinOp::Mul => Some(builder.ins().fmul(lf, rf)),
+                        IrBinOp::Div => Some(builder.ins().fdiv(lf, rf)),
+                        IrBinOp::Mod => {
+                            let call = builder
+                                .ins()
+                                .call(self.float_mod_ref.expect("float runtime declared"), &[l, r]);
+                            return builder.inst_results(call)[0];
+                        }
+                        _ => None,
+                    };
+                    if let Some(result) = arith {
+                        return builder
+                            .ins()
+                            .bitcast(types::I64, MemFlagsData::new(), result);
+                    }
+                    let cc = match op {
+                        IrBinOp::Eq => FloatCC::Equal,
+                        IrBinOp::Ne => FloatCC::NotEqual,
+                        IrBinOp::Lt => FloatCC::LessThan,
+                        IrBinOp::Le => FloatCC::LessThanOrEqual,
+                        IrBinOp::Gt => FloatCC::GreaterThan,
+                        IrBinOp::Ge => FloatCC::GreaterThanOrEqual,
+                        _ => unreachable!("and/or lowered by rc pass"),
+                    };
+                    let b = builder.ins().fcmp(cc, lf, rf);
+                    return self.bool_to_i64(builder, b);
+                }
                 match op {
                     IrBinOp::Add => builder.ins().iadd(l, r),
                     IrBinOp::Sub => builder.ins().isub(l, r),
@@ -343,6 +400,21 @@ impl Emitter {
                 builder.inst_results(call)[0]
             }
             IrExpr::SysCall { op, args, .. } => {
+                // Float conversions (CP5) are native fcvt, not
+                // sys-runtime calls: to_float rounds to nearest
+                // (integers above 2^53 may lose precision);
+                // float_to_int truncates toward zero and
+                // saturates (NaN -> 0, overflow -> i64 bounds).
+                if matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
+                    let v = self.load_slot(builder, args[0]);
+                    return if matches!(op, SysOp::ToFloat) {
+                        let f = builder.ins().fcvt_from_sint(types::F64, v);
+                        builder.ins().bitcast(types::I64, MemFlagsData::new(), f)
+                    } else {
+                        let f = builder.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                        builder.ins().fcvt_to_sint_sat(types::I64, f)
+                    };
+                }
                 let arg_vals: Vec<Value> = args
                     .iter()
                     .map(|slot| self.load_slot(builder, *slot))
@@ -526,6 +598,17 @@ impl Emitter {
                 let fmt_ptr = self.string_ptr(builder, module, "%lld\n");
                 builder.ins().call(self.printf_ref, &[fmt_ptr, value]);
             }
+            IrType::Float => {
+                // Deterministic shortest-round-trip printing
+                // via the float runtime (CP5): variadic printf
+                // with an f64 cannot be emitted safely through
+                // Cranelift's fixed signatures (x86_64 AL).
+                let newline = builder.ins().iconst(types::I64, 1);
+                builder.ins().call(
+                    self.float_print_ref.expect("float runtime declared"),
+                    &[value, newline],
+                );
+            }
             IrType::Bool => {
                 let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, value, 0);
                 let true_ptr = self.string_ptr(builder, module, "true");
@@ -668,6 +751,13 @@ impl Emitter {
             IrType::Int => {
                 let fmt_ptr = self.string_ptr(builder, module, "%lld");
                 builder.ins().call(self.printf_ref, &[fmt_ptr, value]);
+            }
+            IrType::Float => {
+                let newline = builder.ins().iconst(types::I64, 0);
+                builder.ins().call(
+                    self.float_print_ref.expect("float runtime declared"),
+                    &[value, newline],
+                );
             }
             IrType::Str => {
                 let fmt_ptr = self.string_ptr(builder, module, "%s");
@@ -1163,6 +1253,11 @@ struct Needs {
     /// Any usable-pack builtin: the embedded C sys runtime
     /// is written out and linked in (libc only).
     sys: bool,
+    /// Printing a float (or float array/map elements) or
+    /// float `%`: the embedded C float runtime (CP5) is
+    /// written out and linked with -lm. Plain float
+    /// arithmetic/conversions/comparisons need none of it.
+    float: bool,
 }
 
 fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
@@ -1170,8 +1265,17 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
         IrExpr::Str(s) => {
             strings.insert(s.clone());
         }
-        IrExpr::Neg(inner) => collect_expr(inner, strings, needs),
-        IrExpr::Bin { left, right, .. } => {
+        IrExpr::Neg { value, .. } => collect_expr(value, strings, needs),
+        IrExpr::Bin {
+            op,
+            left,
+            right,
+            is_float,
+            ..
+        } => {
+            if *is_float && matches!(op, IrBinOp::Mod) {
+                needs.float = true;
+            }
             collect_expr(left, strings, needs);
             collect_expr(right, strings, needs);
         }
@@ -1201,10 +1305,14 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
             needs.malloc = true;
             needs.release = true;
         }
-        IrExpr::SysCall { .. } => {
-            needs.sys = true;
-            needs.malloc = true;
-            needs.release = true;
+        IrExpr::SysCall { op, .. } => {
+            // Float conversions are native fcvt (CP5): they
+            // must not drag in the sys runtime.
+            if !matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
+                needs.sys = true;
+                needs.malloc = true;
+                needs.release = true;
+            }
         }
         _ => {}
     }
@@ -1273,6 +1381,7 @@ fn collect_instrs(
                 collect_expr(value, strings, needs);
                 match value.ty() {
                     IrType::Int => needs.fmt_int = true,
+                    IrType::Float => needs.float = true,
                     IrType::Bool => needs.bool_strs = true,
                     IrType::Array(elem) | IrType::Map(elem) => {
                         needs.putchar = true;
@@ -1281,6 +1390,7 @@ fn collect_instrs(
                         }
                         match *elem {
                             IrType::Int => needs.fmt_int_bare = true,
+                            IrType::Float => needs.float = true,
                             IrType::Str => needs.fmt_str_bare = true,
                             IrType::Bool => {
                                 needs.fmt_str_bare = true;
@@ -1354,7 +1464,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
     fn expr_max(expr: &IrExpr, max: &mut usize) {
         match expr {
             IrExpr::Var { slot, .. } => *max = (*max).max(slot + 1),
-            IrExpr::Neg(inner) => expr_max(inner, max),
+            IrExpr::Neg { value, .. } => expr_max(value, max),
             IrExpr::Bin { left, right, .. } => {
                 expr_max(left, max);
                 expr_max(right, max);
@@ -1962,6 +2072,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (JsonOp::Len, "grass_json_len", vec![pointer_ty]),
             (JsonOp::Has, "grass_json_has", vec![pointer_ty, pointer_ty]),
             (JsonOp::AsInt, "grass_json_as_int", vec![pointer_ty]),
+            (JsonOp::AsFloat, "grass_json_as_float", vec![pointer_ty]),
             (JsonOp::AsString, "grass_json_as_string", vec![pointer_ty]),
             (JsonOp::AsBool, "grass_json_as_bool", vec![pointer_ty]),
             (JsonOp::IsNull, "grass_json_is_null", vec![pointer_ty]),
@@ -1990,6 +2101,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 vec![pointer_ty],
             ),
             (JsonOp::FromInt, "grass_json_from_int", vec![types::I64]),
+            (JsonOp::FromFloat, "grass_json_from_float", vec![types::I64]),
             (JsonOp::FromBool, "grass_json_from_bool", vec![types::I64]),
             (
                 JsonOp::Set,
@@ -2105,6 +2217,28 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         ids
     } else {
         HashMap::new()
+    };
+    // Float runtime helpers (v3.10, CP5): same embedded-C
+    // pattern, linked with -lm (fmod), only when a program
+    // prints a float or uses float `%`. Both take/return the
+    // f64 bit pattern in an i64 word, like every scalar.
+    let (float_print_id, float_mod_id) = if needs.float {
+        (
+            Some(declare_libc(
+                &mut module,
+                "grass_print_float",
+                &[types::I64, types::I64],
+                &[],
+            )?),
+            Some(declare_libc(
+                &mut module,
+                "grass_float_mod",
+                &[types::I64, types::I64],
+                &[types::I64],
+            )?),
+        )
+    } else {
+        (None, None)
     };
     // Program arguments for args() (v2.4): the wrapper stores
     // argc/argv here before grass.main runs; sys_runtime.c
@@ -3945,6 +4079,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                     .iter()
                     .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
                     .collect(),
+                float_print_ref: float_print_id
+                    .map(|id| module.declare_func_in_func(id, builder.func)),
+                float_mod_ref: float_mod_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),
@@ -4439,6 +4576,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         std::fs::write(&runtime_path, include_str!("sys_runtime.c"))
             .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
     }
+    if needs.float {
+        // Embedded float runtime source (v3.10, CP5), same
+        // pattern; link() adds -lm when this file is present.
+        let runtime_path = obj_path.with_extension("float_runtime.c");
+        std::fs::write(&runtime_path, include_str!("float_runtime.c"))
+            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
+    }
     let product = module.finish();
     let obj_bytes = product
         .emit()
@@ -4464,9 +4608,11 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     let json_runtime = obj_path.with_extension("json_runtime.c");
     let http_runtime = obj_path.with_extension("http_runtime.c");
     let sys_runtime = obj_path.with_extension("sys_runtime.c");
+    let float_runtime = obj_path.with_extension("float_runtime.c");
     let has_json_runtime = json_runtime.exists();
     let has_http_runtime = http_runtime.exists();
     let has_sys_runtime = sys_runtime.exists();
+    let has_float_runtime = float_runtime.exists();
     let mut cmd = Command::new(&cc);
     cmd.arg(obj_path);
     if has_json_runtime {
@@ -4478,7 +4624,14 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     if has_sys_runtime {
         cmd.arg(&sys_runtime);
     }
+    if has_float_runtime {
+        cmd.arg(&float_runtime);
+    }
     cmd.arg("-o").arg(output);
+    if has_float_runtime {
+        // fmod lives in libm on glibc/Bionic (CP5).
+        cmd.arg("-lm");
+    }
     if has_http_runtime {
         // System OpenSSL (v2.3): Termux `pkg install openssl`.
         cmd.arg("-lssl").arg("-lcrypto");
@@ -4506,6 +4659,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     if has_sys_runtime {
                         let _ = std::fs::remove_file(&sys_runtime);
                     }
+                    if has_float_runtime {
+                        let _ = std::fs::remove_file(&float_runtime);
+                    }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4523,6 +4679,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     }
     if has_sys_runtime {
         let _ = std::fs::remove_file(&sys_runtime);
+    }
+    if has_float_runtime {
+        let _ = std::fs::remove_file(&float_runtime);
     }
     if !status.success() {
         let hint = if has_http_runtime {

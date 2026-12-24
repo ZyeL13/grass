@@ -15,7 +15,7 @@
  *           cap in O(1) from child headers, never by walking
  *           a shared subtree)
  *   word 3: kind (0 null, 1 bool, 2 int, 3 string, 4 array,
- *           5 object)
+ *           5 object, 6 float)
  *   word 4: payload (int/bool value, owned string copy, or for
  *            objects a heap hash index over the keys, NULL for
  *            small objects; arrays keep 0)
@@ -50,12 +50,20 @@
  * memory by the number of distinct strings returned, the same
  * trade-off as interned map keys. json_kind returns a literal.
  *
- * Numbers are 64-bit integers only (Grass has no float type):
- * a fraction or exponent is a clean parse error naming the
- * limit, never a silent truncation. Nesting is bounded at 128
+ * Numbers (v3.10, CP5): no fraction/exponent is a 64-bit
+ * integer kind; a fraction or exponent is a distinct float
+ * kind holding the f64 bit pattern, so 2 and 2.0 stay
+ * different values and stringify round-trips each kind.
+ * Accessors are strict by kind (json_as_int on a float and
+ * json_as_float on an int are clean fatals naming the fix):
+ * converting silently would truncate or lose precision.
+ * An integer outside i64 and a float overflowing f64 are
+ * clean parse errors, never a silent conversion/infinity.
+ * Nesting is bounded at 128
  * with a clean error, so adversarial input cannot overflow the
  * stack in parse, stringify or release.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +79,8 @@ enum {
     KIND_INT = 2,
     KIND_STRING = 3,
     KIND_ARRAY = 4,
-    KIND_OBJECT = 5
+    KIND_OBJECT = 5,
+    KIND_FLOAT = 6
 };
 
 #define SHAPE_LEAF 5
@@ -103,6 +112,7 @@ static const char *kind_name(word kind) {
         case KIND_INT: return "int";
         case KIND_STRING: return "string";
         case KIND_ARRAY: return "array";
+        case KIND_FLOAT: return "float";
         default: return "object";
     }
 }
@@ -629,18 +639,64 @@ static word *parse_number(struct parser *p) {
         fail(p, "invalid number");
         return NULL;
     }
+    /* Fraction and/or exponent (v3.10, CP5): a distinct float
+     * kind. Grammar is strict JSON: '.' needs a digit after
+     * it, 'e'/'E' an optional sign then a digit. The integer
+     * magnitude overflow above is irrelevant here (1e999 is
+     * judged as a float, 999...9.0 likewise). */
+    int is_float = 0;
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        is_float = 1;
+        p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' ||
+            p->s[p->pos] > '9') {
+            fail(p, "invalid number");
+            return NULL;
+        }
+        while (p->pos < p->len && p->s[p->pos] >= '0' &&
+               p->s[p->pos] <= '9')
+            p->pos++;
+    }
     if (p->pos < p->len &&
-        (p->s[p->pos] == '.' || p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-        p->error_pos = start;
-        fail(p, "non-integer numbers are not supported "
-                "(Grass numbers are 64-bit integers)");
-        p->error_pos = start;
-        return NULL;
+        (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        is_float = 1;
+        p->pos++;
+        if (p->pos < p->len &&
+            (p->s[p->pos] == '+' || p->s[p->pos] == '-'))
+            p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' ||
+            p->s[p->pos] > '9') {
+            fail(p, "invalid number");
+            return NULL;
+        }
+        while (p->pos < p->len && p->s[p->pos] >= '0' &&
+               p->s[p->pos] <= '9')
+            p->pos++;
+    }
+    if (is_float) {
+        /* The validated token is a prefix of the NUL-terminated
+         * input and the next character cannot extend a JSON
+         * number, so strtod stops exactly at the token end.
+         * Correctly rounded by libc; -0.0 keeps its sign.
+         * Underflow to a subnormal or zero is accepted. */
+        double x = strtod((const char *)p->s + start, NULL);
+        if (isinf(x)) {
+            p->error_pos = start;
+            fail(p, "float out of range "
+                    "(Grass floats are finite 64-bit f64, up to "
+                    "about 1.7976931348623157e308)");
+            p->error_pos = start;
+            return NULL;
+        }
+        word bits;
+        memcpy(&bits, &x, sizeof bits);
+        return new_node(KIND_FLOAT, 0, bits, 0, 0);
     }
     if (overflow) {
         p->error_pos = start;
         fail(p, "integer out of range "
-                "(Grass numbers are 64-bit integers)");
+                "(Grass integers are 64-bit; write a fraction "
+                "or exponent for a float)");
         p->error_pos = start;
         return NULL;
     }
@@ -873,6 +929,128 @@ word *grass_json_parse(const char *text) {
     exit(1);
 }
 
+/* ---- float formatting (v3.10, CP5) ----
+ * The same shortest-round-trip algorithm as float_runtime.c
+ * (print) and harness/oracle.py, so print, json_stringify
+ * and the oracle agree byte for byte and a float always
+ * stringifies with a fraction or exponent (2.0, 1e+16),
+ * preserving its kind on reparse. Float nodes are always
+ * finite (parse rejects overflow, json_from_float rejects
+ * non-finite), so stringify never emits invalid JSON. */
+static double bits_to_double(word bits) {
+    double x;
+    memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
+static word double_to_bits(double x) {
+    word bits;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+/* Format x into buf (at least 64 bytes) per the header rule. */
+static void format_float(double x, char *buf, size_t cap) {
+    if (isnan(x)) {
+        snprintf(buf, cap, "nan");
+        return;
+    }
+    if (isinf(x)) {
+        snprintf(buf, cap, "%sinf", signbit(x) ? "-" : "");
+        return;
+    }
+    if (x == 0.0) {
+        snprintf(buf, cap, "%s0.0", signbit(x) ? "-" : "");
+        return;
+    }
+    char text[64];
+    int precision = 17;
+    for (int p = 1; p <= 17; p++) {
+        snprintf(text, sizeof text, "%.*g", p, x);
+        if (double_to_bits(strtod(text, NULL)) == double_to_bits(x)) {
+            precision = p;
+            break;
+        }
+    }
+    snprintf(text, sizeof text, "%.*g", precision, x);
+    char *e = strchr(text, 'e');
+    if (e == NULL) {
+        /* Fixed notation; add the fraction when %g dropped it
+         * (2 -> 2.0) so the value reads as a float. */
+        if (strchr(text, '.') == NULL) {
+            snprintf(buf, cap, "%s.0", text);
+        } else {
+            snprintf(buf, cap, "%s", text);
+        }
+        return;
+    }
+    long exponent = strtol(e + 1, NULL, 10);
+    if (exponent < -4 || exponent >= 16) {
+        /* Scientific notation, as %g wrote it (signed,
+         * at-least-two-digit exponent). */
+        snprintf(buf, cap, "%s", text);
+        return;
+    }
+    /* Ordinary magnitude in scientific dress (1e+02 for
+     * 100.0): rewrite the mantissa digits in fixed notation.
+     * The decimal point sits after (exponent + 1) digits of
+     * the mantissa digit string. */
+    char digits[24];
+    size_t ndigits = 0;
+    int negative = 0;
+    for (const char *p = text; p < e; p++) {
+        if (*p == '-') {
+            negative = 1;
+        } else if (*p != '.') {
+            digits[ndigits++] = *p;
+        }
+    }
+    digits[ndigits] = '\0';
+    long point = exponent + 1;
+    char *out = buf;
+    char *end = buf + cap - 1;
+    if (negative && out < end) {
+        *out++ = '-';
+    }
+    if (point <= 0) {
+        /* 0.000ddd */
+        const char *prefix = "0.";
+        while (*prefix && out < end) {
+            *out++ = *prefix++;
+        }
+        for (long i = 0; i < -point && out < end; i++) {
+            *out++ = '0';
+        }
+        for (size_t i = 0; i < ndigits && out < end; i++) {
+            *out++ = digits[i];
+        }
+    } else if ((size_t)point >= ndigits) {
+        /* ddd000.0 */
+        for (size_t i = 0; i < ndigits && out < end; i++) {
+            *out++ = digits[i];
+        }
+        for (long i = (long)ndigits; i < point && out < end; i++) {
+            *out++ = '0';
+        }
+        const char *suffix = ".0";
+        while (*suffix && out < end) {
+            *out++ = *suffix++;
+        }
+    } else {
+        /* dd.ddd */
+        for (long i = 0; i < point && out < end; i++) {
+            *out++ = digits[i];
+        }
+        if (out < end) {
+            *out++ = '.';
+        }
+        for (size_t i = (size_t)point; i < ndigits && out < end; i++) {
+            *out++ = digits[i];
+        }
+    }
+    *out = '\0';
+}
+
 /* ---- stringify ---- */
 static void write_escaped(struct buf *b, const char *text) {
     buf_putc(b, '"');
@@ -901,7 +1079,7 @@ static void write_escaped(struct buf *b, const char *text) {
 
 static void write_value(struct buf *b, const word *node) {
     word len = node[1], kind = node[3];
-    char tmp[32];
+    char tmp[64];
     switch (kind) {
         case KIND_NULL:
             buf_push(b, "null", 4);
@@ -914,6 +1092,11 @@ static void write_value(struct buf *b, const word *node) {
             int n = snprintf(tmp, sizeof(tmp), "%lld",
                              (long long)node[4]);
             buf_push(b, tmp, (size_t)n);
+            break;
+        }
+        case KIND_FLOAT: {
+            format_float(bits_to_double(node[4]), tmp, sizeof(tmp));
+            buf_push(b, tmp, strlen(tmp));
             break;
         }
         case KIND_STRING:
@@ -1018,8 +1201,30 @@ word grass_json_len(const word *node) {
 }
 
 word grass_json_as_int(const word *node) {
+    if (node[3] == KIND_FLOAT) {
+        /* Strict by kind (CP5): converting would truncate /
+         * saturate silently, so name the explicit fix. */
+        fflush(stdout);
+        fputs("grass: json_as_int needs an int (found float; "
+              "use json_as_float(v), then float_to_int(...) if "
+              "truncation is intended)\n", stderr);
+        exit(1);
+    }
     if (node[3] != KIND_INT) wrong_kind("json_as_int", "an int", node);
     return node[4];
+}
+
+word grass_json_as_float(const word *node) {
+    if (node[3] == KIND_INT) {
+        fflush(stdout);
+        fputs("grass: json_as_float needs a float (found int; "
+              "use to_float(json_as_int(v)) if conversion is "
+              "intended)\n", stderr);
+        exit(1);
+    }
+    if (node[3] != KIND_FLOAT)
+        wrong_kind("json_as_float", "a float", node);
+    return node[4]; /* f64 bit pattern in the scalar word */
 }
 
 const char *grass_json_as_string(const word *node) {
@@ -1103,6 +1308,17 @@ word *grass_json_from_string(const char *text) {
 
 word *grass_json_from_int(word value) {
     return new_node(KIND_INT, 0, value, 0, 0);
+}
+
+word *grass_json_from_float(word bits) {
+    /* JSON has no inf/nan (CP5): refuse rather than emit a
+     * value stringify could not write as valid JSON. */
+    if (!isfinite(bits_to_double(bits)))
+        construct_fatal(
+            "grass: json_from_float needs a finite float "
+            "(JSON has no inf/nan; check the value before "
+            "constructing)\n");
+    return new_node(KIND_FLOAT, 0, bits, 0, 0);
 }
 
 word *grass_json_from_bool(word value) {

@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.9.0";
+const VERSION: &str = "3.10.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.9.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.10.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -39,7 +39,7 @@ fn usage() -> String {
          grammar (untyped functions, let/mut, arrays, maps, push/for, block functions):\n\
          \x20 fn square(x) => x * x     # a function: no types, one expression\n\
          \x20 fn main() {{\n\
-         \x20     x := 40 + 2            # declare mutable (64-bit integer)\n\
+         \x20     x := 40 + 2            # declare mutable (64-bit integer; 1.5 / 1e3 are f64 floats)\n\
          \x20     let y = 7              # declare immutable\n\
          \x20     print(square(x))       # call a function, print its result\n\
          \x20     if x >= 42 {{\n\
@@ -1131,7 +1131,7 @@ mod tests {
         assert!(
             diags[0]
                 .message
-                .contains("is a number but this value is a string"),
+                .contains("is an integer but this value is a string"),
             "{diags:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1146,7 +1146,12 @@ mod tests {
             "fn main() {\n    print(\"a\" + \"b\")\n}\n",
         );
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("string + must fail");
-        assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
+        assert!(
+            diags[0]
+                .message
+                .contains("needs two integers or two floats"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1391,7 +1396,12 @@ mod tests {
         );
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("conflicting uses must fail");
-        assert!(diags[0].message.contains("needs numbers"), "{diags:?}");
+        assert!(
+            diags[0]
+                .message
+                .contains("needs two integers or two floats"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1617,7 +1627,7 @@ mod tests {
         let diags =
             compile_file(&input, &dir.join("out"), false).expect_err("indexing a number must fail");
         assert!(
-            diags[0].message.contains("cannot index a number"),
+            diags[0].message.contains("cannot index an integer"),
             "{diags:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1701,7 +1711,7 @@ mod tests {
             "fn f(x) => g(x)\nfn g(y) => y * 2\nfn main() { print(f(\"hi\")) }\n",
         );
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("f(\"hi\") must fail");
-        assert!(diags[0].message.contains("expects a number"), "{diags:?}");
+        assert!(diags[0].message.contains("expects an integer"), "{diags:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2685,7 +2695,7 @@ mod tests {
             ),
             (
                 "fn main() { m := {\"a\": 1, \"b\": \"x\"}; print(m) }",
-                "1:32: map values must all have the same type (found a number and a string; Grass maps are homogeneous — use json_parse for mixed JSON values)",
+                "1:32: map values must all have the same type (found an integer and a string; Grass maps are homogeneous — use json_parse for mixed JSON values)",
             ),
         ];
         for (src, expected) in cases {
@@ -4405,12 +4415,12 @@ mod tests {
              "grass: json key not found: \"k\"\n"),
             ("json-err-at", "fn main() { print(json_at(json_parse(\"[1] \"), 5)) }\n",
              "grass: json index 5 out of bounds (array length 1)\n"),
-            ("json-err-float", "fn main() { print(json_parse(\"1.5\")) }\n",
-             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
-            ("json-err-exp", "fn main() { print(json_parse(\"1e3\")) }\n",
-             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
+            ("json-err-float-overflow", "fn main() { print(json_parse(\"1e999\")) }\n",
+             "grass: json parse error at byte 0: float out of range (Grass floats are finite 64-bit f64, up to about 1.7976931348623157e308)\n"),
+            ("json-err-float-invalid", "fn main() { print(json_parse(\"1.\")) }\n",
+             "grass: json parse error at byte 2: invalid number\n"),
             ("json-err-overflow", "fn main() { print(json_parse(\"9223372036854775808\")) }\n",
-             "grass: json parse error at byte 0: integer out of range (Grass numbers are 64-bit integers)\n"),
+             "grass: json parse error at byte 0: integer out of range (Grass integers are 64-bit; write a fraction or exponent for a float)\n"),
             ("json-err-trailing", "fn main() { print(json_parse(\"1 2\")) }\n",
              "grass: json parse error at byte 2: trailing characters after the JSON value\n"),
             ("json-err-len", "fn main() { print(json_len(json_parse(\"3\"))) }\n",
@@ -4438,7 +4448,7 @@ mod tests {
             (
                 "json-mix-add",
                 "fn main() { v := json_parse(\"1\") print(v + 1) }\n",
-                "needs numbers on both sides (found a JSON value",
+                "needs two integers or two floats (found a JSON value",
             ),
             (
                 "json-mix-eq",
@@ -5334,7 +5344,7 @@ int main(int argc, char **argv) {
             (
                 "http-mix-add",
                 "fn main() { r := http_get(\"https://x\") print(r + 1) }\n",
-                "needs numbers on both sides (found a JSON value",
+                "needs two integers or two floats (found a JSON value",
             ),
             (
                 "http-mix-len",
@@ -5523,8 +5533,8 @@ int main(int argc, char **argv) {
              "grass: index 9 out of bounds (array length 1)\n"),
             ("fatal-key", "fn main() { m := {\"a\": 1} print(m[\"z\"]) }\n",
              "grass: key not found: \"z\"\n"),
-            ("fatal-json", "fn main() { print(json_parse(\"1.5\")) }\n",
-             "grass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n"),
+            ("fatal-json", "fn main() { print(json_parse(\"1e999\")) }\n",
+             "grass: json parse error at byte 0: float out of range (Grass floats are finite 64-bit f64, up to about 1.7976931348623157e308)\n"),
             ("fatal-join", "fn main() { s := \"x\" i := 0 while i < 24 { s = concat(s, s) i = i + 1 } print(join([s, s], \",\")) }\n",
              "grass: join result too large (limit 16 MiB)\n"),
         ] {
@@ -5590,8 +5600,8 @@ int main(int argc, char **argv) {
             ),
             (
                 "ord-json",
-                "fn main() { print(\"before\") print(json_parse(\"1.5\")) }\n",
-                "before\ngrass: json parse error at byte 0: non-integer numbers are not supported (Grass numbers are 64-bit integers)\n",
+                "fn main() { print(\"before\") print(json_parse(\"1e999\")) }\n",
+                "before\ngrass: json parse error at byte 0: float out of range (Grass floats are finite 64-bit f64, up to about 1.7976931348623157e308)\n",
             ),
             (
                 "ord-key",
@@ -6635,17 +6645,17 @@ fn main() {
             (
                 "c-from-string-type",
                 "fn main() { print(json_from_string(1)) }\n",
-                "json_from_string(...) argument must be a string (found a number",
+                "json_from_string(...) argument must be a string (found an integer",
             ),
             (
                 "c-from-int-type",
                 "fn main() { print(json_from_int(\"x\")) }\n",
-                "json_from_int(...) argument must be a number (found a string",
+                "json_from_int(...) argument must be an integer (found a string",
             ),
             (
                 "c-from-bool-type",
                 "fn main() { print(json_from_bool(1)) }\n",
-                "json_from_bool(...) argument must be a bool (found a number",
+                "json_from_bool(...) argument must be a bool (found an integer",
             ),
             (
                 "c-from-string-none",
@@ -6655,17 +6665,17 @@ fn main() {
             (
                 "c-set-first",
                 "fn main() { print(json_set(1, \"k\", json_null())) }\n",
-                "json_set(...) first argument (object) must be a JSON value (found a number",
+                "json_set(...) first argument (object) must be a JSON value (found an integer",
             ),
             (
                 "c-set-second",
                 "fn main() { print(json_set(json_obj(), 1, json_null())) }\n",
-                "json_set(...) second argument (key) must be a string (found a number",
+                "json_set(...) second argument (key) must be a string (found an integer",
             ),
             (
                 "c-set-third",
                 "fn main() { print(json_set(json_obj(), \"k\", 1)) }\n",
-                "json_set(...) third argument (value) must be a JSON value (found a number; wrap",
+                "json_set(...) third argument (value) must be a JSON value (found an integer; wrap",
             ),
             (
                 "c-set-two",
@@ -6680,7 +6690,7 @@ fn main() {
             (
                 "c-push-first",
                 "fn main() { print(json_push(1, json_null())) }\n",
-                "json_push(...) first argument (array) must be a JSON value (found a number",
+                "json_push(...) first argument (array) must be a JSON value (found an integer",
             ),
             (
                 "c-push-second",
@@ -6775,7 +6785,7 @@ fn main() {
             (
                 "u-sleep",
                 "fn main() { print(sleep_ms(\"x\")) }\n",
-                "sleep_ms(...) needs a number",
+                "sleep_ms(...) needs an integer",
             ),
             (
                 "u-concat",
@@ -6805,7 +6815,7 @@ fn main() {
             (
                 "u-exit",
                 "fn main() { print(exit_code(\"x\")) }\n",
-                "exit_code(...) needs a number",
+                "exit_code(...) needs an integer",
             ),
             (
                 "u-eprint",
@@ -6815,7 +6825,7 @@ fn main() {
             (
                 "u-tostring",
                 "fn main() { print(to_string(\"x\")) }\n",
-                "to_string(...) needs a number",
+                "to_string(...) needs an integer",
             ),
             (
                 "u-split",
@@ -6845,12 +6855,12 @@ fn main() {
             (
                 "u-substring-start",
                 "fn main() { print(substring(\"abc\", \"0\", 1)) }\n",
-                "substring(...) needs a number",
+                "substring(...) needs an integer",
             ),
             (
                 "u-substring-end",
                 "fn main() { print(substring(\"abc\", 0, true)) }\n",
-                "substring(...) needs a number",
+                "substring(...) needs an integer",
             ),
             (
                 "u-replace",
@@ -6895,7 +6905,7 @@ fn main() {
             (
                 "u-format-ms",
                 "fn main() { print(format_ms(\"x\")) }\n",
-                "format_ms(...) needs a number",
+                "format_ms(...) needs an integer",
             ),
             (
                 "u-geth",
@@ -8277,5 +8287,259 @@ fn main() {
             elapsed < std::time::Duration::from_secs(1),
             "push perf gate: {elapsed:?} for 20 builds of 20000 by push"
         );
+    }
+
+    // ---- CP5 numbers: f64 float scalar (v3.10.0) ----
+    // Fail-at-base: every program below uses float literals or
+    // the new builtins, which the v3.9.0 lexer/parser reject.
+
+    #[test]
+    fn cp5_float_literals_and_arithmetic() {
+        let (stdout, code) = compile_and_run(
+            "cp5-float-arith",
+            "fn main() {\n print(1.5)\n print(1e3)\n print(1.5e-3)\n print(1E+3)\n print(1.5 + 2.25)\n print(5.0 - 8.0)\n print(2.5 * 4.0)\n print(7.0 / 2.0)\n print(-1.5)\n print(-(1.5 + 1.5))\n print(0.1 + 0.2)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1.5\n1000.0\n0.0015\n1000.0\n3.75\n-3.0\n10.0\n3.5\n-1.5\n-3.0\n0.30000000000000004\n"
+        );
+    }
+
+    #[test]
+    fn cp5_float_ieee_edges() {
+        // Division by zero is IEEE inf/nan, NaN comparisons
+        // are false except !=, -0.0 == 0.0, % is fmod
+        // (sign of the dividend).
+        let (stdout, code) = compile_and_run(
+            "cp5-float-ieee",
+            "fn main() {\n nan := 0.0 / 0.0\n print(1.0 / 0.0)\n print(-1.0 / 0.0)\n print(1.0 / -0.0)\n print(nan)\n print(nan == nan)\n print(nan != nan)\n print(nan < 1.0)\n print(nan >= 1.0)\n print(-0.0 == 0.0)\n print(5.5 % 2.0)\n print(-5.5 % 2.0)\n print(5.5 % -2.0)\n print(5.5 % 0.0)\n print(5.5 % (1.0 / 0.0))\n print((1.0 / 0.0) % 2.0)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "inf\n-inf\n-inf\nnan\nfalse\ntrue\nfalse\nfalse\ntrue\n1.5\n-1.5\n1.5\nnan\n5.5\nnan\n"
+        );
+    }
+
+    #[test]
+    fn cp5_float_print_format() {
+        // Deterministic shortest-round-trip printing: fixed
+        // notation for ordinary magnitudes, scientific at
+        // 1e16 / below 1e-4, fraction always visible.
+        let (stdout, code) = compile_and_run(
+            "cp5-float-print",
+            "fn main() {\n print(2.0)\n print(100.0)\n print(1000000.0)\n print(1234567.0)\n print(0.0001)\n print(0.00001)\n print(1e15)\n print(1e16)\n print(-0.0)\n print(1.7976931348623157e308)\n print(5e-324)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "2.0\n100.0\n1000000.0\n1234567.0\n0.0001\n1e-05\n1000000000000000.0\n1e+16\n-0.0\n1.7976931348623157e+308\n5e-324\n"
+        );
+    }
+
+    #[test]
+    fn cp5_float_containers_and_functions() {
+        let (stdout, code) = compile_and_run(
+            "cp5-float-containers",
+            "fn double(x) => x * 2.0\nfn id(x) => x\nfn main() {\n a := [1.5, 2.0]\n a = push(a, 0.25)\n a[0] = 9.5\n print(a)\n print(a[1] + a[2])\n m := {\"x\": 0.5, \"y\": 2.0}\n print(m)\n print(m[\"x\"] + m[\"y\"])\n for v in a { print(v) }\n print(double(1.5))\n print(id(2.5))\n print(id(3))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "[9.5, 2.0, 0.25]\n2.25\n{\"x\": 0.5, \"y\": 2.0}\n2.5\n9.5\n2.0\n0.25\n3.0\n2.5\n3\n"
+        );
+    }
+
+    #[test]
+    fn cp5_float_conversions() {
+        // to_float rounds to nearest (2^53+1 loses the 1);
+        // float_to_int truncates toward zero and saturates.
+        let (stdout, code) = compile_and_run(
+            "cp5-float-convert",
+            "fn main() {\n print(to_float(3))\n print(to_float(-7))\n print(to_float(9007199254740993))\n print(float_to_int(2.9))\n print(float_to_int(-2.9))\n print(float_to_int(0.0 / 0.0))\n print(float_to_int(1.0 / 0.0))\n print(float_to_int(-1.0 / 0.0))\n print(float_to_int(9223372036854775807.0))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "3.0\n-7.0\n9007199254740992.0\n2\n-2\n0\n9223372036854775807\n-9223372036854775808\n9223372036854775807\n"
+        );
+    }
+
+    #[test]
+    fn cp5_float_mixing_is_compile_error() {
+        for (name, src, needle) in [
+            (
+                "cp5-mix-add",
+                "fn main() { print(1 + 1.5) }\n",
+                "cannot mix an integer and a float",
+            ),
+            (
+                "cp5-mix-eq",
+                "fn main() { print(1 == 1.0) }\n",
+                "to_float(...) or float_to_int(...)",
+            ),
+            (
+                "cp5-mix-array",
+                "fn main() { a := [1.5, 2] print(a) }\n",
+                "array elements must all have the same type",
+            ),
+            (
+                "cp5-mix-map",
+                "fn main() { m := {\"a\": 1.5, \"b\": 2} print(m) }\n",
+                "map values must all have the same type",
+            ),
+            (
+                "cp5-mix-assign",
+                "fn main() { x := 1.5 x = 2 }\n",
+                "to_float(...) or float_to_int(...)",
+            ),
+            (
+                "cp5-mix-index",
+                "fn main() { a := [1.5] print(a[0.0]) }\n",
+                "an array index must be an integer",
+            ),
+            (
+                "cp5-mix-json-from",
+                "fn main() { print(json_from_int(1.5)) }\n",
+                "json_from_float(...)",
+            ),
+            (
+                "cp5-mix-to-float",
+                "fn main() { print(to_float(1.5)) }\n",
+                "to_float(...) needs an integer",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "bad.grass", src);
+            let diags = compile_file(&input, &dir.join("out"), false)
+                .expect_err("int/float mixing must fail");
+            assert!(
+                diags[0].message.contains(needle),
+                "{name}: {:?} lacks {needle:?}",
+                diags[0].message
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn cp5_float_literal_bounds() {
+        // Overflow to infinity is a clean diagnostic;
+        // underflow to zero/subnormal is accepted; malformed
+        // forms name the fix.
+        for (name, src, needle) in [
+            (
+                "cp5-lit-overflow",
+                "fn main() { print(1e999) }\n",
+                "float literal '1e999' is out of range",
+            ),
+            (
+                "cp5-lit-dot",
+                "fn main() { print(1.) }\n",
+                "digit after '.'",
+            ),
+            (
+                "cp5-lit-leading-dot",
+                "fn main() { print(.5) }\n",
+                "write '0.5', not '.5'",
+            ),
+            (
+                "cp5-lit-exp-sign",
+                "fn main() { print(1e+) }\n",
+                "digit after the sign",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "bad.grass", src);
+            let diags = compile_file(&input, &dir.join("out"), false)
+                .expect_err("bad float literal must fail");
+            assert!(
+                diags[0].message.contains(needle),
+                "{name}: {:?} lacks {needle:?}",
+                diags[0].message
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let (stdout, code) = compile_and_run(
+            "cp5-lit-underflow",
+            "fn main() { print(1e-999) print(-1e-999) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("0.0\n-0.0\n", 0));
+    }
+
+    #[test]
+    fn cp5_json_float_kind_roundtrip() {
+        let (stdout, code) = compile_and_run(
+            "cp5-json-float",
+            "fn main() {\n v := json_parse(\"{\\\"a\\\": 1.5, \\\"b\\\": 2, \\\"c\\\": 2.0, \\\"d\\\": 1e3, \\\"e\\\": -0.0}\")\n print(json_kind(json_get(v, \"a\")))\n print(json_kind(json_get(v, \"b\")))\n print(json_as_float(json_get(v, \"a\")))\n print(json_stringify(v))\n print(json_stringify(json_from_float(2.0)))\n print(json_as_float(json_parse(\"-0.0\")))\n print(json_parse(\"[1.5, 2]\"))\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "float\nint\n1.5\n{\"a\":1.5,\"b\":2,\"c\":2.0,\"d\":1000.0,\"e\":-0.0}\n2.0\n-0.0\n[1.5,2]\n"
+        );
+    }
+
+    #[test]
+    fn cp5_json_float_strict_accessors() {
+        for (name, src, want) in [
+            ("cp5-json-as-int-float",
+             "fn main() { print(json_as_int(json_parse(\"1.5\"))) }\n",
+             "grass: json_as_int needs an int (found float; use json_as_float(v), then float_to_int(...) if truncation is intended)\n"),
+            ("cp5-json-as-float-int",
+             "fn main() { print(json_as_float(json_parse(\"2\"))) }\n",
+             "grass: json_as_float needs a float (found int; use to_float(json_as_int(v)) if conversion is intended)\n"),
+            ("cp5-json-from-inf",
+             "fn main() { print(json_from_float(1.0 / 0.0)) }\n",
+             "grass: json_from_float needs a finite float (JSON has no inf/nan; check the value before constructing)\n"),
+            ("cp5-json-from-nan",
+             "fn main() { print(json_from_float(0.0 / 0.0)) }\n",
+             "grass: json_from_float needs a finite float (JSON has no inf/nan; check the value before constructing)\n"),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str(), code),
+                ("", want, 1),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cp5_float_inference_defaults() {
+        // An unpinned numeric function defaults to integer
+        // (pre-float behaviour); pinning with a float literal
+        // makes it a float function. Polymorphic equality
+        // instantiated at float is refused (word compare is
+        // not IEEE equality).
+        for (name, src, needle) in [
+            (
+                "cp5-infer-int-default",
+                "fn f(x) => x + x\nfn main() { print(f(1.5)) }\n",
+                "argument to 'f' is a float but the function expects an integer",
+            ),
+            (
+                "cp5-infer-poly-eq",
+                "fn eq(a, b) => a == b\nfn main() { print(eq(1.5, 1.5)) }\n",
+                "cannot compare floats with '==' here",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "bad.grass", src);
+            let diags = compile_file(&input, &dir.join("out"), false)
+                .expect_err("inference bound must fail");
+            assert!(
+                diags[0].message.contains(needle),
+                "{name}: {:?} lacks {needle:?}",
+                diags[0].message
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let (stdout, code) = compile_and_run(
+            "cp5-infer-pinned",
+            "fn f(x) => x + 0.0\nfn g(x) => x + x\nfn main() { print(f(1.5)) print(g(2)) }\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("1.5\n4\n", 0));
     }
 }

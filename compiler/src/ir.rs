@@ -71,18 +71,26 @@ pub enum ShapeSpec {
 #[derive(Debug, Clone)]
 pub enum IrExpr {
     Int(i64),
+    /// An f64 float literal (v3.10, CP5): codegen stores its
+    /// bit pattern in the scalar word.
+    Float(f64),
     Str(String),
     Bool(bool),
     Var {
         slot: usize,
         ty: IrType,
     },
-    Neg(Box<IrExpr>),
+    Neg {
+        value: Box<IrExpr>,
+        is_float: bool,
+    },
     Bin {
         op: IrBinOp,
         left: Box<IrExpr>,
         right: Box<IrExpr>,
         ty: IrType,
+        /// Both operands are floats: emit fadd/fcmp/... (CP5).
+        is_float: bool,
     },
     // Calls materialise via IrInstr::CallStore (value+tag slots),
     // never as a bare expression.
@@ -157,10 +165,17 @@ impl IrExpr {
     pub fn ty(&self) -> IrType {
         match self {
             IrExpr::Int(_) => IrType::Int,
+            IrExpr::Float(_) => IrType::Float,
             IrExpr::Str(_) => IrType::Str,
             IrExpr::Bool(_) => IrType::Bool,
             IrExpr::Var { ty, .. } => ty.clone(),
-            IrExpr::Neg(_) => IrType::Int,
+            IrExpr::Neg { is_float, .. } => {
+                if *is_float {
+                    IrType::Float
+                } else {
+                    IrType::Int
+                }
+            }
             IrExpr::Bin { ty, .. } => ty.clone(),
             IrExpr::Index { ty, .. } => ty.clone(),
             IrExpr::MapGet { ty, .. } => ty.clone(),

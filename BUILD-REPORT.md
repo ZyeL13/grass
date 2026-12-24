@@ -3890,8 +3890,19 @@ v3.9.0, same script, same programs, checksums identical.
 | concat | 1000 | 87.59 ms | 4379.3 ns | 66.82 ms | 3340.9 ns |
 | concat | 10000 | 966.04 ms | 48302.2 ns | 390.87 ms | 19543.6 ns |
 
-Reading: at n=10000, insert 165x, lookup 822x, push
-124x, concat 2.5x. Per-op cost is now flat in n for
+Reading (corrected 2026-12-24, CP4 audit MEDIUM
+CP4-BENCH-BEFORE-AFTER-NOT-REPRODUCIBLE): the table
+above was measured before/after in separate runs under
+unequal load and its multipliers are NOT reproducible
+claims. The auditor's interleaved A/B on one machine at
+n=10000 measured insert ~90x, lookup ~275x, push ~71x,
+concat ~1.0x (0.97-1.03x across n). Direction and
+mechanisms reproduce; exact ratios are load-sensitive
+and machine-dependent, so treat insert/lookup/push as
+order-of-magnitude wins (tens-to-hundreds x at n=10000)
+and concat as mechanism-only (~1x measured). The perf
+gates' fail-at-base is likewise machine-dependent: they
+passed at base on the auditor's machine. Per-op cost is now flat in n for
 insert/lookup/push (the n=100 insert number is dominated
 by per-repetition map allocation/free and index build at
 2000 repetitions, not by the scan). Concat per-op still
@@ -3952,7 +3963,8 @@ replace/path_join hand their malloc'd result buffer to
 the intern table instead of copying it a second time and
 freeing the original (on an intern hit the buffer is
 freed, existing entry returned). One allocation and one
-full-length copy saved per call, 2.5x at n=10000 above.
+full-length copy saved per call; interleaved A/B
+measured ~1.0x, so no concat speedup is claimed.
 Repeated concat in a loop remains O(n^2) in total length:
 each call copies and hashes the whole result and interns
 it, intermediates retained. A rope/builder type would be
@@ -4010,3 +4022,144 @@ test.sh quiet green in 3m57s wall; clippy --all-targets
 on examples, gcc -Wall -Wextra -Werror on the three C
 runtimes clean. Phone v3.9.0 NOT VERIFIED: expect banner
 v3.9.0, Rust 282, Go 26, harness 589/589 rss.
+
+## 67. CP5 — numbers: f64 float scalar (v3.10.0, 2026-12-24)
+
+Decision: Grass gets a real **f64 float scalar type**, not
+fixed-point helpers. CP5 was the numbers decision left open
+at CP0 ("float atau fixed-point, termasuk cerita angka
+JSON"); this section records the rationale and the rejected
+alternative, per the CP0 rule that the decision is written
+down before it is built on.
+
+Why f64:
+
+- **The data is already float-shaped.** JSON from real APIs
+  carries fractions and exponents (`1.5`, `1e3`); before
+  CP5 those were parse errors, which made the JSON surface
+  (CP2) unusable against exactly the payloads it exists
+  for. A numbers story that cannot represent `0.1` or
+  `1.5e-3` from the wire is not a numbers story.
+- **IEEE-754 f64 is the predictable choice.** Native on
+  x86_64 and AArch64 (Termux first-class), correctly
+  rounded parsing (Rust literal parse, libc `strtod` for
+  JSON) and formatting, and semantics every programmer can
+  look up: division by zero is inf/nan, NaN comparisons
+  are false except `!=`, `-0.0 == 0.0`. Grass states these
+  rather than inventing friendlier traps, because a trap
+  on `1.0 / 0.0` would be Grass guessing where IEEE
+  already decided.
+- **It fits the value representation.** Every Grass value
+  already travels as one i64 word with a shape tag for
+  unproven values. A float is its f64 bit pattern in that
+  word, tag scalar: RC, container layout, function ABI,
+  and map/array shapes are unchanged, and codegen bitcasts
+  only where the static type proves float. No new heap
+  kind, no boxing, no per-float allocation.
+- **Explicitness is preserved by refusing to mix.**
+  Integers and floats never convert implicitly: `1 + 1.5`,
+  `[1.5, 2]`, a float index, and strict JSON accessors are
+  errors naming `to_float(...)` / `float_to_int(...)`.
+  `to_float` rounds to nearest (integers above 2^53 may
+  lose precision — stated, not hidden); `float_to_int`
+  truncates toward zero and saturates (NaN → 0, overflow
+  → i64 bound) via Cranelift's `fcvt_to_sint_sat`, never
+  the trapping conversion. This is "asks before it
+  assumes" applied to numbers: the conversion is a
+  decision the programmer writes down.
+
+Why not fixed-point helpers (rejected):
+
+- Fixed-point needs a **scale**, and choosing one is
+  choosing a range/precision trade-off for every program
+  forever: too small a scale truncates money, too large
+  overflows counters. There is no scale that is right for
+  both prices and coordinates, and per-value scales are a
+  second type system in helper clothing.
+- It cannot represent the JSON wire format generally:
+  exponents (`1e20`, `5e-324`) and arbitrary fractions
+  have no fixed-point home; the parser would still need a
+  float kind or a lossy conversion, which is the silent
+  truncation Grass refuses.
+- Helpers are not a type: no homogeneous float
+  arrays/maps, no operators, no comparisons, no inference
+  — every operation becomes a named call with its own
+  overflow/rounding rules to document and test. The
+  surface would be larger and the semantics less standard
+  than f64, for less range.
+- The one real fixed-point advantage, exact decimal
+  arithmetic for money, is not served honestly by a
+  generic helper set either; if Grass ever needs decimal
+  money it should be a stated decimal type decision, not
+  a scale smuggled into helpers.
+
+Semantics shipped: literals `1.5`, `1e3`, `1.5e-3`
+(fraction and/or exponent; `1.` and `.5` are clean errors
+naming the fix; a literal overflowing f64, e.g. `1e999`,
+is rejected rather than rounded to infinity; underflow
+to subnormal/zero is accepted). Arithmetic `+ - * / %`,
+comparisons, unary `-`; `%` is C `fmod`, truncated
+remainder with the sign of the dividend, matching integer
+`%`. Homogeneous float arrays/maps. Inference: an unpinned
+numeric operation defaults to integer (existing programs
+unchanged; `fn f(x) => x + x` rejects `f(1.5)` with the
+mixing diagnostic — pin float with `x + 0.0` or a
+conversion), and a polymorphic comparison instantiated at
+float is refused because the polymorphic word compare is
+not IEEE equality (NaN, `-0.0`). Printing is deterministic
+shortest-round-trip (shortest decimal that parses back to
+the identical f64; fixed notation for ordinary magnitudes,
+scientific outside; `2.0`, `0.0001`, `1e+16`, `1e-05`,
+`inf`, `-inf`, `nan`), shared by `print`, container
+elements, and JSON stringify.
+
+JSON: fraction/exponent numbers parse as a distinct float
+kind, so `2` and `2.0` are different values and stringify
+round-trips the kind (`1e3` → `1000.0`). `json_as_float` /
+`json_from_float` added; accessors are strict by kind
+(`json_as_int` on a float errors naming `json_as_float(v)`
+then `float_to_int(...)`; `json_as_float` on an int names
+`to_float(json_as_int(v))`), because silent conversion
+would truncate or lose precision. `json_from_float`
+refuses non-finite values (JSON has no inf/nan). Integer
+overflow and float overflow in JSON are clean parse
+errors, never silent conversions.
+
+Implementation bounds, stated: float arithmetic,
+comparisons, negation, and conversions are native
+generated code with no runtime. Only float printing and
+float `%` link a small embedded C runtime
+(`float_runtime.c`, plus `-lm`): Cranelift has no variadic
+call support, so `printf("%g", f64)` through a fixed
+signature would be unsafe on x86_64 SysV (AL vector-count
+register), and Cranelift has no `frem` libcall — the same
+pay-only-for-what-you-use pattern as the JSON/HTTP/sys
+runtimes. Alternatives rejected: implicit int/float
+promotion (silent precision loss), always-`%.17g`
+printing (deterministic but unreadable, and `2` would not
+round-trip as a float kind), trunc-based approximate
+`fmod` (wrong at large magnitudes), trapping
+`fcvt_to_sint` (NaN/overflow would crash instead of
+saturating).
+
+Tests: +10 Rust (literals/arithmetic, IEEE edges, print
+format table incl. max f64 and min subnormal,
+containers/functions, conversions incl. 2^53 precision
+and saturation, mixing compile errors, literal bounds,
+JSON float round-trip, strict accessors, inference
+defaults). Harness: +14 float enum shapes, +6 float
+negatives, +2 corpus (`float_ops`, `json_float`), +3 leak
+shapes; the old `json_err_float` shape became
+`json_float_scalar` (`1.5` now parses), and the corpus
+JSON parse-error shape moved to float overflow (`1e999`).
+Oracle mirrors the float grammar, IEEE semantics, strict
+JSON kinds, and the print format independently.
+
+Counts: 318 tests (292 Rust + 26 Go), harness 614/614
+(476 enum + 18 negative + 72 corpus + 48 leak) VA (63.6s)
+and forced RSS (52.6s), leak-allowed 0; test.sh
+green in 3m21s wall; clippy --all-targets -D warnings,
+cargo fmt, go vet/gofmt, grass fmt --check on examples,
+gcc -Wall -Wextra -Werror on the four C runtimes clean.
+Phone v3.10.0 NOT VERIFIED: expect banner v3.10.0, Rust
+292, Go 26, harness 614/614 rss.

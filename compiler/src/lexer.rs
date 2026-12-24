@@ -57,7 +57,8 @@ pub enum TokenKind {
     /// never be shadowed. `json_parse(s)`, `json_stringify(v)`,
     /// `json_kind(v)`, `json_get(v, k)`, `json_at(v, i)`,
     /// `json_len(v)`, `json_has(v, k)`, `json_as_int(v)`,
-    /// `json_as_string(v)`, `json_as_bool(v)`, `json_is_null(v)`.
+    /// `json_as_float(v)` (v3.10, CP5), `json_as_string(v)`,
+    /// `json_as_bool(v)`, `json_is_null(v)`.
     JsonParse,
     JsonStringify,
     JsonKind,
@@ -66,6 +67,7 @@ pub enum TokenKind {
     JsonLen,
     JsonHas,
     JsonAsInt,
+    JsonAsFloat,
     JsonAsString,
     JsonAsBool,
     JsonIsNull,
@@ -126,7 +128,8 @@ pub enum TokenKind {
     ExpectOk,
     /// JSON construction builtins (v3.7, CP2): json_obj(),
     /// json_arr(), json_null(), json_from_string(s),
-    /// json_from_int(n), json_from_bool(b), and the
+    /// json_from_int(n), json_from_float(x) (v3.10, CP5),
+    /// json_from_bool(b), and the
     /// functional json_set(obj, key, val) /
     /// json_push(arr, val) (each returns a shallow copy).
     JsonObj,
@@ -134,18 +137,29 @@ pub enum TokenKind {
     JsonNull,
     JsonFromString,
     JsonFromInt,
+    JsonFromFloat,
     JsonFromBool,
     JsonSet,
     JsonPush,
     /// The keyword `import` (v3.8, CP3): `import "lib.grass"`
     /// at the top of a file, local files only.
     Import,
+    /// Float conversion builtins (v3.10, CP5): `to_float(n)`
+    /// (integer to f64) and `float_to_int(x)` (f64 to integer,
+    /// truncating, saturating). Keywords like the other
+    /// builtins, so they can never be shadowed.
+    ToFloat,
+    FloatToInt,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
     Ident(String),
-    /// A number such as `42`. v0.2 numbers are 64-bit integers.
+    /// An integer literal such as `42` (64-bit).
     Number(String),
+    /// A float literal such as `1.5` or `1e3` (v3.10, CP5):
+    /// digits with a fraction and/or an exponent. The parser
+    /// converts it to f64 and rejects a non-finite result.
+    Float(String),
     /// A string literal, with escapes already resolved
     /// (`"Hello"` -> `Hello`). The quotes are not part of the value.
     Str(String),
@@ -467,17 +481,70 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
             }
             _ if c.is_ascii_digit() => {
-                // A number: a 64-bit integer in v0.2. (In v0 numbers
-                // were tokenised only so the parser could reject them
-                // with a clear message; now they are real values.)
+                // A number: digits alone are a 64-bit integer;
+                // digits with a fraction (`1.5`) and/or an
+                // exponent (`1e3`, `1.5e-3`) are an f64 float
+                // (v3.10, CP5). The fraction needs a digit after
+                // the dot and the exponent a digit after the
+                // optional sign: `1.` and `1e+` are clean lexer
+                // errors naming the fix, never a guess. A
+                // leading `.5` is not a literal (`.` is not a
+                // token at all); write `0.5`.
                 let start_col = col;
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     advance!();
                 }
+                let mut is_float = false;
+                if i < chars.len() && chars[i] == '.' {
+                    if chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                        is_float = true;
+                        advance!(); // '.'
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            advance!();
+                        }
+                    } else {
+                        return Err(Diagnostic::new(
+                            file,
+                            line,
+                            col,
+                            "a float literal needs a digit after '.' (write '1.0', not '1.')",
+                        ));
+                    }
+                }
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    // Only an exponent when digits follow the
+                    // optional sign; `1else` stays the integer 1
+                    // followed by a keyword, as before, while
+                    // `1e+` is a malformed float.
+                    let mut j = i + 1;
+                    if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j].is_ascii_digit() {
+                        is_float = true;
+                        while i <= j {
+                            advance!();
+                        }
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            advance!();
+                        }
+                    } else if j > i + 1 {
+                        return Err(Diagnostic::new(
+                            file,
+                            line,
+                            col,
+                            "a float exponent needs a digit after the sign (write '1e3' or '1e-3')",
+                        ));
+                    }
+                }
                 let num: String = chars[start..i].iter().collect();
                 tokens.push(Token {
-                    kind: TokenKind::Number(num),
+                    kind: if is_float {
+                        TokenKind::Float(num)
+                    } else {
+                        TokenKind::Number(num)
+                    },
                     line,
                     column: start_col,
                 });
@@ -517,6 +584,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_len" => TokenKind::JsonLen,
                     "json_has" => TokenKind::JsonHas,
                     "json_as_int" => TokenKind::JsonAsInt,
+                    "json_as_float" => TokenKind::JsonAsFloat,
                     "json_as_string" => TokenKind::JsonAsString,
                     "json_as_bool" => TokenKind::JsonAsBool,
                     "json_is_null" => TokenKind::JsonIsNull,
@@ -559,10 +627,13 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_null" => TokenKind::JsonNull,
                     "json_from_string" => TokenKind::JsonFromString,
                     "json_from_int" => TokenKind::JsonFromInt,
+                    "json_from_float" => TokenKind::JsonFromFloat,
                     "json_from_bool" => TokenKind::JsonFromBool,
                     "json_set" => TokenKind::JsonSet,
                     "json_push" => TokenKind::JsonPush,
                     "import" => TokenKind::Import,
+                    "to_float" => TokenKind::ToFloat,
+                    "float_to_int" => TokenKind::FloatToInt,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {
@@ -570,6 +641,15 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     line,
                     column: start_col,
                 });
+            }
+            '.' => {
+                // CP5: no leading-dot floats, no member access.
+                return Err(Diagnostic::new(
+                    file,
+                    line,
+                    col,
+                    "unexpected character '.' (a float literal starts with a digit: write '0.5', not '.5')",
+                ));
             }
             _ => {
                 return Err(Diagnostic::new(

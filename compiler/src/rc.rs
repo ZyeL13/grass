@@ -123,7 +123,7 @@ impl Proof {
 fn ty_proof(ty: &IrType) -> Proof {
     match ty {
         IrType::Array(_) | IrType::Map(_) | IrType::Json => Proof::container(),
-        IrType::Int | IrType::Str | IrType::Bool => Proof::scalar(),
+        IrType::Int | IrType::Float | IrType::Str | IrType::Bool => Proof::scalar(),
         IrType::Unknown => Proof::default(),
     }
 }
@@ -339,8 +339,8 @@ impl<'a> Infer<'a> {
             HirExpr::Var { name, .. } => {
                 changed |= self.prove_var(func, name, ctx);
             }
-            HirExpr::Neg(inner) => {
-                changed |= self.scan_expr(func, inner, Proof::scalar());
+            HirExpr::Neg { value, .. } => {
+                changed |= self.scan_expr(func, value, Proof::scalar());
             }
             HirExpr::Bin { left, right, .. } => {
                 changed |= self.scan_expr(func, left, Proof::scalar());
@@ -460,7 +460,7 @@ impl<'a> Infer<'a> {
                     changed |= self.scan_expr(func, arg, ctx);
                 }
             }
-            HirExpr::Int(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
+            HirExpr::Int(_) | HirExpr::Float(_) | HirExpr::Str(_) | HirExpr::Bool(_) => {}
         }
         changed
     }
@@ -832,6 +832,13 @@ impl<'a> Lower<'a> {
 
     fn eval(&mut self, expr: &HirExpr, out: &mut Vec<IrInstr>) -> Eval {
         match expr {
+            HirExpr::Float(x) => Eval {
+                value: IrExpr::Float(*x),
+                tag: None,
+                own: Own::Scalar,
+                kind: Kind::Scalar,
+                temp: None,
+            },
             HirExpr::Int(n) => Eval {
                 value: IrExpr::Int(*n),
                 tag: None,
@@ -877,10 +884,13 @@ impl<'a> Lower<'a> {
                     temp: None,
                 }
             }
-            HirExpr::Neg(inner) => {
-                let e = self.eval(inner, out);
+            HirExpr::Neg { value, is_float } => {
+                let e = self.eval(value, out);
                 Eval {
-                    value: IrExpr::Neg(Box::new(e.value)),
+                    value: IrExpr::Neg {
+                        value: Box::new(e.value),
+                        is_float: *is_float,
+                    },
                     tag: None,
                     own: Own::Scalar,
                     kind: Kind::Scalar,
@@ -892,6 +902,7 @@ impl<'a> Lower<'a> {
                 left,
                 right,
                 ty,
+                is_float,
             } => {
                 let ir_op = match op {
                     crate::types::HirBinOp::Add => IrBinOp::Add,
@@ -928,6 +939,7 @@ impl<'a> Lower<'a> {
                             left: Box::new(r_temp.value),
                             right: Box::new(IrExpr::Int(0)),
                             ty: IrType::Bool,
+                            is_float: false,
                         },
                     });
                     self.flush(rmark, &mut rhs_out);
@@ -938,6 +950,7 @@ impl<'a> Lower<'a> {
                             left: Box::new(l_temp.value),
                             right: Box::new(IrExpr::Int(0)),
                             ty: IrType::Bool,
+                            is_float: false,
                         },
                         then_body: if matches!(ir_op, IrBinOp::Or) {
                             vec![IrInstr::Store {
@@ -975,6 +988,7 @@ impl<'a> Lower<'a> {
                         left: Box::new(l.value),
                         right: Box::new(r.value),
                         ty: ty.clone(),
+                        is_float: *is_float,
                     },
                     tag: None,
                     own: Own::Scalar,
@@ -1777,6 +1791,7 @@ impl<'a> Lower<'a> {
                         }),
                         right: Box::new(IrExpr::Int(1)),
                         ty: IrType::Bool,
+                        is_float: false,
                     },
                     then_body: vec![IrInstr::Store {
                         slot: first_slot,
@@ -1792,6 +1807,7 @@ impl<'a> Lower<'a> {
                             }),
                             right: Box::new(IrExpr::Int(1)),
                             ty: IrType::Int,
+                            is_float: false,
                         },
                     }],
                 }];
@@ -1809,6 +1825,7 @@ impl<'a> Lower<'a> {
                         is_string: false,
                     }),
                     ty: IrType::Bool,
+                    is_float: false,
                 };
                 let mut body_out = Vec::new();
                 // Element/key store: retain new, release old, store.

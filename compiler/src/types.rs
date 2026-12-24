@@ -58,6 +58,11 @@ use crate::diag::Diagnostic;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrType {
     Int,
+    /// An f64 float (v3.10, CP5). At runtime its bits ride in
+    /// the same 64-bit word as every scalar, so arrays, maps,
+    /// arguments and returns need no new layout; only the
+    /// operations and printing reinterpret the word.
+    Float,
     Str,
     Bool,
     /// An array of the element type (v0.5). At runtime an array is a
@@ -93,7 +98,8 @@ impl IrType {
     // nesting collapses to an ellipsis.
     fn describe_at(&self, depth: usize) -> String {
         match self {
-            IrType::Int => "a number".to_string(),
+            IrType::Int => "an integer".to_string(),
+            IrType::Float => "a float".to_string(),
             IrType::Str => "a string".to_string(),
             IrType::Bool => "true/false".to_string(),
             IrType::Array(elem) if depth < 3 => {
@@ -111,7 +117,8 @@ impl IrType {
 
     fn describe_plural_at(&self, depth: usize) -> String {
         match self {
-            IrType::Int => "numbers".to_string(),
+            IrType::Int => "integers".to_string(),
+            IrType::Float => "floats".to_string(),
             IrType::Str => "strings".to_string(),
             IrType::Bool => "true/false values".to_string(),
             IrType::Array(elem) if depth < 3 => {
@@ -157,6 +164,7 @@ const OCCURS_CACHE_LIMIT: usize = 262_144;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ty {
     Int,
+    Float,
     Str,
     Bool,
     // Rc, not Box: cloning a statement-chained type must be
@@ -225,6 +233,7 @@ pub enum HirBinOp {
 #[derive(Debug, Clone)]
 pub enum HirExpr {
     Int(i64),
+    Float(f64),
     Str(String),
     Bool(bool),
     /// A variable use, with the type it was declared as.
@@ -232,13 +241,26 @@ pub enum HirExpr {
         name: String,
         ty: IrType,
     },
-    Neg(Box<HirExpr>),
+    Neg {
+        value: Box<HirExpr>,
+        /// True when the operand is a float (fneg), false for
+        /// integer negation. Pinned at check time: an operand
+        /// nothing else pinned defaults to integer, like
+        /// arithmetic (see `numeric_pair`).
+        is_float: bool,
+    },
     Bin {
         op: HirBinOp,
         left: Box<HirExpr>,
         right: Box<HirExpr>,
-        /// The result type: Int for arithmetic, Bool for comparisons.
+        /// The result type: Int/Float for arithmetic, Bool for
+        /// comparisons.
         ty: IrType,
+        /// True when both operands are floats (v3.10, CP5):
+        /// codegen emits fadd/fcmp/... instead of the integer
+        /// forms. The result type alone cannot say this for
+        /// comparisons (Bool either way).
+        is_float: bool,
     },
     /// `if cond { a } else { b }` as a value. `ty` is the type both
     /// branches agreed on.
@@ -353,10 +375,17 @@ impl HirExpr {
     pub fn ty(&self) -> IrType {
         match self {
             HirExpr::Int(_) => IrType::Int,
+            HirExpr::Float(_) => IrType::Float,
             HirExpr::Str(_) => IrType::Str,
             HirExpr::Bool(_) => IrType::Bool,
             HirExpr::Var { ty, .. } => ty.clone(),
-            HirExpr::Neg(_) => IrType::Int,
+            HirExpr::Neg { is_float, .. } => {
+                if *is_float {
+                    IrType::Float
+                } else {
+                    IrType::Int
+                }
+            }
             HirExpr::Bin { ty, .. } => ty.clone(),
             HirExpr::If { ty, .. } => ty.clone(),
             HirExpr::Call { ty, .. } => ty.clone(),
@@ -660,6 +689,7 @@ impl Checker {
     fn ir_ty_at(&self, ty: &Ty, depth: usize) -> IrType {
         match self.resolve_ref(ty) {
             Ty::Int => IrType::Int,
+            Ty::Float => IrType::Float,
             Ty::Str => IrType::Str,
             Ty::Bool => IrType::Bool,
             Ty::Array(elem) if depth < 3 => IrType::Array(Box::new(self.ir_ty_at(elem, depth + 1))),
@@ -884,6 +914,7 @@ impl Checker {
                     // pair is the whole comparison.
                     return match (x, y) {
                         (Ty::Int, Ty::Int)
+                        | (Ty::Float, Ty::Float)
                         | (Ty::Str, Ty::Str)
                         | (Ty::Bool, Ty::Bool)
                         | (Ty::Json, Ty::Json) => Ok(()),
@@ -916,6 +947,80 @@ impl Checker {
                 "this would need an infinite type: a value cannot be an array, map or JSON value of itself (reference cycles are impossible by construction; check the recursive call)",
             )),
         }
+    }
+
+    /// The conversion hint appended when an integer meets a
+    /// float (v3.10, CP5): Grass never mixes them implicitly,
+    /// and the diagnostic names the explicit fix instead of
+    /// leaving the programmer to guess. Empty for every other
+    /// pair, so unrelated type errors stay byte-identical.
+    fn mix_hint(&self, a: &Ty, b: &Ty) -> &'static str {
+        match (self.head(a), self.head(b)) {
+            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => {
+                " (Grass does not mix integers and floats; convert with to_float(...) or float_to_int(...))"
+            }
+            _ => "",
+        }
+    }
+
+    /// Resolve the operand type of an arithmetic or ordering
+    /// operator (v3.10, CP5). Both floats (or one float and an
+    /// unpinned variable, which it pins) is a float operation;
+    /// both integers likewise. Two unpinned variables default
+    /// to integer — the pre-float behaviour, so `fn f(x) =>
+    /// x + x` stays an integer function and `f(1.5)` is the
+    /// mixing error naming the conversions; write `x + 0.0`
+    /// or `to_float(...)` to pin a float. An integer against
+    /// a float is that same mixing error. Anything else is
+    /// the plain not-a-number error. Returns `is_float`.
+    fn numeric_pair(
+        &mut self,
+        op: BinOp,
+        lt: &Ty,
+        rt: &Ty,
+        line: usize,
+        column: usize,
+    ) -> Result<bool, Diagnostic> {
+        let ld = self.describe(lt);
+        let rd = self.describe(rt);
+        let pair = (self.head(lt), self.head(rt));
+        let is_float = match pair {
+            (Ty::Float, Ty::Float) | (Ty::Float, Ty::Var(_)) | (Ty::Var(_), Ty::Float) => true,
+            (Ty::Int, Ty::Int)
+            | (Ty::Int, Ty::Var(_))
+            | (Ty::Var(_), Ty::Int)
+            | (Ty::Var(_), Ty::Var(_)) => false,
+            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => {
+                return Err(self.err(
+                    line,
+                    column,
+                    format!(
+                        "'{}' cannot mix an integer and a float (found {} and {}; Grass does not mix integers and floats — convert with to_float(...) or float_to_int(...))",
+                        op_str(op),
+                        ld,
+                        rd
+                    ),
+                ));
+            }
+            _ => {
+                return Err(self.err(
+                    line,
+                    column,
+                    format!(
+                        "'{}' needs two integers or two floats (found {} and {})",
+                        op_str(op),
+                        ld,
+                        rd
+                    ),
+                ));
+            }
+        };
+        let want = if is_float { Ty::Float } else { Ty::Int };
+        // Pin any unpinned side; the concrete side already
+        // matches, so this cannot conflict.
+        self.unify_or(lt, &want, line, column, String::new())?;
+        self.unify_or(rt, &want, line, column, String::new())?;
+        Ok(is_float)
     }
 
     /// Replace quantified variables with fresh copies (instantiation
@@ -1090,6 +1195,7 @@ impl Checker {
     fn check_expr(&mut self, expr: &Expr) -> Result<(HirExpr, Ty), Diagnostic> {
         match expr {
             Expr::IntLit { value, .. } => Ok((HirExpr::Int(*value), Ty::Int)),
+            Expr::FloatLit { value, .. } => Ok((HirExpr::Float(*value), Ty::Float)),
             Expr::StrLit { value, .. } => Ok((HirExpr::Str(value.clone()), Ty::Str)),
             Expr::BoolLit { value, .. } => Ok((HirExpr::Bool(*value), Ty::Bool)),
             Expr::Var { name, line, column } => match self.env.get(name) {
@@ -1121,15 +1227,36 @@ impl Checker {
                 let (value, ty) = self.check_expr(expr)?;
                 match op {
                     UnaryOp::Neg => {
-                        let desc = self.describe(&ty);
-                        self.unify_or(
-                            &ty,
-                            &Ty::Int,
-                            *line,
-                            *column,
-                            format!("cannot negate {} (only numbers can be negated with '-')", desc),
-                        )?;
-                        Ok((HirExpr::Neg(Box::new(value)), Ty::Int))
+                        // Integer or float negation (v3.10, CP5);
+                        // an unpinned operand defaults to integer,
+                        // like arithmetic (see `numeric_pair`).
+                        let is_float = match self.head(&ty) {
+                            Ty::Float => true,
+                            Ty::Int => false,
+                            Ty::Var(_) => {
+                                self.unify_or(&ty, &Ty::Int, *line, *column, String::new())?;
+                                false
+                            }
+                            _ => {
+                                let desc = self.describe(&ty);
+                                return Err(self.err(
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "cannot negate {} (only an integer or a float can be negated with '-')",
+                                        desc
+                                    ),
+                                ));
+                            }
+                        };
+                        let result = if is_float { Ty::Float } else { Ty::Int };
+                        Ok((
+                            HirExpr::Neg {
+                                value: Box::new(value),
+                                is_float,
+                            },
+                            result,
+                        ))
                     }
                 }
             }
@@ -1154,34 +1281,49 @@ impl Checker {
                     BinOp::Or => HirBinOp::Or,
                 };
                 match op {
-                    // Arithmetic needs numbers on both sides.
+                    // Arithmetic: two integers or two floats,
+                    // never mixed (v3.10, CP5).
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                        let ld = self.describe(&lt);
-                        let rd = self.describe(&rt);
-                        let msg = format!(
-                            "'{}' needs numbers on both sides (found {} and {})",
-                            op_str(*op),
-                            ld,
-                            rd
-                        );
-                        self.unify_or(&lt, &Ty::Int, *line, *column, msg.clone())?;
-                        self.unify_or(&rt, &Ty::Int, *line, *column, msg)?;
+                        let is_float = self.numeric_pair(*op, &lt, &rt, *line, *column)?;
+                        let (ir_ty, ty) = if is_float {
+                            (IrType::Float, Ty::Float)
+                        } else {
+                            (IrType::Int, Ty::Int)
+                        };
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
                                 left: Box::new(l),
                                 right: Box::new(r),
-                                ty: IrType::Int,
+                                ty: ir_ty,
+                                is_float,
                             },
-                            Ty::Int,
+                            ty,
                         ))
                     }
-                    // Equality needs the same type on both sides, and
-                    // only numbers and booleans can be compared: v0.5
-                    // still has no string or array comparison.
+                    // Equality needs the same type on both sides.
+                    // Float equality is IEEE (v3.10, CP5): NaN is
+                    // unequal to everything, -0.0 == 0.0. An
+                    // integer against a float is the mixing
+                    // error, naming the conversions.
                     BinOp::Eq | BinOp::Ne => {
                         let ld = self.describe(&lt);
                         let rd = self.describe(&rt);
+                        if matches!(
+                            (self.head(&lt), self.head(&rt)),
+                            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int)
+                        ) {
+                            return Err(self.err(
+                                *line,
+                                *column,
+                                format!(
+                                    "'{}' cannot mix an integer and a float (found {} and {}; Grass does not mix integers and floats — convert with to_float(...) or float_to_int(...))",
+                                    op_str(*op),
+                                    ld,
+                                    rd
+                                ),
+                            ));
+                        }
                         self.unify_or(
                             &lt,
                             &rt,
@@ -1211,6 +1353,7 @@ impl Checker {
                                         left: Box::new(eq),
                                         right: Box::new(HirExpr::Bool(false)),
                                         ty: IrType::Bool,
+                                        is_float: false,
                                     }
                                 } else {
                                     eq
@@ -1242,15 +1385,18 @@ impl Checker {
                                     *line,
                                     *column,
                                     format!(
-                                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_string/json_as_bool, or compare json_stringify output lengths)",
+                                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_float/json_as_string/json_as_bool, or compare json_stringify output lengths)",
                                         op_str(*op)
                                     ),
                                 ));
                             }
                             Ty::Var(v) => {
                                 // Not pinned yet: it may still
-                                // become a string, array or map at a
-                                // call site. Record the constraint
+                                // become a string, array, map or
+                                // float at a call site (a float
+                                // needs IEEE equality, which the
+                                // polymorphic word compare is not).
+                                // Record the constraint
                                 // (audit H1) instead of accepting.
                                 self.eq_checks.push((
                                     Ty::Var(v),
@@ -1268,12 +1414,14 @@ impl Checker {
                             }
                             _ => {}
                         }
+                        let is_float = matches!(self.head(&lt), Ty::Float);
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
                                 left: Box::new(l),
                                 right: Box::new(r),
                                 ty: IrType::Bool,
+                                is_float,
                             },
                             Ty::Bool,
                         ))
@@ -1296,28 +1444,23 @@ impl Checker {
                                 left: Box::new(l),
                                 right: Box::new(r),
                                 ty: IrType::Bool,
+                                is_float: false,
                             },
                             Ty::Bool,
                         ))
                     }
-                    // Ordering needs numbers on both sides.
+                    // Ordering: two integers or two floats,
+                    // never mixed (v3.10, CP5). Float ordering
+                    // is IEEE: every NaN comparison is false.
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let ld = self.describe(&lt);
-                        let rd = self.describe(&rt);
-                        let msg = format!(
-                            "'{}' needs numbers on both sides (found {} and {})",
-                            op_str(*op),
-                            ld,
-                            rd
-                        );
-                        self.unify_or(&lt, &Ty::Int, *line, *column, msg.clone())?;
-                        self.unify_or(&rt, &Ty::Int, *line, *column, msg)?;
+                        let is_float = self.numeric_pair(*op, &lt, &rt, *line, *column)?;
                         Ok((
                             HirExpr::Bin {
                                 op: hir_op,
                                 left: Box::new(l),
                                 right: Box::new(r),
                                 ty: IrType::Bool,
+                                is_float,
                             },
                             Ty::Bool,
                         ))
@@ -1344,14 +1487,15 @@ impl Checker {
                 let (else_hir, else_ty) = self.check_expr(else_expr)?;
                 let td = self.describe(&then_ty);
                 let ed = self.describe(&else_ty);
+                let hint = self.mix_hint(&then_ty, &else_ty);
                 self.unify_or(
                     &then_ty,
                     &else_ty,
                     *line,
                     *column,
                     format!(
-                        "the two sides of 'if' must have the same type (found {} and {})",
-                        td, ed
+                        "the two sides of 'if' must have the same type (found {} and {}){}",
+                        td, ed, hint
                     ),
                 )?;
                 let result_ty = self.head(&then_ty);
@@ -1427,14 +1571,15 @@ impl Checker {
                 for (arg_ty, param_ty) in arg_tys.iter().zip(param_tys.iter()) {
                     let ad = self.describe(arg_ty);
                     let pd = self.describe(param_ty);
+                    let hint = self.mix_hint(arg_ty, param_ty);
                     self.unify_or(
                         arg_ty,
                         param_ty,
                         *line,
                         *column,
                         format!(
-                            "argument to '{}' is {} but the function expects {}",
-                            name, ad, pd
+                            "argument to '{}' is {} but the function expects {}{}",
+                            name, ad, pd, hint
                         ),
                     )?;
                 }
@@ -1457,6 +1602,7 @@ impl Checker {
                         Some(expected) => {
                             let ed = self.describe(expected);
                             let ad = self.describe(&ty);
+                            let hint = self.mix_hint(expected, &ty);
                             let (el, ec) = expr_span(elem);
                             self.unify_or(
                                 &ty,
@@ -1464,8 +1610,8 @@ impl Checker {
                                 el,
                                 ec,
                                 format!(
-                                    "array elements must all have the same type (found {} and {})",
-                                    ed, ad
+                                    "array elements must all have the same type (found {} and {}){}",
+                                    ed, ad, hint
                                 ),
                             )?;
                         }
@@ -1510,7 +1656,7 @@ impl Checker {
                             &Ty::Int,
                             *line,
                             *column,
-                            format!("an array index must be a number (found {})", id),
+                            format!("an array index must be an integer (found {}){}", id, if matches!(self.head(&index_ty), Ty::Float) { " (convert with float_to_int(...))" } else { "" }),
                         )?;
                         ((*elem).clone(), false)
                     }
@@ -1537,7 +1683,7 @@ impl Checker {
                                 &Ty::Int,
                                 *line,
                                 *column,
-                                format!("an array index must be a number (found {})", id),
+                                format!("an array index must be an integer (found {}){}", id, if matches!(self.head(&index_ty), Ty::Float) { " (convert with float_to_int(...))" } else { "" }),
                             )?;
                             self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                             (elem, false)
@@ -1599,12 +1745,13 @@ impl Checker {
                 )?;
                 let ed = self.describe(&elem);
                 let vd = self.describe(&value_ty);
+                let hint = self.mix_hint(&value_ty, &elem);
                 self.unify_or(
                     &value_ty,
                     &elem,
                     *line,
                     *column,
-                    format!("push(...) value is {} but the array holds {}", vd, ed),
+                    format!("push(...) value is {} but the array holds {}{}", vd, ed, hint),
                 )?;
                 let result_ty = Ty::Array(Rc::new(elem));
                 Ok((
@@ -1684,6 +1831,7 @@ impl Checker {
                         Some(expected) => {
                             let ed = self.describe(expected);
                             let ad = self.describe(&ty);
+                            let hint = self.mix_hint(expected, &ty);
                             let (vl, vc) = expr_span(value);
                             self.unify_or(
                                 &ty,
@@ -1691,8 +1839,8 @@ impl Checker {
                                 vl,
                                 vc,
                                 format!(
-                                    "map values must all have the same type (found {} and {}; Grass maps are homogeneous — use json_parse for mixed JSON values)",
-                                    ed, ad
+                                    "map values must all have the same type (found {} and {}; Grass maps are homogeneous — use json_parse for mixed JSON values){}",
+                                    ed, ad, hint
                                 ),
                             )?;
                         }
@@ -1772,6 +1920,7 @@ impl Checker {
                         }
                     }
                     JsonOp::Len | JsonOp::AsInt => (&[Ty::Json], Ty::Int),
+                    JsonOp::AsFloat => (&[Ty::Json], Ty::Float),
                     JsonOp::Has => (&[Ty::Json, Ty::Str], Ty::Bool),
                     JsonOp::AsBool | JsonOp::IsNull | JsonOp::IsError => {
                         (&[Ty::Json], Ty::Bool)
@@ -1782,6 +1931,7 @@ impl Checker {
                     JsonOp::Obj | JsonOp::Arr | JsonOp::Null => (&[], Ty::Json),
                     JsonOp::FromString => (&[Ty::Str], Ty::Json),
                     JsonOp::FromInt => (&[Ty::Int], Ty::Json),
+                    JsonOp::FromFloat => (&[Ty::Float], Ty::Json),
                     JsonOp::FromBool => (&[Ty::Bool], Ty::Json),
                     JsonOp::Push => (&[Ty::Json, Ty::Json], Ty::Json),
                     JsonOp::Set => (&[Ty::Json, Ty::Str, Ty::Json], Ty::Json),
@@ -1817,7 +1967,7 @@ impl Checker {
                             ad
                         ),
                         (JsonOp::Set, _) => format!(
-                            "json_set(...) third argument (value) must be a JSON value (found {}; wrap a string/number/bool with json_from_string(...)/json_from_int(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
+                            "json_set(...) third argument (value) must be a JSON value (found {}; wrap a string/integer/float/bool with json_from_string(...)/json_from_int(...)/json_from_float(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
                             ad
                         ),
                         (JsonOp::Push, 0) => format!(
@@ -1825,7 +1975,7 @@ impl Checker {
                             ad
                         ),
                         (JsonOp::Push, _) => format!(
-                            "json_push(...) second argument (value) must be a JSON value (found {}; wrap a string/number/bool with json_from_string(...)/json_from_int(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
+                            "json_push(...) second argument (value) must be a JSON value (found {}; wrap a string/integer/float/bool with json_from_string(...)/json_from_int(...)/json_from_float(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
                             ad
                         ),
                         (JsonOp::FromString, _) => format!(
@@ -1833,7 +1983,11 @@ impl Checker {
                             ad
                         ),
                         (JsonOp::FromInt, _) => format!(
-                            "json_from_int(...) argument must be a number (found {}; use json_from_string(...)/json_from_bool(...)/json_null() for other JSON kinds)",
+                            "json_from_int(...) argument must be an integer (found {}; use json_from_float(...) for a float, json_from_string(...)/json_from_bool(...)/json_null() for other JSON kinds)",
+                            ad
+                        ),
+                        (JsonOp::FromFloat, _) => format!(
+                            "json_from_float(...) argument must be a float (found {}; use json_from_int(...) for an integer, or to_float(...) to convert first)",
                             ad
                         ),
                         (JsonOp::FromBool, _) => format!(
@@ -1941,18 +2095,21 @@ impl Checker {
                     SysOp::AppendFile => (&[Ty::Str, Ty::Str], Ty::Json),
                     SysOp::ReadStdin => (&[], Ty::Json),
                     SysOp::FormatMs => (&[Ty::Int], Ty::Str),
+                    SysOp::ToFloat => (&[Ty::Int], Ty::Float),
+                    SysOp::FloatToInt => (&[Ty::Float], Ty::Int),
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {
                     let (hir_arg, arg_ty) = self.check_expr(arg)?;
                     let ad = self.describe(&arg_ty);
                     let wd = self.describe(want);
+                    let hint = self.mix_hint(&arg_ty, want);
                     self.unify_or(
                         &arg_ty,
                         want,
                         *line,
                         *column,
-                        format!("{}(...) needs {} (found {})", op.name(), wd, ad),
+                        format!("{}(...) needs {} (found {}){}", op.name(), wd, ad, hint),
                     )?;
                     hir_args.push(hir_arg);
                 }
@@ -2072,12 +2229,13 @@ impl Checker {
                 }
                 let dd = self.describe(&declared);
                 let vd = self.describe(&ty);
+                let hint = self.mix_hint(&declared, &ty);
                 self.unify_or(
                     &ty,
                     &declared,
                     *line,
                     *column,
-                    format!("'{}' is {} but this value is {}", name, dd, vd),
+                    format!("'{}' is {} but this value is {}{}", name, dd, vd, hint),
                 )?;
                 if let Some(entry) = self.env.get_mut(name) {
                     entry.2 = true;
@@ -2147,7 +2305,15 @@ impl Checker {
                             &Ty::Int,
                             *line,
                             *column,
-                            format!("an array index must be a number (found {})", id),
+                            format!(
+                                "an array index must be an integer (found {}){}",
+                                id,
+                                if matches!(self.head(&index_ty), Ty::Float) {
+                                    " (convert with float_to_int(...))"
+                                } else {
+                                    ""
+                                }
+                            ),
                         )?;
                         (*elem).clone()
                     }
@@ -2175,7 +2341,15 @@ impl Checker {
                                 &Ty::Int,
                                 *line,
                                 *column,
-                                format!("an array index must be a number (found {})", id),
+                                format!(
+                                    "an array index must be an integer (found {}){}",
+                                    id,
+                                    if matches!(self.head(&index_ty), Ty::Float) {
+                                        " (convert with float_to_int(...))"
+                                    } else {
+                                        ""
+                                    }
+                                ),
                             )?;
                             self.vars[v] = Some(Ty::Array(Rc::new(elem.clone())));
                         }
@@ -2195,17 +2369,19 @@ impl Checker {
                 };
                 let ed = self.describe(&elem_ty);
                 let vd = self.describe(&value_ty);
+                let hint = self.mix_hint(&elem_ty, &value_ty);
                 self.unify_or(
                     &value_ty,
                     &elem_ty,
                     *line,
                     *column,
                     format!(
-                        "{} of '{}' are {} but this value is {}",
+                        "{} of '{}' are {} but this value is {}{}",
                         if is_map { "values" } else { "elements" },
                         name,
                         ed,
-                        vd
+                        vd,
+                        hint
                     ),
                 )?;
                 Ok(HirStmt::IndexAssign {
@@ -2407,14 +2583,15 @@ impl Checker {
                 let (hir_value, ty) = self.check_expr(value)?;
                 let rd = self.describe(&ret_ty);
                 let vd = self.describe(&ty);
+                let hint = self.mix_hint(&ret_ty, &ty);
                 self.unify_or(
                     &ty,
                     &ret_ty,
                     *line,
                     *column,
                     format!(
-                        "this function returns {} but this 'return' gives {}",
-                        rd, vd
+                        "this function returns {} but this 'return' gives {}{}",
+                        rd, vd, hint
                     ),
                 )?;
                 Ok(HirStmt::Return { value: hir_value })
@@ -2427,7 +2604,7 @@ impl Checker {
                         return Err(self.err(
                             line,
                             column,
-                            "cannot print a value of unknown type (nothing pinned its type down — print a number, a string, true/false, an array, a map or a JSON value instead)",
+                            "cannot print a value of unknown type (nothing pinned its type down — print an integer, a float, a string, true/false, an array, a map or a JSON value instead)",
                         ));
                     }
                     Ty::Array(elem) => match self.head(&elem) {
@@ -2602,6 +2779,7 @@ fn op_str(op: BinOp) -> &'static str {
 fn expr_span(expr: &Expr) -> (usize, usize) {
     match expr {
         Expr::IntLit { line, column, .. } => (*line, *column),
+        Expr::FloatLit { line, column, .. } => (*line, *column),
         Expr::StrLit { line, column, .. } => (*line, *column),
         Expr::BoolLit { line, column, .. } => (*line, *column),
         Expr::Var { line, column, .. } => (*line, *column),
@@ -2899,7 +3077,23 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                     *line,
                     *column,
                     format!(
-                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_string/json_as_bool, or compare json_stringify output lengths)",
+                        "cannot compare JSON values with '{}' (extract with json_as_int/json_as_float/json_as_string/json_as_bool, or compare json_stringify output lengths)",
+                        op
+                    ),
+                )]);
+            }
+            Ty::Float => {
+                // CP5: the polymorphic comparison was lowered
+                // as a word compare, which is not IEEE float
+                // equality (NaN, -0.0). Refuse rather than
+                // answer wrongly; pinning either side float
+                // in the body selects the float comparison.
+                return Err(vec![Diagnostic::new(
+                    eq_file,
+                    *line,
+                    *column,
+                    format!(
+                        "cannot compare floats with '{}' here: the operand types are only known at a call site (compare where both sides are known floats, e.g. pin one side with '+ 0.0')",
                         op
                     ),
                 )]);

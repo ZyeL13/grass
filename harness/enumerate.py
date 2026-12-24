@@ -15,6 +15,10 @@ update, delete), escaped from temporary maps, and iterated by key.
 Since v2.2.0 JSON shapes cover parse/access/stringify roundtrips,
 child escape from a released parent, JSON in arrays/maps and
 through polymorphic helpers, and clean runtime/parse errors.
+Since v3.10.0 (CP5) float shapes cover literals, IEEE
+arithmetic/comparisons, deterministic printing, homogeneous
+float arrays/maps, conversions, the JSON float kind, and the
+int/float mixing compile errors (negative shapes).
 
 Bound (the claim is "exhaustive to this bound", never unqualified
 proof): <=2 helper functions + main, <=~10 statements in main,
@@ -74,8 +78,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 70,
-                   "leak": 45}
+EXPECTED_COUNTS = {"enum": 476, "negative": 18, "corpus": 72,
+                   "leak": 48}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -650,13 +654,83 @@ def json_programs():
          "fn main() { print(json_get(json_parse(\"{}\"), \"k\")) }\n"),
         ("json_err_at_oob",
          "fn main() { print(json_at(json_parse(\"[1]\"), 5)) }\n"),
-        ("json_err_float",
-         "fn main() { print(json_parse(\"1.5\")) }\n"),
+        ("json_float_scalar",
+         "fn main() { print(json_parse(\"1.5\"))\n"
+         " print(json_kind(json_parse(\"1.5\"))) }\n"),
         ("json_err_trailing",
          "fn main() { print(json_parse(\"1 2\")) }\n"),
         ("json_err_deep",
          "fn main() { print(json_parse(\""
          + "[" * 200 + "]" * 200 + "\")) }\n"),
+    ]
+    return [Program(name, src) for name, src in shapes]
+
+
+def float_programs():
+    """Float scalar shapes (v3.10, CP5): literals, IEEE
+    arithmetic/division-by-zero/NaN, fmod, comparisons,
+    conversions, homogeneous arrays/maps, pinned/polymorphic
+    functions, deterministic printing, and the JSON float
+    kind with its strict accessors. Expected stdout/exit
+    from the oracle's float mirror."""
+    shapes = [
+        ("float_literals_print",
+         "fn main() { print(1.5)\n print(1e3)\n print(1.5e-3)\n"
+         " print(2.0)\n print(-0.0)\n print(0.1) }\n"),
+        ("float_arithmetic",
+         "fn main() { print(1.5 + 2.25)\n print(5.0 - 8.0)\n"
+         " print(2.5 * 4.0)\n print(7.0 / 2.0)\n"
+         " print(-(1.5 + 1.5))\n print(0.1 + 0.2) }\n"),
+        ("float_div_zero_nan",
+         "fn main() { print(1.0 / 0.0)\n print(-1.0 / 0.0)\n"
+         " print(0.0 / 0.0)\n print(1.0 / -0.0) }\n"),
+        ("float_mod",
+         "fn main() { print(5.5 % 2.0)\n print(-5.5 % 2.0)\n"
+         " print(5.5 % -2.0)\n print(5.5 % 0.0)\n"
+         " print(5.5 % (1.0 / 0.0)) }\n"),
+        ("float_comparisons",
+         "fn main() { nan := 0.0 / 0.0\n print(1.5 < 2.5)\n"
+         " print(2.5 <= 2.5)\n print(3.0 > 4.0)\n"
+         " print(nan == nan)\n print(nan != nan)\n"
+         " print(nan < 1.0)\n print(-0.0 == 0.0) }\n"),
+        ("float_conversions",
+         "fn main() { print(to_float(3))\n print(to_float(-7))\n"
+         " print(float_to_int(2.9))\n print(float_to_int(-2.9))\n"
+         " print(float_to_int(0.0 / 0.0))\n"
+         " print(float_to_int(1.0 / 0.0))\n"
+         " print(float_to_int(-1.0 / 0.0)) }\n"),
+        ("float_array_map",
+         "fn main() { a := [1.5, 2.0]\n a = push(a, 0.25)\n"
+         " a[0] = 9.5\n print(a)\n print(a[1] + a[2])\n"
+         " m := {\"x\": 0.5, \"y\": 2.0}\n print(m)\n"
+         " for v in a { print(v) } }\n"),
+        ("float_functions",
+         "fn double(x) => x * 2.0\nfn id(x) => x\n"
+         "fn main() { print(double(1.5))\n print(id(2.5))\n"
+         " print(id(3)) }\n"),
+        ("float_json",
+         "fn main() { v := json_parse("
+         "\"{\\\"a\\\": 1.5, \\\"b\\\": 2, \\\"c\\\": 2.0, "
+         "\\\"d\\\": 1e3}\")\n"
+         " print(json_kind(json_get(v, \"a\")))\n"
+         " print(json_kind(json_get(v, \"b\")))\n"
+         " print(json_as_float(json_get(v, \"a\")))\n"
+         " print(json_stringify(v))\n"
+         " print(json_stringify(json_from_float(2.0)))\n"
+         " print(json_as_float(json_parse(\"-0.0\"))) }\n"),
+        ("float_json_err_as_int",
+         "fn main() { print(json_as_int(json_parse(\"1.5\"))) }\n"),
+        ("float_json_err_as_float",
+         "fn main() { print(json_as_float(json_parse(\"2\"))) }\n"),
+        ("float_json_err_from_inf",
+         "fn main() { print(json_from_float(1.0 / 0.0)) }\n"),
+        ("float_json_err_overflow",
+         "fn main() { print(json_parse(\"1e999\")) }\n"),
+        ("float_print_format",
+         "fn main() { print(100.0)\n print(1000000.0)\n"
+         " print(0.0001)\n print(0.00001)\n print(1e15)\n"
+         " print(1e16)\n print(1234567.0)\n"
+         " print(1.7976931348623157e308) }\n"),
     ]
     return [Program(name, src) for name, src in shapes]
 
@@ -702,6 +776,26 @@ def negative_programs():
         ("neg_json_arg_type",
          "fn f(v) => json_as_int(v)\nfn main() { print(f(1)) }\n",
          "expects a JSON value"),
+        # CP5: int/float mixing is a compile error naming the
+        # conversions; a non-finite literal and polymorphic
+        # equality at float are refused, never guessed.
+        ("neg_float_mix_add",
+         "fn main() { print(1 + 1.5) }\n",
+         "cannot mix an integer and a float"),
+        ("neg_float_mix_array",
+         "fn main() { a := [1.5, 2] print(a) }\n",
+         "to_float(...) or float_to_int(...)"),
+        ("neg_float_literal_overflow",
+         "fn main() { print(1e999) }\n", "out of range"),
+        ("neg_float_poly_equality",
+         "fn eq(a, b) => a == b\n"
+         "fn main() { print(eq(1.5, 1.5)) }\n",
+         "cannot compare floats"),
+        ("neg_float_index",
+         "fn main() { a := [1.5] print(a[0.0]) }\n",
+         "float_to_int(...)"),
+        ("neg_float_malformed_literal",
+         "fn main() { print(1.) }\n", "digit after '.'"),
     ]
     return [Program(name, src, kind="negative", expect_error=err)
             for name, src, err in shapes]
@@ -712,7 +806,8 @@ def enumeration_programs():
             + map_main_placement_programs() + map_shape_programs()
             + map_return_escape_programs() + map_control_programs()
             + stash_and_control_programs() + for_name_reuse_programs()
-            + foundation_shape_programs() + json_programs())
+            + foundation_shape_programs() + json_programs()
+            + float_programs())
 
 
 # ---------------------------------------------------------- leak variants
@@ -848,6 +943,22 @@ LEAK_BODIES = [
      + '}\n s = s + m["k19"][0]\n d := del(m, "k0")\n'
      + ' s = s + len(m)\n',
      LEAK_DEEP_ITERS),
+    # CP5 (v3.10): float arrays/maps are scalar-element
+    # containers (shape 0/1); the block must free exactly
+    # once per iteration like any other. JSON float nodes
+    # are leaves; parse/stringify/as_float per iteration
+    # must not leak the tree (stringify interns the same
+    # text, bounded). Float % goes through the C runtime.
+    ("leak_float_array_map", "",
+     'r := [1.5, 2.0]\n m := {"x": 0.5}\n'
+     ' s = s + float_to_int(r[0] + m["x"])\n'),
+    ("leak_json_float", "",
+     'r := json_parse("{\\"a\\": 1.5, \\"b\\": [2.0]}")\n'
+     ' s = s + float_to_int(json_as_float(json_get(r, "a")))'
+     ' + len(json_stringify(r))\n'),
+    ("leak_float_mod_push", "",
+     "r := push([5.5], 2.0)\n"
+     " s = s + float_to_int(r[0] % r[1])\n"),
     # CP4: capacity-carrying push with in-place reuse: the
     # grown block (counted elements included) must release
     # exactly once per iteration, never once per append.

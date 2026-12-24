@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.9.0**. Repo:
+Current version: **v3.10.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -253,6 +253,67 @@ mutate a shared array or map, and the write is visible through the
 immutable name. Sharing is the semantics, stated plainly. See
 `examples/ownership.grass` and `examples/dialog.grass`.
 
+### Floats, explicitly (v3.10, CP5)
+
+```grass
+fn average(xs) {
+    total := 0.0
+    for x in xs { total = total + x }
+    return total / to_float(len(xs))
+}
+
+fn main() {
+    prices := [1.5, 2.25, 0.75]
+    print(prices)              # [1.5, 2.25, 0.75]
+    print(average(prices))     # 1.5
+    print(0.1 + 0.2)           # 0.30000000000000004
+    print(1.0 / 0.0)           # inf
+}
+```
+
+Grass has two numeric types: 64-bit **integers** (`42`) and
+IEEE-754 **floats** (`1.5`, `1e3`, `1.5e-3` — a fraction
+and/or an exponent; `1.` and `.5` are clean errors naming
+the fix, and a literal that overflows f64, like `1e999`, is
+rejected rather than rounded to infinity; underflow to a
+subnormal or zero is accepted). Arithmetic (`+ - * / %`),
+comparisons, and unary `-` work on two floats, with IEEE
+semantics stated plainly: division by zero is `inf`/`-inf`/
+`nan`, never a trap; every NaN comparison is false except
+`!=`; `-0.0 == 0.0`; `%` is the truncated remainder with
+the sign of the dividend (`-5.5 % 2.0` is `-1.5`), matching
+integer `%`. Arrays and maps hold floats homogeneously,
+like any other element type.
+
+**Integers and floats never mix implicitly.** `1 + 1.5`,
+`[1.5, 2]`, and a float array index are compile errors that
+name the explicit conversions: `to_float(n)` (round to
+nearest; integers above 2^53 may lose precision) and
+`float_to_int(x)` (truncate toward zero, saturating: NaN
+becomes 0, overflow becomes the i64 bound). No silent
+precision loss, no silent truncation — the conversion is
+the programmer's decision, written down. Inference follows
+the same rule: an unpinned numeric function (`fn f(x) =>
+x + x`) stays an integer function, so `f(1.5)` is the mixing
+error; pin a float with a float literal (`x * 2.0`,
+`x + 0.0`) or a conversion. A polymorphic comparison
+instantiated at float (`fn eq(a, b) => a == b` called with
+floats) is refused, because the polymorphic word compare
+is not IEEE equality — compare where both sides are known
+floats.
+
+Printing is **deterministic shortest round-trip**: the
+shortest decimal that parses back to the identical f64,
+in fixed notation for ordinary magnitudes and scientific
+outside them — `2.0`, `100.0`, `0.0001`, `1e+16`, `1e-05`,
+`inf`, `-inf`, `nan`. The same format is used for array/map
+elements and JSON stringify, so a float always reads as a
+float. Float arithmetic, comparisons, and conversions are
+native generated code; only printing a float and float `%`
+link a small embedded C runtime (`float_runtime.c`, plus
+`-lm` for `fmod`), the same pay-only-for-what-you-use rule
+as the JSON/HTTP/sys runtimes. See `examples/floats.grass`.
+
 ### JSON is a value, not a string trick
 
 ```grass
@@ -267,18 +328,27 @@ fn main() {
 JSON is one dynamic type, created by `json_parse(string)`, by the
 constructors below, or by the host builtins (HTTP, file, stdin,
 `to_int`), and consumed through keyword accessors: `json_stringify(v)`,
-`json_kind(v)` (`"null"`/`"bool"`/`"int"`/`"string"`/`"array"`/
-`"object"`), `json_get(v, "key")`, `json_at(v, i)`, `json_len(v)`,
-`json_has(v, "key")`, `json_as_int` / `json_as_string` /
-`json_as_bool`, and `json_is_null(v)`. `print(v)` prints the
+`json_kind(v)` (`"null"`/`"bool"`/`"int"`/`"float"`/`"string"`/
+`"array"`/`"object"`), `json_get(v, "key")`, `json_at(v, i)`,
+`json_len(v)`, `json_has(v, "key")`, `json_as_int` /
+`json_as_float` / `json_as_string` / `json_as_bool`, and
+`json_is_null(v)`. `print(v)` prints the
 compact stringify form. Mixing a JSON value with numbers, strings,
 arrays, or maps is a compile error naming the fix; extraction is
 always explicit.
 
-Numbers are **64-bit integers only** — Grass has no float type, so
-a fraction or exponent is a clean parse error naming that limit,
-never silent truncation; an integer beyond i64 is a clean error
-too. Parse errors carry the byte position; nesting is limited to
+Numbers keep their kind: no fraction/exponent is a **64-bit
+integer**, a fraction or exponent is a distinct **float**
+kind (v3.10, CP5), so `2` and `2.0` are different values and
+`json_stringify` round-trips each kind (`2` stays `2`, `2.0`
+stays `2.0`, `1e3` stringifies as `1000.0`). The accessors
+are strict by kind: `json_as_int` on a float and
+`json_as_float` on an int are clean runtime errors naming
+the explicit fix (`json_as_float(v)` then `float_to_int(...)`,
+or `to_float(json_as_int(v))`) — converting silently would
+truncate or lose precision. An integer beyond i64 and a
+float overflowing f64 (`1e999`) are clean parse errors,
+never a silent conversion or infinity. Parse errors carry the byte position; nesting is limited to
 128 (clean error, no stack overflow on adversarial input);
 duplicate object keys are last-wins keeping the first position;
 `\u` escapes including surrogate pairs decode to UTF-8; `\u0000`
@@ -291,10 +361,13 @@ key, and an out-of-range index are clean runtime errors with exit
 impossible — and a child taken with `json_get`/`json_at` stays
 valid after its parent is reassigned. See `examples/json.grass`.
 
-Construction (v3.7, CP2) is eight keyword builtins:
+Construction (v3.7, CP2; `json_from_float` v3.10, CP5) is
+nine keyword builtins:
 `json_obj()` / `json_arr()` / `json_null()` for the empty and
 null values, `json_from_string(s)` / `json_from_int(n)` /
-`json_from_bool(b)` for leaves (the explicit inverse of
+`json_from_float(x)` / `json_from_bool(b)` for leaves
+(`json_from_float` refuses a non-finite float — JSON has no
+inf/nan — with a clean error; the explicit inverse of
 `json_as_*`), and `json_set(obj, "key", val)` /
 `json_push(arr, val)` to build up objects and arrays:
 
@@ -602,8 +675,10 @@ A language's character shows in what it will not do:
 - **No insecure TLS.** There is no flag, environment variable, or
   API in Grass that turns certificate verification off. If a
   server cannot prove who it is, you get an error value.
-- **No silent truncation.** A JSON number Grass cannot represent
-  exactly is a parse error, not a rounded float. An oversized
+- **No silent truncation.** A JSON integer beyond i64 or a
+  float beyond f64 is a parse error, not a rounded value;
+  integers and floats never convert implicitly, in Grass or
+  in JSON accessors. An oversized
   response or file is an error, not a partial body. A too-deep
   program is a diagnostic, not a compiler crash. There is no
   shell exec / subprocess builtin: running other programs is a
@@ -629,12 +704,13 @@ Stated here so nobody has to discover them in production. Each is
 a clean diagnostic or a documented behavior, never a silent
 miscompile:
 
-- Values are 64-bit integers, strings, booleans, arrays, maps
-  (string keys, one homogeneous value type), and JSON values.
+- Values are 64-bit integers, f64 floats, strings, booleans,
+  arrays, maps (string keys, one homogeneous value type), and
+  JSON values.
   Nested containers work; printing them does not — print the
   elements/values (JSON prints in stringify form, one level for
   arrays/maps).
-- No floats, no string indexing, no chained comparisons
+- No string indexing, no chained comparisons
   (`a < b < c`), no type annotations, no custom types, no NUL
   bytes in string literals. String `==`/`!=` is exact byte
   equality (v3.3.0); ordering on strings and array/map/JSON
@@ -646,6 +722,13 @@ miscompile:
   `%` is SIGFPE/136), with no Grass-level message — check the
   divisor if that matters. Lines already printed survive the
   trap (`print` flushes, v3.4.0).
+- Float inference has edges, stated: an unpinned numeric
+  operation defaults to integer (`fn f(x) => x + x` rejects
+  `f(1.5)`; write `x + 0.0` to pin float), and a polymorphic
+  comparison instantiated at float is refused (compare where
+  both sides are known floats). Float printing/`%` link the
+  small C float runtime + `-lm`; other float operations are
+  native code with no runtime.
 - Inference has edges, stated: `m["a"]`, `has`, and `del` pin an
   unproven value as a map, but `len(x)`, `for k in x`, and `c[k]`
   with neither side proven pin it as an array (no union types) —
@@ -797,21 +880,22 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **308 automated tests** (282 Rust + 26 Go) plus a
-  **589-program proof harness** (`harness/`): an independent
+- **318 automated tests** (292 Rust + 26 Go) plus a
+  **614-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
-  bound (462 generated programs, depth ≤3, sentinel-observed,
-  including JSON shapes), 12 compile-error-expected negatives, a
-  70-program corpus (audit triggers plus deterministic
+  bound (476 generated programs, depth ≤3, sentinel-observed,
+  including JSON and float shapes), 18 compile-error-expected
+  negatives, a
+  72-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
-  JSON-construction/data-structure shapes; args/env/file/
+  JSON-construction/data-structure/float shapes; args/env/file/
   stdin/HTTP depend on the host and stay outside the harness
-  bound), and 45 leak
+  bound), and 48 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 589/589
+  then-334 programs); under reference counting it passes 614/614
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -870,8 +954,12 @@ is bounded by the evidence:
   push with refcount-proven in-place append, concat/join
   intern-adopt; no syntax or semantics change, measured
   before/after in BUILD-REPORT §66). Phone v3.9.0 NOT
-  VERIFIED (expect banner v3.9.0, Rust 282, Go 26, harness
-  589/589 `rss`).
+  VERIFIED. v3.10.0 is CP5 numbers: an f64 float scalar
+  type (not fixed-point helpers), explicit int/float
+  conversions, IEEE division-by-zero/NaN, deterministic
+  printing, and the JSON float kind (BUILD-REPORT §67).
+  Phone v3.10.0 NOT VERIFIED (expect banner v3.10.0, Rust
+  292, Go 26, harness 614/614 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -889,8 +977,12 @@ is bounded by the evidence:
   copy semantics, BUILD-REPORT §62. **CP3 (v3.8.0) is
   done:** local `import` modules, BUILD-REPORT §64. **CP4
   (v3.9.0) is done:** data-structure cost — map hash index,
-  push capacity/reuse, concat constant factor — measured
-  against the §59 baseline method, BUILD-REPORT §66.
+  push capacity/reuse, concat intern-adopt (mechanism
+  only, ~1x interleaved A/B) — measured against the §59
+  baseline method, ratios load-sensitive, BUILD-REPORT §66.
+  **CP5 (v3.10.0) is done:** numbers — f64 float scalar,
+  no implicit int/float mixing, JSON float kind,
+  BUILD-REPORT §67.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -906,8 +998,8 @@ is bounded by the evidence:
 
 The grammar (frozen at v1.0.0, unchanged in v2.0.0, maps added in
 v2.1.0, JSON builtins in v2.2.0, HTTP builtins in v2.3.0,
-usable-pack builtins and header forms in v2.4.0) is
-exactly this shape:
+usable-pack builtins and header forms in v2.4.0, float
+literals and conversions in v3.10.0) is exactly this shape:
 
 ```text
 program     := import* fn_def+
@@ -934,7 +1026,7 @@ additive    := multiplicative (("+" | "-") multiplicative)*
 multiplicative := unary (("*" | "/" | "%") unary)*
 unary       := "-" unary | postfix
 postfix     := primary ("[" expr "]")*
-primary     := number | string | "true" | "false" | ident | call
+primary     := integer | float | string | "true" | "false" | ident | call
              | array_literal | map_literal | "len" "(" expr ")"
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
@@ -955,7 +1047,8 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `eprint`, `now_ms`, `to_string`, `split`, `join`, `list_dir`,
 `substring`, `replace`, `path_join`, `file_exists`, `mkdir`,
 `remove_file`, `append_file`, `read_stdin`, `format_ms`,
-`is_error`, `error_message`, `with_context`, `expect_ok`) —
+`is_error`, `error_message`, `with_context`, `expect_ok`,
+`to_float`, `float_to_int`) —
 variables cannot take those names.
 
 ## How it's built
@@ -977,13 +1070,16 @@ the identity itself:
   `-O2` but compiles 5–10x faster — the right trade for a first
   version on a phone. LLVM is a later opt-in backend, not a
   dependency.
-- JSON, HTTP, and the usable pack each embed a small C runtime
-  (`compiler/src/json_runtime.c`, `compiler/src/http_runtime.c`,
-  `compiler/src/sys_runtime.c`) compiled by the same system `cc`
-  link step, **only for programs that use them**; HTTP
+- JSON, HTTP, the usable pack, and float printing/`%` each
+  embed a small C runtime (`compiler/src/json_runtime.c`,
+  `compiler/src/http_runtime.c`, `compiler/src/sys_runtime.c`,
+  `compiler/src/float_runtime.c`) compiled by the same system
+  `cc` link step, **only for programs that use them**; HTTP
   additionally links the system OpenSSL (`-lssl -lcrypto`), with
-  the TLS context and CA bundle built once per process. Programs
-  that use none of them have no new dependency.
+  the TLS context and CA bundle built once per process, and the
+  float runtime links `-lm`. Programs that use none of them
+  have no new dependency; plain float arithmetic needs no
+  runtime at all.
 
 ## Layout
 
@@ -994,11 +1090,11 @@ grass/
 ├── ROADMAP.md           principles, pipeline, version plan
 ├── BUILD-REPORT.md      what was actually verified, and how
 ├── OWNERSHIP-FOUNDATION.md  foundation audit + RC design record
-├── examples/            proof programs (hello … sieve, maps, json, http, usable, monitor)
+├── examples/            proof programs (hello … sieve, maps, json, floats, http, usable, monitor)
 ├── cmd/grass/           Go CLI (module `grass`)
 ├── compiler/            Rust compiler core (crate `grassc`)
 │   └── src/             lexer, parser, types, rc, ir, codegen,
-│                        json/http/sys_runtime.c, diag
+│                        json/http/sys/float_runtime.c, diag
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
@@ -1012,7 +1108,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-308 automated tests (282 Rust + 26 Go) plus the 589-program proof
+318 automated tests (292 Rust + 26 Go) plus the 614-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

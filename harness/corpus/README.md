@@ -29,7 +29,7 @@ loop-amplified as `leak_for_reuse_key_container`).
 JSON shapes (v2.2.0, `json_*.grass`): parse/access/stringify
 roundtrip, child escape from a released parent, JSON in
 arrays/maps and through a polymorphic helper, and a clean
-parse error (fraction) with exit 1.
+parse error (float overflow, v3.10) with exit 1.
 
 Map shapes (v2.1.0, `map_*.grass`): alias delete/insert,
 update replacing a counted value (and update with own value),
@@ -102,3 +102,11 @@ unchanged, existing-key position kept, nested rebuild,
 self-store as DAG, >=16-key object); the depth-128 and
 16 MiB caps and wrong-kind fatals are covered by Rust
 tests instead, not the harness bound.
+
+Float shapes (v3.10.0, CP5, `float_ops.grass` /
+`json_float.grass`): float literals and deterministic
+printing, IEEE division-by-zero/NaN, fmod, homogeneous
+float arrays/maps, conversions, and the JSON float kind
+(parse/access/stringify kind preservation). Int/float
+mixing compile errors are harness negatives
+(`neg_float_*` in `enumerate.py`), not corpus programs.

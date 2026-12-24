@@ -1,0 +1,19 @@
+fn average(xs) {
+    total := 0.0
+    for x in xs {
+        total = total + x
+    }
+    return total / to_float(len(xs))
+}
+fn main() {
+    prices := [1.5, 2.25, 0.75]
+    print(prices)
+    print(average(prices))
+    print(0.1 + 0.2)
+    print(5.5 % 2.0)
+    print(1.0 / 0.0)
+    print(0.0 / 0.0)
+    rates := {"usd": 1.0, "eur": 0.92}
+    print(rates)
+    print(float_to_int(average(prices) * 100.0))
+}

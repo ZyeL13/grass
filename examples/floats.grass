@@ -1,0 +1,25 @@
+# Floats (v3.10, CP5): f64 scalar type. Literals carry a
+# fraction and/or an exponent (1.5, 1e3); integers and
+# floats never mix implicitly — convert explicitly with
+# to_float(...) / float_to_int(...). Division by zero is
+# IEEE (inf/nan), printing is deterministic shortest
+# round-trip (2.0, 100.0, 1e+16).
+fn average(xs) {
+    total := 0.0
+    for x in xs {
+        total = total + x
+    }
+    return total / to_float(len(xs))
+}
+fn main() {
+    prices := [1.5, 2.25, 0.75]
+    print(prices)
+    print(average(prices))
+    print(0.1 + 0.2)
+    print(5.5 % 2.0)
+    print(1.0 / 0.0)
+    print(0.0 / 0.0)
+    rates := {"usd": 1.0, "eur": 0.92}
+    print(rates)
+    print(float_to_int(average(prices) * 100.0))
+}

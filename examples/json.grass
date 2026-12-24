@@ -1,6 +1,8 @@
 # JSON values (v2.2): one dynamic type from json_parse,
-# consumed through the json_* accessors. Numbers are
-# 64-bit integers only; print(json) is the stringify form.
+# consumed through the json_* accessors. Numbers without a
+# fraction/exponent are 64-bit integers; with one they are
+# a distinct float kind (v3.10, CP5), and the accessors are
+# strict by kind. print(json) is the stringify form.
 # Construction (v3.7): json_obj/json_arr/json_null and
 # json_from_* build values; json_set/json_push return a
 # shallow copy, so aliases of the original never change.
@@ -23,4 +25,8 @@ fn main() {
     print(alias)
     print(o)
     print(json_from_bool(true))
+    price := json_parse("{\"price\": 1.5, \"count\": 2}")
+    print(json_kind(json_get(price, "price")))
+    print(json_as_float(json_get(price, "price")) * 2.0)
+    print(json_stringify(json_from_float(2.0)))
 }

@@ -30,6 +30,16 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
   * Integers are signed 64-bit, wrapping on overflow (+, -, *, unary -).
     Division truncates toward zero; % takes the sign of the dividend
     (C semantics, as in the compiled programs).
+  * Floats (v3.10, CP5) are IEEE f64: literals 1.5 / 1e3 (a
+    non-finite literal is a compile error), + - * / % (fmod,
+    sign of the dividend), comparisons and unary - are IEEE
+    (x / 0.0 is inf/nan, NaN comparisons false except !=,
+    -0.0 == 0.0). Integers and floats never mix implicitly;
+    to_float(n) rounds to nearest, float_to_int(x) truncates
+    toward zero and saturates (NaN -> 0, overflow -> i64
+    bounds). Print is the deterministic shortest-round-trip
+    form shared with the C runtimes (2.0, 100.0, 1e+16,
+    0.0001, inf/-inf/nan).
   * Division / remainder by zero traps: the program exits nonzero
     with no extra output. The trap signal is arch-dependent:
     x86_64 gives 132 (128 + SIGILL) for / and 136 (128 + SIGFPE)
@@ -49,16 +59,22 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
   * len works on arrays, maps, and strings. && / || short-circuit.
   * JSON values (v2.2): one dynamic type from json_parse, consumed
     by json_stringify/json_kind/json_get/json_at/json_len/json_has/
-    json_as_int/json_as_string/json_as_bool/json_is_null, plus
+    json_as_int/json_as_float/json_as_string/json_as_bool/
+    json_is_null, plus
     the v3.6 error-ergonomics builtins is_error/error_message/
     with_context/expect_ok over {"error": "msg"} values, plus
     v3.7 construction: json_obj/json_arr/json_null/
-    json_from_string/json_from_int/json_from_bool and the
+    json_from_string/json_from_int/json_from_float/
+    json_from_bool and the
     functional json_set/json_push (each returns a shallow
     copy; aliases never see the change, no cycles; result
-    depth capped at 128 edges, string leaf/key at 16 MiB). Numbers
-    are 64-bit integers only (fraction/exponent/overflow are clean
-    parse errors with byte position), invalid UTF-8 in strings is
+    depth capped at 128 edges, string leaf/key at 16 MiB; a
+    non-finite json_from_float is a clean fatal). Numbers: no
+    fraction/exponent is a 64-bit integer kind, a fraction or
+    exponent a distinct float kind (2 and 2.0 differ; stringify
+    preserves the kind); accessors are strict by kind with the
+    fix named; integer overflow and float overflow are clean
+    parse errors with byte position. Invalid UTF-8 in strings is
     likewise rejected, nesting limit 128, duplicate
     object keys last-wins keeping first position, print(json) is
     the compact stringify form. Wrong-kind/missing-key/out-of-range
@@ -72,6 +88,8 @@ Parse/runtime type errors (programs the compiler would reject) exit 2
 with the message on stderr — the harness treats those as oracle errors,
 not as expected program behaviour.
 """
+import math
+import struct
 import sys
 
 sys.setrecursionlimit(100000)
@@ -114,7 +132,8 @@ KEYWORDS = {
     "has", "del", "true", "false",
     "json_parse", "json_stringify", "json_kind", "json_get",
     "json_at", "json_len", "json_has", "json_as_int",
-    "json_as_string", "json_as_bool", "json_is_null",
+    "json_as_float", "json_as_string", "json_as_bool",
+    "json_is_null",
     # Usable pack (v2.4): only the deterministic builtins are
     # oracle-modelled; args/env/file/http depend on the host
     # and stay out of the harness bound (stated in README).
@@ -134,24 +153,30 @@ KEYWORDS = {
     # v3.7 JSON construction (CP2): deterministic; json_set/
     # json_push are functional shallow copies.
     "json_obj", "json_arr", "json_null", "json_from_string",
-    "json_from_int", "json_from_bool", "json_set", "json_push",
+    "json_from_int", "json_from_float", "json_from_bool",
+    "json_set", "json_push",
+    # v3.10 float conversions (CP5): deterministic fcvt.
+    "to_float", "float_to_int",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
     "to_int": 1, "sleep_ms": 1, "split": 2, "join": 2,
     "to_string": 1, "substring": 3, "replace": 3,
     "path_join": 2, "format_ms": 1,
+    "to_float": 1, "float_to_int": 1,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
     "json_get": 2, "json_at": 2, "json_len": 1, "json_has": 2,
-    "json_as_int": 1, "json_as_string": 1, "json_as_bool": 1,
+    "json_as_int": 1, "json_as_float": 1,
+    "json_as_string": 1, "json_as_bool": 1,
     "json_is_null": 1,
     "is_error": 1, "error_message": 1,
     "with_context": 2, "expect_ok": 2,
     "json_obj": 0, "json_arr": 0, "json_null": 0,
     "json_from_string": 1, "json_from_int": 1,
-    "json_from_bool": 1, "json_set": 3, "json_push": 2,
+    "json_from_float": 1, "json_from_bool": 1,
+    "json_set": 3, "json_push": 2,
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
 SINGLE = set("+-*/%<>=!(){}[],;:")
@@ -184,7 +209,39 @@ def lex(src):
             j = i
             while j < n and src[j].isdigit():
                 j += 1
-            toks.append(Tok("num", int(src[i:j]), line))
+            is_float = False
+            if j < n and src[j] == ".":
+                if j + 1 < n and src[j + 1].isdigit():
+                    is_float = True
+                    j += 1
+                    while j < n and src[j].isdigit():
+                        j += 1
+                else:
+                    raise GrassError(
+                        f"line {line}: a float literal needs a "
+                        "digit after '.' (write '1.0', not '1.')")
+            if j < n and src[j] in "eE":
+                k = j + 1
+                if k < n and src[k] in "+-":
+                    k += 1
+                if k < n and src[k].isdigit():
+                    is_float = True
+                    j = k
+                    while j < n and src[j].isdigit():
+                        j += 1
+                elif k > j + 1:
+                    raise GrassError(
+                        f"line {line}: a float exponent needs a "
+                        "digit after the sign")
+            if is_float:
+                value = float(src[i:j])
+                if not math.isfinite(value):
+                    raise GrassError(
+                        f"line {line}: float literal "
+                        f"{src[i:j]!r} is out of range")
+                toks.append(Tok("float", value, line))
+            else:
+                toks.append(Tok("num", int(src[i:j]), line))
             i = j
         elif c == '"':
             j, out = i + 1, []
@@ -436,6 +493,8 @@ class Parser:
         t = self.next()
         if t.kind == "num":
             return ("num", wrap(t.val))
+        if t.kind == "float":
+            return ("float", t.val)
         if t.kind == "str":
             return ("str", t.val)
         if t.kind == "true":
@@ -552,6 +611,46 @@ def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def is_float(v):
+    return isinstance(v, float)
+
+
+def format_float(x):
+    # The deterministic print/stringify form (CP5), the same
+    # algorithm as float_runtime.c / json_runtime.c: shortest
+    # %.*g precision (1..17) parsing back to identical bits,
+    # ordinary magnitudes in fixed notation, integer-valued
+    # floats with a fraction, inf/-inf/nan spelled out.
+    if math.isnan(x):
+        return "nan"
+    if math.isinf(x):
+        return "-inf" if x < 0 else "inf"
+    if x == 0.0:
+        return "-0.0" if math.copysign(1.0, x) < 0 else "0.0"
+    bits = struct.pack("<d", x)
+    text = format(x, ".17g")
+    for p in range(1, 18):
+        text = format(x, f".{p}g")
+        if struct.pack("<d", float(text)) == bits:
+            break
+    if "e" not in text:
+        return text if "." in text else text + ".0"
+    mantissa, _, exp_text = text.partition("e")
+    exponent = int(exp_text)
+    if exponent < -4 or exponent >= 16:
+        return text
+    negative = mantissa.startswith("-")
+    digits = mantissa.lstrip("-").replace(".", "")
+    point = exponent + 1
+    if point <= 0:
+        body = "0." + "0" * (-point) + digits
+    elif point >= len(digits):
+        body = digits + "0" * (point - len(digits)) + ".0"
+    else:
+        body = digits[:point] + "." + digits[point:]
+    return ("-" if negative else "") + body
+
+
 def escape_key(k):
     out = []
     for c in k:
@@ -570,8 +669,8 @@ def escape_key(k):
 
 class JsonVal:
     """A dynamic JSON value (v2.2), distinct from Grass arrays/maps.
-    data is None/bool/int/str/list[JsonVal]/dict[str, JsonVal]
-    (insertion-ordered)."""
+    data is None/bool/int/float/str/list[JsonVal]/
+    dict[str, JsonVal] (insertion-ordered)."""
     __slots__ = ("data",)
 
     def __init__(self, data):
@@ -583,6 +682,8 @@ def json_kind_name(data):
         return "null"
     if isinstance(data, bool):
         return "bool"
+    if isinstance(data, float):
+        return "float"
     if isinstance(data, int):
         return "int"
     if isinstance(data, str):
@@ -622,6 +723,8 @@ def json_stringify(data):
         return "null"
     if isinstance(data, bool):
         return "true" if data else "false"
+    if isinstance(data, float):
+        return format_float(data)
     if isinstance(data, int):
         return str(data)
     if isinstance(data, str):
@@ -833,12 +936,42 @@ class JsonParser:
                 self.pos += 1
         else:
             self.fail("invalid number")
-        if self.pos < len(self.s) and self.s[self.pos] in ".eE":
-            self.fail("non-integer numbers are not supported "
-                      "(Grass numbers are 64-bit integers)", start)
+        # Fraction and/or exponent: a distinct float kind
+        # (CP5), strict JSON grammar like the C runtime.
+        is_float = False
+        if self.pos < len(self.s) and self.s[self.pos] == ".":
+            is_float = True
+            self.pos += 1
+            if self.pos >= len(self.s) or \
+                    not self.s[self.pos].isdigit():
+                self.fail("invalid number")
+            while self.pos < len(self.s) and \
+                    self.s[self.pos].isdigit():
+                self.pos += 1
+        if self.pos < len(self.s) and self.s[self.pos] in "eE":
+            is_float = True
+            self.pos += 1
+            if self.pos < len(self.s) and \
+                    self.s[self.pos] in "+-":
+                self.pos += 1
+            if self.pos >= len(self.s) or \
+                    not self.s[self.pos].isdigit():
+                self.fail("invalid number")
+            while self.pos < len(self.s) and \
+                    self.s[self.pos].isdigit():
+                self.pos += 1
+        if is_float:
+            x = float(self.s[start:self.pos])
+            if math.isinf(x):
+                self.fail("float out of range "
+                          "(Grass floats are finite 64-bit f64, "
+                          "up to about 1.7976931348623157e308)",
+                          start)
+            return x
         if overflow:
             self.fail("integer out of range "
-                      "(Grass numbers are 64-bit integers)", start)
+                      "(Grass integers are 64-bit; write a "
+                      "fraction or exponent for a float)", start)
         return -value if negative else value
 
 
@@ -847,6 +980,8 @@ def render(v):
         return json_stringify(v.data)
     if isinstance(v, bool):
         return "true" if v else "false"
+    if isinstance(v, float):
+        return format_float(v)
     if isinstance(v, int):
         return str(v)
     if isinstance(v, str):
@@ -1013,7 +1148,7 @@ class Oracle:
     def eval(self, e, env):
         self.step()
         tag = e[0]
-        if tag in ("num", "str", "bool"):
+        if tag in ("num", "float", "str", "bool"):
             return e[1]
         if tag == "var":
             return env.lookup(e[1])
@@ -1065,8 +1200,10 @@ class Oracle:
         if tag == "un":
             v = self.eval(e[2], env)
             if e[1] == "-":
+                if is_float(v):
+                    return -v
                 if not is_int(v):
-                    raise GrassError("unary - on non-int")
+                    raise GrassError("unary - on non-number")
                 return wrap(-v)
             if not isinstance(v, bool):
                 raise GrassError("unary ! on non-bool")
@@ -1086,6 +1223,21 @@ class Oracle:
         # {"error": ...} value, sleep_ms clamped (not slept:
         # corpus shapes use 0/negative, and the oracle must
         # stay fast; the clamp return is what is modelled).
+        if op == "to_float":
+            if not is_int(args[0]):
+                raise GrassError("to_float of non-int")
+            return float(args[0])
+        if op == "float_to_int":
+            if not is_float(args[0]):
+                raise GrassError("float_to_int of non-float")
+            x = args[0]
+            if math.isnan(x):
+                return 0
+            if x >= 9223372036854775808.0:
+                return (1 << 63) - 1
+            if x < -9223372036854775808.0:
+                return I64_MIN
+            return int(x)  # truncates toward zero
         if op == "format_ms":
             # ISO-8601 UTC, proleptic Gregorian, year
             # 0000..=9999; outside is the runtime's fatal.
@@ -1237,6 +1389,15 @@ class Oracle:
             if not is_int(args[0]):
                 raise GrassError("json_from_int of non-int")
             return JsonVal(args[0])
+        if op == "json_from_float":
+            if not is_float(args[0]):
+                raise GrassError("json_from_float of non-float")
+            if not math.isfinite(args[0]):
+                self.json_error(
+                    "grass: json_from_float needs a finite float "
+                    "(JSON has no inf/nan; check the value before "
+                    "constructing)")
+            return JsonVal(args[0])
         if op == "json_from_bool":
             if not isinstance(args[0], bool):
                 raise GrassError("json_from_bool of non-bool")
@@ -1345,9 +1506,25 @@ class Oracle:
                     f"(array length {len(data)})")
             return data[args[1]]
         if op == "json_as_int":
+            if is_float(data):
+                self.json_error(
+                    "grass: json_as_int needs an int (found float; "
+                    "use json_as_float(v), then float_to_int(...) "
+                    "if truncation is intended)")
             if not is_int(data):
                 self.json_error(
                     f"grass: json_as_int needs an int (found {kind})")
+            return data
+        if op == "json_as_float":
+            if is_int(data):
+                self.json_error(
+                    "grass: json_as_float needs a float (found int; "
+                    "use to_float(json_as_int(v)) if conversion is "
+                    "intended)")
+            if not is_float(data):
+                self.json_error(
+                    f"grass: json_as_float needs a float "
+                    f"(found {kind})")
             return data
         if op == "json_as_string":
             if not isinstance(data, str):
@@ -1374,8 +1551,31 @@ class Oracle:
         a = self.eval(lhs, env)
         b = self.eval(rhs, env)
         if op in ("+", "-", "*", "/", "%"):
+            if is_float(a) and is_float(b):
+                # IEEE f64 (CP5); % is fmod (sign of dividend).
+                if op == "+":
+                    return a + b
+                if op == "-":
+                    return a - b
+                if op == "*":
+                    return a * b
+                if op == "/":
+                    if b == 0.0:
+                        if a == 0.0 or math.isnan(a):
+                            return math.nan
+                        return math.copysign(
+                            math.inf,
+                            math.copysign(1.0, a) *
+                            math.copysign(1.0, b))
+                    return a / b
+                try:
+                    return math.fmod(a, b)
+                except ValueError:
+                    return math.nan
             if not (is_int(a) and is_int(b)):
-                raise GrassError(f"arithmetic on non-int: {a!r} {op} {b!r}")
+                raise GrassError(
+                    f"arithmetic needs two ints or two floats: "
+                    f"{a!r} {op} {b!r}")
             if op == "+":
                 return wrap(a + b)
             if op == "-":
@@ -1400,10 +1600,17 @@ class Oracle:
                 raise GrassError("no array/map/JSON comparison in Grass")
             if isinstance(a, str) != isinstance(b, str):
                 raise GrassError("string compared with non-string")
+            if is_float(a) != is_float(b):
+                raise GrassError(
+                    "integer compared with float (no implicit "
+                    "mixing; convert with to_float/float_to_int)")
+            # Python float == is IEEE: NaN unequal, -0.0 == 0.0.
             return (a == b) if op == "==" else (a != b)
         if op in ("<", "<=", ">", ">="):
-            if not (is_int(a) and is_int(b)):
-                raise GrassError("comparison on non-int")
+            if not ((is_int(a) and is_int(b)) or
+                    (is_float(a) and is_float(b))):
+                raise GrassError(
+                    "comparison needs two ints or two floats")
             return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
         raise GrassError(f"unknown operator {op}")
 
