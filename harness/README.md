@@ -15,7 +15,8 @@ outside the harness bound), error-ergonomics shapes in
 v3.6.0 CP1 (582 programs), JSON-construction shapes in
 v3.7.0 CP2 (585 programs), data-structure shapes in
 v3.9.0 CP4 (589 programs), and float shapes in v3.10.0
-CP5 (614 programs). No
+CP5 (614 programs), assert/float_to_string corpus in
+v3.11.0 CP6 (615 programs). No
 compiler code is touched by this directory.
 
 ## Files
@@ -74,7 +75,7 @@ compiler code is touched by this directory.
   Gate integrity (v2.1.2, audit RC-3): duplicate program names
   refuse the run; the full gate (`--corpus --leak`, no `--limit`)
   asserts exact counts per kind (476 enum + 18 negative + 72 corpus
-  + 48 leak = 614), so deleting a corpus file or template row
+  + 48 leak = 615), so deleting a corpus file or template row
   fails loudly instead of shrinking the gate; `--limit` prints a
   PARTIAL RUN warning and skips the count assertion — it is a dev
   loop, never the acceptance gate.
@@ -243,7 +244,7 @@ comments) marks named leak failures as allowed — that is where
 the announced (b)(1) unproven-type-element corner goes if RC
 retains it, so the allowance is explicit and reviewable, never a
 silent skip. (RC as shipped needs no allowance: shape tagging is
-exact, so the gate is 614/614 with zero allow-leak entries.)
+exact, so the gate is 615/615 with zero allow-leak entries.)
 
 ## Integrating into the test suite
 
@@ -256,7 +257,7 @@ python3 harness/enumerate.py --grassc "$GRASS_GRASSC" --corpus --leak --jobs 2
 
 A missing `python3` fails the suite loudly (Termux:
 `pkg install python`), same rule as a skipped Go test. Full run is
-~20–60 s on this VM (585 programs; compiles dominate). For a fast
+~20–60 s on this VM (615 programs; compiles dominate). For a fast
 inner loop use `--limit 60` (~5 s) or drop `--leak`/`--corpus`
 (partial runs print a PARTIAL RUN banner and are not the gate).
 Default `--jobs 2` (v2.1.3): at `--jobs 4` the deep-70 leak
@@ -265,7 +266,7 @@ shapes timed out under CPU contention (526–528/529 on a
 20k iterations instead of 200k — their per-iteration leak is
 ~70 blocks, still an order of magnitude past the cap if inner
 blocks leak — and leak runs get a 60 s timeout. The harness
-exit code is the gate: acceptance is 585/585 with no
+exit code is the gate: acceptance is 615/615 with no
 `--allow-leak` entries. When a new audit round lands, add its
 triggers to `corpus/` and, if it found a new placement composition,
 a producer/placement row to `enumerate.py` — the bound statement

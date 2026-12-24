@@ -374,7 +374,7 @@ else
 fi
 
 printf '%s\n' "$(paint "$C_SAGE" "[04/04] Proof harness (oracle, corpus, leak)")"
-# Acceptance gate: 614 programs checked against an
+# Acceptance gate: 615 programs checked against an
 # independent oracle interpreter, exact stdout, leak shapes flat
 # under a memory cap. No allow-leak entries: RC tagging is exact.
 # A missing python3 fails loudly, like a skip (audit M1) — the

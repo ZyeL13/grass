@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.10.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.11.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -488,8 +488,10 @@ refcount membuktikan tidak ada alias/pengamat lain
 O(n)); concat/join/replace/path_join intern-adopt (satu copy
 penuh hilang, loop concat tetap O(n^2) dinyatakan). Tanpa
 perubahan sintaks/semantik. Diukur sebelum/sesudah lawan
-metode baseline §59: lookup map n=10000 73,5 us -> 89 ns/op,
-push n=10000 4,88 us -> 39 ns/op (§66). HP v3.9.0 belum
+metode baseline §59; rasio interleaved A/B audit CP4
+(angka separate-run awal tidak reproducible, dikoreksi
+§66): insert ~90x, lookup ~275x, push ~71x di n=10000,
+concat ~1,0x (mechanism-only, tanpa klaim speedup). HP v3.9.0 belum
 terverifikasi. Detail: §66.
 
 **v3.10.0 — CP5 angka (float f64, bukan fixed-point):**
@@ -510,7 +512,20 @@ Fixed-point helper ditolak (alasan §67). HP v3.10.0 belum
 terverifikasi (expect banner v3.10.0, Rust 292, Go 26,
 harness 614/614 rss). Detail: §67.
 
-**Yang belum:** verifikasi HP v3.10.0 (v3.8.x/v3.9.0 juga belum,
+**v3.11.0 — CP6 testing/debugging:** `assert(cond, msg)`
+gagal = stderr `grass: assertion failed at file:line: msg`
++ exit 1 (lokasi file asal, termasuk import);
+`grass test [file-or-dir]` menjalankan `*_test.grass`
+(non-rekursif, terurut, maks 256 file, timeout 30 dtk,
+output tertangkap maks 64 KiB); `float_to_string(x)`
+teks shortest-round-trip ter-intern. Fix LOW audit CP5:
+rasio bench ROADMAP dikoreksi ke interleaved A/B, CI
+C-lint glob semua `*_runtime.c`, diagnostic literal
+tidak menyesatkan + echo terpotong. HP v3.11.0 belum
+terverifikasi (expect banner v3.11.0, Rust 295, Go 27,
+harness 615/615 rss). Detail: §68.
+
+**Yang belum:** verifikasi HP v3.11.0 (v3.8.x–v3.10.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
@@ -674,8 +689,9 @@ data ✅ v3.9.0 (hash index map, capacity push,
 diukur lawan §59, §66);
 CP5 keputusan angka ✅ v3.10.0 (float f64, bukan
 fixed-point, termasuk angka JSON kind float, §67);
-CP6 testing/debugging (assertions,
-diagnostic runtime ber-lokasi); CP7 tooling (formatter,
+CP6 testing/debugging ✅ v3.11.0
+(`assert(cond, msg)` ber-lokasi file:line, `grass test`
+runner `*_test.grass`, `float_to_string`, §68); CP7 tooling (formatter,
 highlighting, LSP hanya kalau CP3 membuatnya layak);
 CP8 ekosistem (package/dependency + verifier read-only,
 masing-masing keputusan sendiri).

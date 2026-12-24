@@ -4163,3 +4163,46 @@ cargo fmt, go vet/gofmt, grass fmt --check on examples,
 gcc -Wall -Wextra -Werror on the four C runtimes clean.
 Phone v3.10.0 NOT VERIFIED: expect banner v3.10.0, Rust
 292, Go 26, harness 614/614 rss.
+
+## 68. v3.11.0 — CP6 testing/debugging + CP5 LOW fixes
+
+CP5 audit PASS WITH WARNINGS, LOWs fixed first: ROADMAP
+bench ratios corrected to the interleaved A/B ranges
+(insert ~90x, lookup ~275x, push ~71x, concat ~1.0x
+mechanism-only; the separate-run multipliers are declared
+not reproducible in §66 and no longer implied uncaveated
+in ROADMAP); CI C-lint now globs `compiler/src/*_runtime.c`
+so float_runtime.c (and any future runtime) is gated, not
+a hand-maintained list; literal diagnostics (A-DIAG-1) no
+longer suggest `'<huge>e0'` as an exact substitute (a float
+holds ~15-17 significant digits) and echo at most 24 chars
+of a rejected literal; harness README counts current.
+
+CP6 slice (smallest coherent): `assert(cond, msg)` keyword
+builtin returning true, failure flushes stdout and exits 1
+with `grass: assertion failed at <file>:<line>: <msg>` —
+location injected by the typechecker as a hidden third
+argument, so it names the file the assert was written in,
+imports included, with no stack-trace machinery.
+`grass test [file-or-dir]` in the Go CLI runs
+`*_test.grass` (directory: non-recursive, sorted, cap 256
+files; per test 30s timeout, 64 KiB captured output,
+PASS/FAIL + summary, exit 1 on any failure, exit 2 on
+usage/no tests). `float_to_string(x)` closes the CP5 INFO:
+shortest-round-trip text byte-equal to print, interned in
+float_runtime.c (own table, links without sys_runtime).
+Rejected: stack traces (needs frame metadata in every
+call; assert location covers the testing use), test
+discovery recursion/watch mode (CP7 tooling), assert
+without msg (failure must say what broke).
+
+Tests: +3 Rust (assert/float_to_string success, failure
+location+ordering, type errors + literal diagnostic),
++1 Go (grass test pass/fail/single/empty), +1 harness
+corpus (assert_float_string), oracle mirrors both
+builtins (assert failure location is Rust-test covered,
+corpus uses success path). Counts: 322 tests (295 Rust +
+27 Go), harness 615/615 (476 enum + 18 negative + 73
+corpus + 48 leak) VA + forced RSS, leak-allowed 0.
+Phone v3.11.0 NOT VERIFIED: expect banner v3.11.0, Rust
+295, Go 27, harness 615/615 rss.

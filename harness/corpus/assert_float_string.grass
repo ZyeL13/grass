@@ -1,0 +1,7 @@
+fn main() {
+    print(assert(1 + 1 == 2, "add"))
+    print(assert(2.5 > 2.0, "float cmp"))
+    print(float_to_string(0.1 + 0.2))
+    print(float_to_string(2.0))
+    print(concat("pi~", float_to_string(3.5)))
+}

@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,11 +17,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
-const version = "3.10.0"
+const version = "3.11.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -64,6 +67,8 @@ func usageFor(t theme) string {
       check only; leave no binary behind
   grass fmt [--check] <file.grass>
       format a source file in place
+  grass test [file-or-dir]
+      run *_test.grass (default: .)
   grass version
       versions and environment
 
@@ -521,6 +526,108 @@ func cmdCheck(args []string) int {
 	return 0
 }
 
+// cmdTest (v3.11, CP6): run *_test.grass files. A test file
+// is an ordinary Grass program; assert(cond, msg) failures
+// exit 1 naming file:line. Directory mode is non-recursive,
+// sorted, capped at 256 files; each test compiles to a temp
+// binary and runs with a 30s timeout and 64 KiB captured
+// output. PASS/FAIL per file, summary, exit 1 on any fail.
+func cmdTest(args []string) int {
+	if len(args) > 1 {
+		fmt.Fprint(os.Stderr, "usage: grass test [file-or-dir]\n")
+		return 2
+	}
+	target := "."
+	if len(args) == 1 {
+		target = args[0]
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: test target %q: %v\n", target, err)
+		return 2
+	}
+	var files []string
+	if info.IsDir() {
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "grass: read dir %q: %v\n", target, err)
+			return 2
+		}
+		for _, e := range entries {
+			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), "_test.grass") {
+				files = append(files, filepath.Join(target, e.Name()))
+			}
+		}
+		sort.Strings(files)
+		if len(files) > 256 {
+			fmt.Fprintf(os.Stderr, "grass: too many test files (%d, limit 256)\n", len(files))
+			return 2
+		}
+	} else {
+		files = []string{target}
+	}
+	if len(files) == 0 {
+		fmt.Fprintf(os.Stderr, "grass: no *_test.grass files in %q\n", target)
+		return 2
+	}
+	dir, err := os.MkdirTemp("", "grass-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: could not create temp dir: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	passed := 0
+	for i, file := range files {
+		out := filepath.Join(dir, fmt.Sprintf("test-%d", i))
+		if !compile(file, out, "auto") {
+			fmt.Printf("FAIL %s (compile)\n", file)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, out)
+		var buf strings.Builder
+		cmd.Stdout = &limitedWriter{w: &buf, left: 64 * 1024}
+		cmd.Stderr = cmd.Stdout
+		runErr := cmd.Run()
+		cancel()
+		if runErr == nil {
+			passed++
+			fmt.Printf("PASS %s\n", file)
+			continue
+		}
+		fmt.Printf("FAIL %s (%v)\n", file, runErr)
+		for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
+			if line != "" {
+				fmt.Printf("  %s\n", line)
+			}
+		}
+	}
+	fmt.Printf("%d/%d tests passed\n", passed, len(files))
+	if passed != len(files) {
+		return 1
+	}
+	return 0
+}
+
+// limitedWriter caps captured test output; excess is dropped,
+// never a pipe deadlock (the writer always reports success).
+type limitedWriter struct {
+	w    *strings.Builder
+	left int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.left > 0 {
+		n := len(p)
+		if n > l.left {
+			n = l.left
+		}
+		l.w.Write(p[:n])
+		l.left -= n
+	}
+	return len(p), nil
+}
+
 func cmdVersion(extra []string) int {
 	// `version` takes no arguments. It used to silently ignore them,
 	// so `grass version --typo` printed versions and exited 0 as if
@@ -573,6 +680,8 @@ func run(args []string) int {
 		return cmdCheck(args[1:])
 	case "fmt":
 		return cmdFmt(args[1:])
+	case "test":
+		return cmdTest(args[1:])
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":

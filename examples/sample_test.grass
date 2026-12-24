@@ -1,0 +1,7 @@
+# Run with: grass test examples/sample_test.grass
+fn double(x) => x * 2
+
+fn main() {
+    print(assert(double(21) == 42, "double"))
+    print(assert(float_to_string(2.5) == "2.5", "float text"))
+}

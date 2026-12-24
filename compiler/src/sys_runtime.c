@@ -595,6 +595,21 @@ word grass_eprint(const char *text) {
     return (word)strlen(text);
 }
 
+/* assert(cond, msg) (v3.11, CP6): testing assertion.
+ * Returns 1 when cond holds; on failure flushes stdout
+ * (merged-pipe ordering), prints the compiler-injected
+ * file:line location plus msg to stderr, exits 1. The
+ * location is a hidden third argument from the
+ * typechecker, so it names the file the assert was
+ * written in, imports included. */
+word grass_assert(word cond, const char *msg, const char *loc) {
+    if (cond) return 1;
+    fflush(stdout);
+    fprintf(stderr, "grass: assertion failed at %s: %s\n", loc, msg);
+    exit(1);
+    return 0; /* unreachable */
+}
+
 /* now_ms(): wall-clock epoch milliseconds. A wall clock can
  * step backwards (NTP, user change); it is for timestamps
  * and coarse elapsed checks, not a monotonic guarantee. */

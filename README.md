@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.10.0**. Repo:
+Current version: **v3.11.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -663,6 +663,22 @@ fn main() {
 `expect_ok`'s `grass: ...` shape is deliberately not used
 there.
 
+### Testing (v3.11, CP6)
+
+- `assert(cond, msg)` — returns `true` when `cond` holds;
+  on failure flushes stdout, prints
+  `grass: assertion failed at <file>:<line>: <msg>` to
+  stderr (the file the assert was written in, imports
+  included), and exits 1.
+- `grass test [file-or-dir]` — runs `*_test.grass` files
+  (directory mode: non-recursive, sorted, at most 256
+  files; each test gets a 30s timeout and 64 KiB captured
+  output), prints PASS/FAIL per file plus a summary, and
+  exits 1 when any test fails. See
+  `examples/sample_test.grass`.
+- `float_to_string(x)` — shortest-round-trip float text,
+  byte-equal to `print(x)` without the newline, interned.
+
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
 env key, atomic state, summary, nonzero exit on failure) with
@@ -880,13 +896,13 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **318 automated tests** (292 Rust + 26 Go) plus a
-  **614-program proof harness** (`harness/`): an independent
+- **322 automated tests** (295 Rust + 27 Go) plus a
+  **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
   including JSON and float shapes), 18 compile-error-expected
   negatives, a
-  72-program corpus (audit triggers plus deterministic
+  73-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
   JSON-construction/data-structure/float shapes; args/env/file/
   stdin/HTTP depend on the host and stay outside the harness
@@ -895,7 +911,7 @@ is bounded by the evidence:
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 614/614
+  then-334 programs); under reference counting it passes 615/615
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -958,8 +974,12 @@ is bounded by the evidence:
   type (not fixed-point helpers), explicit int/float
   conversions, IEEE division-by-zero/NaN, deterministic
   printing, and the JSON float kind (BUILD-REPORT §67).
-  Phone v3.10.0 NOT VERIFIED (expect banner v3.10.0, Rust
-  292, Go 26, harness 614/614 `rss`).
+  Phone v3.10.0 NOT VERIFIED. v3.11.0 is CP6
+  testing/debugging: `assert(cond, msg)` with file:line
+  failure diagnostics, `grass test` runner for
+  `*_test.grass`, and `float_to_string(x)` (BUILD-REPORT
+  §68). Phone v3.11.0 NOT VERIFIED (expect banner
+  v3.11.0, Rust 295, Go 27, harness 615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -982,7 +1002,9 @@ is bounded by the evidence:
   baseline method, ratios load-sensitive, BUILD-REPORT §66.
   **CP5 (v3.10.0) is done:** numbers — f64 float scalar,
   no implicit int/float mixing, JSON float kind,
-  BUILD-REPORT §67.
+  BUILD-REPORT §67. **CP6 (v3.11.0) is done:** testing/
+  debugging — assert with location, `grass test`,
+  BUILD-REPORT §68.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -1108,7 +1130,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-318 automated tests (292 Rust + 26 Go) plus the 614-program proof
+322 automated tests (295 Rust + 27 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

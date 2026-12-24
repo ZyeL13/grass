@@ -123,6 +123,7 @@ struct Emitter {
     /// float `%`; plain float arithmetic is native code.
     float_print_ref: Option<FuncRef>,
     float_mod_ref: Option<FuncRef>,
+    float_str_ref: Option<FuncRef>,
     json_stringify_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
@@ -405,6 +406,13 @@ impl Emitter {
                 // (integers above 2^53 may lose precision);
                 // float_to_int truncates toward zero and
                 // saturates (NaN -> 0, overflow -> i64 bounds).
+                if matches!(op, SysOp::FloatToString) {
+                    let v = self.load_slot(builder, args[0]);
+                    let call = builder
+                        .ins()
+                        .call(self.float_str_ref.expect("float runtime declared"), &[v]);
+                    return builder.inst_results(call)[0];
+                }
                 if matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
                     let v = self.load_slot(builder, args[0]);
                     return if matches!(op, SysOp::ToFloat) {
@@ -1308,7 +1316,11 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
         IrExpr::SysCall { op, .. } => {
             // Float conversions are native fcvt (CP5): they
             // must not drag in the sys runtime.
-            if !matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
+            if matches!(op, SysOp::FloatToString) {
+                needs.float = true;
+                needs.malloc = true;
+                needs.release = true;
+            } else if !matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
                 needs.sys = true;
                 needs.malloc = true;
                 needs.release = true;
@@ -2210,6 +2222,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             (SysOp::ReadStdin, "grass_read_stdin", vec![]),
             (SysOp::FormatMs, "grass_format_ms", vec![types::I64]),
             (SysOp::StrEq, "grass_str_eq", vec![pointer_ty, pointer_ty]),
+            (
+                SysOp::Assert,
+                "grass_assert",
+                vec![types::I64, pointer_ty, pointer_ty],
+            ),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);
@@ -2222,7 +2239,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // pattern, linked with -lm (fmod), only when a program
     // prints a float or uses float `%`. Both take/return the
     // f64 bit pattern in an i64 word, like every scalar.
-    let (float_print_id, float_mod_id) = if needs.float {
+    let (float_print_id, float_mod_id, float_str_id) = if needs.float {
         (
             Some(declare_libc(
                 &mut module,
@@ -2236,9 +2253,15 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 &[types::I64, types::I64],
                 &[types::I64],
             )?),
+            Some(declare_libc(
+                &mut module,
+                "grass_float_to_string",
+                &[types::I64],
+                &[types::I64],
+            )?),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     // Program arguments for args() (v2.4): the wrapper stores
     // argc/argv here before grass.main runs; sys_runtime.c
@@ -4082,6 +4105,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 float_print_ref: float_print_id
                     .map(|id| module.declare_func_in_func(id, builder.func)),
                 float_mod_ref: float_mod_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                float_str_ref: float_str_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),

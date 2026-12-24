@@ -150,6 +150,12 @@ pub enum TokenKind {
     /// builtins, so they can never be shadowed.
     ToFloat,
     FloatToInt,
+    /// float_to_string(x) (v3.11): shortest-round-trip text,
+    /// the same formatting as print.
+    FloatToString,
+    /// assert(cond, msg) (v3.11, CP6): testing assertion
+    /// with source location in the failure diagnostic.
+    Assert,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -634,6 +640,8 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "import" => TokenKind::Import,
                     "to_float" => TokenKind::ToFloat,
                     "float_to_int" => TokenKind::FloatToInt,
+                    "float_to_string" => TokenKind::FloatToString,
+                    "assert" => TokenKind::Assert,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

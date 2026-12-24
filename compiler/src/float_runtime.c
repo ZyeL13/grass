@@ -170,3 +170,74 @@ void grass_print_float(int64_t bits, int64_t newline) {
 int64_t grass_float_mod(int64_t a_bits, int64_t b_bits) {
     return double_to_bits(fmod(bits_to_double(a_bits), bits_to_double(b_bits)));
 }
+
+/* ---- interned float_to_string results (v3.11) ---- */
+/* Same intern shape as sys_runtime.c, separate table:
+ * float_runtime links without sys_runtime, and distinct
+ * formatted values are the bound (never freed). */
+
+struct fintern_entry {
+    uint64_t hash;
+    const char *text;
+    size_t len;
+};
+
+static struct fintern_entry *fintern_table = NULL;
+static size_t fintern_cap = 0;
+static size_t fintern_count = 0;
+
+static void *fxmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) {
+        fflush(stdout);
+        fputs("grass: out of memory\n", stderr);
+        exit(1);
+    }
+    return p;
+}
+
+static const char *fintern(const char *text, size_t len) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= 1099511628211ULL;
+    }
+    if ((fintern_count + 1) * 10 > fintern_cap * 7) {
+        size_t cap = fintern_cap ? fintern_cap * 2 : 64;
+        struct fintern_entry *table = fxmalloc(cap * sizeof(*table));
+        memset(table, 0, cap * sizeof(*table));
+        for (size_t i = 0; i < fintern_cap; i++) {
+            if (!fintern_table[i].text) continue;
+            size_t j = (size_t)fintern_table[i].hash & (cap - 1);
+            while (table[j].text) j = (j + 1) & (cap - 1);
+            table[j] = fintern_table[i];
+        }
+        free(fintern_table);
+        fintern_table = table;
+        fintern_cap = cap;
+    }
+    size_t i = (size_t)hash & (fintern_cap - 1);
+    while (fintern_table[i].text) {
+        if (fintern_table[i].hash == hash &&
+            fintern_table[i].len == len &&
+            memcmp(fintern_table[i].text, text, len) == 0)
+            return fintern_table[i].text;
+        i = (i + 1) & (fintern_cap - 1);
+    }
+    char *copy = fxmalloc(len + 1);
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    fintern_table[i].hash = hash;
+    fintern_table[i].text = copy;
+    fintern_table[i].len = len;
+    fintern_count++;
+    return copy;
+}
+
+/* float_to_string(x): shortest-round-trip text, byte-equal
+ * to print(x) without the newline, interned. */
+const char *grass_float_to_string(int64_t bits) {
+    char buf[64];
+    format_float(bits_to_double(bits), buf, sizeof buf);
+    return fintern(buf, strlen(buf));
+}

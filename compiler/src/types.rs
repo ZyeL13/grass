@@ -2097,6 +2097,8 @@ impl Checker {
                     SysOp::FormatMs => (&[Ty::Int], Ty::Str),
                     SysOp::ToFloat => (&[Ty::Int], Ty::Float),
                     SysOp::FloatToInt => (&[Ty::Float], Ty::Int),
+                    SysOp::FloatToString => (&[Ty::Float], Ty::Str),
+                    SysOp::Assert => (&[Ty::Bool, Ty::Str], Ty::Bool),
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {
@@ -2112,6 +2114,16 @@ impl Checker {
                         format!("{}(...) needs {} (found {}){}", op.name(), wd, ad, hint),
                     )?;
                     hir_args.push(hir_arg);
+                }
+                if *op == SysOp::Assert {
+                    // CP6: hidden location argument so the
+                    // runtime failure names file:line of the
+                    // assert, in the file it was written in
+                    // (imports included), not the caller.
+                    hir_args.push(HirExpr::Str(format!(
+                        "{}:{}",
+                        self.file, line
+                    )));
                 }
                 Ok((
                     HirExpr::SysBuiltin {

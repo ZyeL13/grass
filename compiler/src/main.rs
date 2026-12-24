@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.10.0";
+const VERSION: &str = "3.11.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.10.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.11.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -8541,5 +8541,72 @@ fn main() {
             "fn f(x) => x + 0.0\nfn g(x) => x + x\nfn main() { print(f(1.5)) print(g(2)) }\n",
         );
         assert_eq!((stdout.as_str(), code), ("1.5\n4\n", 0));
+    }
+
+    #[test]
+    fn cp6_assert_and_float_to_string() {
+        let (stdout, code) = compile_and_run(
+            "cp6-assert-ok",
+            "fn main() {\n print(assert(1 + 1 == 2, \"add\"))\n print(float_to_string(0.1 + 0.2))\n print(float_to_string(2.0))\n print(concat(\"x=\", float_to_string(1.0 / 0.0)))\n}\n",
+        );
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("true\n0.30000000000000004\n2.0\nx=inf\n", 0)
+        );
+    }
+
+    #[test]
+    fn cp6_assert_failure_names_location() {
+        let (stdout, stderr, code) = compile_and_run_capture(
+            "cp6-assert-fail",
+            "fn main() {\n print(\"before\")\n print(assert(2 < 1, \"boom\"))\n print(\"after\")\n}\n",
+        );
+        assert_eq!(stdout, "before\n");
+        assert_eq!(code, 1);
+        assert!(
+            stderr.contains("assertion failed at ") && stderr.contains(":3: boom\n"),
+            "stderr: {stderr:?}"
+        );
+    }
+
+    #[test]
+    fn cp6_assert_type_and_literal_diag() {
+        for (name, src, needle) in [
+            (
+                "cp6-assert-cond",
+                "fn main() { print(assert(1, \"x\")) }\n",
+                "assert(...) needs true/false",
+            ),
+            (
+                "cp6-assert-msg",
+                "fn main() { print(assert(true, 1)) }\n",
+                "assert(...) needs a string",
+            ),
+            (
+                "cp6-fts-int",
+                "fn main() { print(float_to_string(1)) }\n",
+                "float_to_string(...) needs a float",
+            ),
+            (
+                "cp6-lit-huge",
+                "fn main() { print(999999999999999999999999999999999999) }\n",
+                "not an exact substitute",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "bad.grass", src);
+            let diags = compile_file(&input, &dir.join("out"), false).expect_err("must fail");
+            assert!(
+                diags[0].message.contains(needle),
+                "{name}: {:?} lacks {needle:?}",
+                diags[0].message
+            );
+            assert!(
+                diags[0].message.len() < 300,
+                "{name}: diagnostic floods: {:?}",
+                diags[0].message
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

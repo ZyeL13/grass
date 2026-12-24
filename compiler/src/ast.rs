@@ -326,6 +326,14 @@ pub enum SysOp {
     /// for the conversions themselves.
     ToFloat,
     FloatToInt,
+    /// float_to_string(x) (v3.11): float-runtime call,
+    /// interned shortest-round-trip text.
+    FloatToString,
+    /// assert(cond, msg) (v3.11, CP6): returns true, or
+    /// flushes stdout and exits 1 naming file:line + msg.
+    /// The typechecker appends the location as a hidden
+    /// third argument, so user arity stays 2.
+    Assert,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -362,6 +370,8 @@ impl SysOp {
             SysOp::FormatMs => "format_ms",
             SysOp::ToFloat => "to_float",
             SysOp::FloatToInt => "float_to_int",
+            SysOp::FloatToString => "float_to_string",
+            SysOp::Assert => "assert",
             SysOp::StrEq => "str_eq",
         }
     }
@@ -369,7 +379,8 @@ impl SysOp {
         match self {
             SysOp::Args | SysOp::NowMs | SysOp::ReadStdin => 0,
             SysOp::Substring | SysOp::Replace => 3,
-            SysOp::WriteFile
+            SysOp::Assert
+            | SysOp::WriteFile
             | SysOp::AppendFile
             | SysOp::Concat
             | SysOp::Contains
@@ -624,6 +635,16 @@ pub enum Stmt {
 /// `fn print()`, for example — and describing the *next* token instead
 /// produced a misleading message (audit F5). Callers must pass the
 /// token the error is actually about.
+/// Echo at most 24 chars of a rejected literal (A-DIAG-1):
+/// a 100k-digit literal must not flood the diagnostic.
+fn truncate_literal(s: &str) -> String {
+    if s.len() <= 24 {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..24])
+    }
+}
+
 fn describe_token(t: &Token) -> String {
     match &t.kind {
         TokenKind::Fn => "'fn'".to_string(),
@@ -702,6 +723,8 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Import => "'import'".to_string(),
         TokenKind::ToFloat => "'to_float'".to_string(),
         TokenKind::FloatToInt => "'float_to_int'".to_string(),
+        TokenKind::FloatToString => "'float_to_string'".to_string(),
+        TokenKind::Assert => "'assert'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Float(s) => format!("float '{}'", s),
@@ -1607,8 +1630,8 @@ impl<'a> Parser<'a> {
                     tok.line,
                     tok.column,
                     format!(
-                        "integer '{}' is too large (integers are 64-bit, -9223372036854775808 to 9223372036854775807; write it with an exponent, e.g. '{}e0', for a float)",
-                        s, s
+                        "integer '{}' is too large (integers are 64-bit, -9223372036854775808 to 9223372036854775807; a float literal with an exponent holds only about 15-17 significant digits, so it is not an exact substitute)",
+                        truncate_literal(s)
                     ),
                 )),
             },
@@ -1627,7 +1650,7 @@ impl<'a> Parser<'a> {
                     tok.column,
                     format!(
                         "float literal '{}' is out of range (floats are finite 64-bit f64, up to about 1.7976931348623157e308; an overflowing literal is rejected, not rounded to infinity)",
-                        s
+                        truncate_literal(s)
                     ),
                 )),
             },
@@ -1900,7 +1923,9 @@ impl<'a> Parser<'a> {
             | TokenKind::ReadStdin
             | TokenKind::FormatMs
             | TokenKind::ToFloat
-            | TokenKind::FloatToInt => {
+            | TokenKind::FloatToInt
+            | TokenKind::FloatToString
+            | TokenKind::Assert => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1929,6 +1954,8 @@ impl<'a> Parser<'a> {
                     TokenKind::FormatMs => SysOp::FormatMs,
                     TokenKind::ToFloat => SysOp::ToFloat,
                     TokenKind::FloatToInt => SysOp::FloatToInt,
+                    TokenKind::FloatToString => SysOp::FloatToString,
+                    TokenKind::Assert => SysOp::Assert,
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

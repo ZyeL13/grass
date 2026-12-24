@@ -556,8 +556,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.10.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.10.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.11.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.11.0", code, stdout)
 	}
 }
 
@@ -620,7 +620,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.10.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.11.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -633,8 +633,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.10.0" ||
-			lines[1] != "grassc 3.10.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.11.0" ||
+			lines[1] != "grassc 3.11.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -690,5 +690,31 @@ func TestFmtNonRegularIsCleanError(t *testing.T) {
 	code, _, stderr := runGrass(t, bin, nil, "fmt", "--check", link)
 	if code == 0 || !strings.Contains(stderr, "not a regular file") {
 		t.Fatalf("code=%d stderr=%q, want clean non-regular error", code, stderr)
+	}
+}
+
+// TestCmdTestRunsAssertFiles — CP6: grass test runs
+// *_test.grass sorted, PASS/FAIL + summary, exit 1 on fail.
+func TestCmdTestRunsAssertFiles(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	grassc := findGrasscForTest(t)
+	writeFile(t, dir, "a_test.grass", "fn main() { print(assert(1 + 1 == 2, \"add\")) }\n")
+	writeFile(t, dir, "b_test.grass", "fn main() { print(assert(1 == 2, \"nope\")) }\n")
+	code, stdout, _ := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
+	if code != 1 || !strings.Contains(stdout, "PASS ") ||
+		!strings.Contains(stdout, "FAIL ") ||
+		!strings.Contains(stdout, "assertion failed at ") ||
+		!strings.Contains(stdout, "1/2 tests passed") {
+		t.Fatalf("code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", filepath.Join(dir, "a_test.grass"))
+	if code != 0 || !strings.Contains(stdout, "1/1 tests passed") {
+		t.Fatalf("single code=%d stdout:\n%s", code, stdout)
+	}
+	empty := t.TempDir()
+	code, _, _ = runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", empty)
+	if code != 2 {
+		t.Fatalf("empty dir code=%d, want 2", code)
 	}
 }

@@ -157,6 +157,9 @@ KEYWORDS = {
     "json_set", "json_push",
     # v3.10 float conversions (CP5): deterministic fcvt.
     "to_float", "float_to_int",
+    # v3.11 CP6: assert success path + float_to_string;
+    # assert failure location is Rust-test covered.
+    "assert", "float_to_string",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
@@ -164,6 +167,7 @@ SYS_BUILTINS = {
     "to_string": 1, "substring": 3, "replace": 3,
     "path_join": 2, "format_ms": 1,
     "to_float": 1, "float_to_int": 1,
+    "assert": 2, "float_to_string": 1,
 }
 JSON_BUILTINS = {
     "json_parse": 1, "json_stringify": 1, "json_kind": 1,
@@ -1223,6 +1227,17 @@ class Oracle:
         # {"error": ...} value, sleep_ms clamped (not slept:
         # corpus shapes use 0/negative, and the oracle must
         # stay fast; the clamp return is what is modelled).
+        if op == "assert":
+            if not isinstance(args[0], bool) or not isinstance(args[1], str):
+                raise GrassError("assert of non-bool/string")
+            if not args[0]:
+                self.err(f"grass: assertion failed: {args[1]}\n")
+                raise Trap(1)
+            return True
+        if op == "float_to_string":
+            if not is_float(args[0]):
+                raise GrassError("float_to_string of non-float")
+            return format_float(args[0])
         if op == "to_float":
             if not is_int(args[0]):
                 raise GrassError("to_float of non-int")
