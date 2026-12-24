@@ -4206,3 +4206,67 @@ corpus uses success path). Counts: 322 tests (295 Rust +
 corpus + 48 leak) VA + forced RSS, leak-allowed 0.
 Phone v3.11.0 NOT VERIFIED: expect banner v3.11.0, Rust
 295, Go 27, harness 615/615 rss.
+
+## 69. v3.12.0 — CP7 tooling + CP6 LOW fixes
+
+CP6 audit PASS WITH WARNINGS, LOWs fixed first: harness
+README arithmetic corrected — corpus is 73, not 72
+(476 enum + 18 negative + 73 corpus + 48 leak = 615;
+the breakdown now names the CP6 assert/float_to_string
+shape it previously omitted, and the stated breakdown
+sums to the stated total); `grass test` directory mode
+no longer silently skips symlinked `*_test.grass` — a
+symlink to a regular file is followed and run, a
+broken/non-regular entry is a loud SKIP on stderr that
+fails the run (exit 1) even when every runnable test
+passes, documented in README and covered by
+TestCmdTestSymlinkFollowedBrokenLoud.
+
+CP7 slice (smallest coherent, per ROADMAP "formatter,
+highlighting, LSP hanya kalau CP3 membuatnya layak"):
+formatter completion + highlighting. `grass fmt` now
+takes multiple files and directories (non-recursive
+`*.grass`, sorted, deduped, cap 256 like `grass test`),
+`--check` reports every unformatted file instead of
+stopping at the first, all targets are processed even
+when some fail, unchanged files are not rewritten
+(mtime-stable, so watchers do not loop), unknown flags
+are usage errors, and `grass fmt -` formats stdin to
+stdout (bounded 32 MiB) as the editor format-on-save
+hook. Symlink policy unchanged: in-place rewrite of a
+symlink is refused per file, `--check` reads through.
+Highlighting ships for vim (`editors/vim/`) and nano
+(`editors/nano/`) — the editors that exist in Termux —
+with install steps in `editors/README.md`; both files
+carry all 78 lexer keywords, gated by
+TestEditorHighlightingCoversLexerKeywords, which parses
+`compiler/src/lexer.rs` and fails on any missing
+keyword, so highlighting cannot drift silently.
+
+Rejected alternatives: LSP-lite (CP3 modules do not
+make it layak yet — grassc has no check-only mode, so
+diagnostics on open/change would compile AND link a
+binary per keystroke, and hover/completion/definition
+need symbol/type internals grassc does not expose;
+a diagnostics-only server would be protocol surface
+without the value, and no LSP client is in the Termux
+workflow); REPL (Grass is compiled with no interpreter;
+a fake REPL recompiling accumulated source replays
+side effects — print/file/HTTP — on every line, which
+teaches wrong semantics); watch mode (polling loop +
+signal/debounce machinery, battery cost on phone,
+poorly testable; `grass test`/`fmt --check` already
+compose with external watchers); `grass doc` (no doc
+comment convention exists to extract — inventing one
+is a language decision, not tooling); VSCode TextMate
+grammar (no VSCode in the phone workflow; vim/nano
+cover the actual editors, and each extra grammar is
+another drift surface).
+
+Tests: +3 Go (test symlink follow/loud skip, fmt
+multi-target/dir/stdin/check-all, editor keyword gate),
++0 Rust, harness unchanged. Counts: 325 tests (295
+Rust + 30 Go), harness 615/615 (476 enum + 18 negative
++ 73 corpus + 48 leak) VA + forced RSS, leak-allowed 0.
+Phone v3.12.0 NOT VERIFIED: expect banner v3.12.0,
+Rust 295, Go 30, harness 615/615 rss.

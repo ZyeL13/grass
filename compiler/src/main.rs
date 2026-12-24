@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.11.0";
+const VERSION: &str = "3.12.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.11.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.12.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\

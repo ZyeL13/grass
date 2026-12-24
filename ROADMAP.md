@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.11.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.12.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -525,7 +525,24 @@ tidak menyesatkan + echo terpotong. HP v3.11.0 belum
 terverifikasi (expect banner v3.11.0, Rust 295, Go 27,
 harness 615/615 rss). Detail: §68.
 
-**Yang belum:** verifikasi HP v3.11.0 (v3.8.x–v3.10.0 juga belum,
+**v3.12.0 — CP7 tooling:** formatter diselesaikan
+(`grass fmt` multi-file + direktori non-rekursif cap
+256, `--check` melaporkan semua file belum terformat,
+`grass fmt -` stdin→stdout buat hook editor, file tak
+berubah tidak ditulis ulang) + highlighting vim/nano
+di `editors/` (78 keyword lexer, digate tes Go lawan
+`lexer.rs` supaya tidak drift). LSP ditolak: grassc
+tanpa mode check-only (diagnostik per ketikan =
+link binary tiap kali) dan hover/completion butuh
+internal compiler yang belum diekspos; repl/watch/doc
+juga ditolak (alasan §69). Fix LOW CP6: aritmetika
+harness README corpus 73 (476+18+73+48=615), `grass
+test` mengikuti symlink reguler + SKIP keras buat
+yang rusak. HP v3.12.0 belum terverifikasi (expect
+banner v3.12.0, Rust 295, Go 30, harness 615/615
+rss). Detail: §69.
+
+**Yang belum:** verifikasi HP v3.12.0 (v3.8.x–v3.11.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
@@ -691,7 +708,8 @@ CP5 keputusan angka ✅ v3.10.0 (float f64, bukan
 fixed-point, termasuk angka JSON kind float, §67);
 CP6 testing/debugging ✅ v3.11.0
 (`assert(cond, msg)` ber-lokasi file:line, `grass test`
-runner `*_test.grass`, `float_to_string`, §68); CP7 tooling (formatter,
-highlighting, LSP hanya kalau CP3 membuatnya layak);
+runner `*_test.grass`, `float_to_string`, §68); CP7 tooling ✅ v3.12.0
+(formatter multi-target/stdin + highlighting vim/nano
+tergate keyword lexer, LSP ditolak beralasan, §69);
 CP8 ekosistem (package/dependency + verifier read-only,
 masing-masing keputusan sendiri).

@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-const version = "3.11.0"
+const version = "3.12.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -65,8 +65,9 @@ func usageFor(t theme) string {
       compile to a native executable
   grass check <file.grass>
       check only; leave no binary behind
-  grass fmt [--check] <file.grass>
-      format a source file in place
+  grass fmt [--check] <file-or-dir>...
+      format .grass files in place
+      (dir: non-recursive; '-' = stdin)
   grass test [file-or-dir]
       run *_test.grass (default: .)
   grass version
@@ -359,39 +360,146 @@ func braceDelta(line string) (opens, closes int) {
 	return opens, closes
 }
 
+// expandGrassTargets (v3.12, CP7) expands fmt targets:
+// files pass through, directories contribute their
+// non-recursive *.grass entries sorted. A symlinked
+// *.grass entry is collected (fmt --check reads through
+// it; a rewrite refuses it per file, as before); a
+// broken/non-regular *.grass entry is a loud error,
+// never a silent skip. Duplicates (same absolute path)
+// collapse to the first spelling. Cap 256 files total,
+// like grass test.
+func expandGrassTargets(targets []string) ([]string, error) {
+	var files []string
+	seen := map[string]bool{}
+	add := func(path string) {
+		key := path
+		if abs, err := filepath.Abs(path); err == nil {
+			key = abs
+		}
+		if !seen[key] {
+			seen[key] = true
+			files = append(files, path)
+		}
+	}
+	for _, target := range targets {
+		info, err := os.Stat(target)
+		if err != nil {
+			return nil, fmt.Errorf("fmt target %q: %v", target, err)
+		}
+		if !info.IsDir() {
+			add(target)
+			continue
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			return nil, fmt.Errorf("read dir %q: %v", target, err)
+		}
+		var names []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".grass") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			return nil, fmt.Errorf("no .grass files in %q", target)
+		}
+		for _, name := range names {
+			path := filepath.Join(target, name)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%s is not a regular file (refusing to format a broken symlink, device, pipe or directory)", path)
+			}
+			add(path)
+		}
+	}
+	if len(files) > 256 {
+		return nil, fmt.Errorf("too many files (%d, limit 256)", len(files))
+	}
+	return files, nil
+}
+
+// cmdFmt (v0.10; CP7 v3.12 multi-target): format one or
+// more files/directories in place, or stdin to stdout
+// with '-' (the editor format-on-save hook; bounded
+// 32 MiB like file reads). --check writes nothing and
+// reports EVERY unformatted file, not just the first.
+// All targets are processed even when some fail; exit 1
+// if any failed, 2 on usage. Unchanged files are not
+// rewritten (mtime stays put, so watchers do not loop).
 func cmdFmt(args []string) int {
 	check := false
-	var files []string
+	var targets []string
 	for _, a := range args {
-		if a == "--check" {
+		switch {
+		case a == "--check":
 			check = true
-		} else {
-			files = append(files, a)
+		case strings.HasPrefix(a, "-") && a != "-":
+			fmt.Fprint(os.Stderr, "usage: grass fmt [--check] <file-or-dir>...\n       grass fmt -  (stdin to stdout)\n")
+			return 2
+		default:
+			targets = append(targets, a)
 		}
 	}
-	if len(files) != 1 {
-		fmt.Fprint(os.Stderr, "usage: grass fmt [--check] <file.grass>\n")
+	if len(targets) == 0 {
+		fmt.Fprint(os.Stderr, "usage: grass fmt [--check] <file-or-dir>...\n       grass fmt -  (stdin to stdout)\n")
 		return 2
 	}
-	if info, err := os.Lstat(files[0]); err == nil && info.Mode()&os.ModeSymlink != 0 && !check {
-		fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", files[0])
-		return 1
+	for _, t := range targets {
+		if t == "-" {
+			if len(targets) != 1 || check {
+				fmt.Fprint(os.Stderr, "usage: grass fmt -  (stdin to stdout; not with --check or other targets)\n")
+				return 2
+			}
+			src, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024*1024+1))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "grass: read stdin: %v\n", err)
+				return 1
+			}
+			if int64(len(src)) > 32*1024*1024 {
+				fmt.Fprintf(os.Stderr, "grass: stdin is too large (limit %d bytes)\n", 32*1024*1024)
+				return 1
+			}
+			fmt.Print(formatGrass(string(src)))
+			return 0
+		}
 	}
-	src, err := readBoundedRegular(files[0], 32*1024*1024)
+	files, err := expandGrassTargets(targets)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
-		return 1
+		return 2
 	}
-	formatted := formatGrass(string(src))
-	if check {
-		if formatted != string(src) {
-			fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", files[0], files[0])
-			return 1
+	failed := false
+	for _, file := range files {
+		if info, err := os.Lstat(file); err == nil && info.Mode()&os.ModeSymlink != 0 && !check {
+			fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", file)
+			failed = true
+			continue
 		}
-		return 0
+		src, err := readBoundedRegular(file, 32*1024*1024)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			failed = true
+			continue
+		}
+		formatted := formatGrass(string(src))
+		if check {
+			if formatted != string(src) {
+				fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", file, file)
+				failed = true
+			}
+			continue
+		}
+		if formatted == string(src) {
+			continue
+		}
+		if err := os.WriteFile(file, []byte(formatted), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			failed = true
+		}
 	}
-	if err := os.WriteFile(files[0], []byte(formatted), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+	if failed {
 		return 1
 	}
 	return 0
@@ -532,6 +640,10 @@ func cmdCheck(args []string) int {
 // sorted, capped at 256 files; each test compiles to a temp
 // binary and runs with a 30s timeout and 64 KiB captured
 // output. PASS/FAIL per file, summary, exit 1 on any fail.
+// Symlinks (v3.12 LOW fix): a *_test.grass symlink to a
+// regular file is followed and run; a broken or
+// non-regular *_test.grass entry is a loud SKIP on stderr
+// (and fails the run), never silently ignored.
 func cmdTest(args []string) int {
 	if len(args) > 1 {
 		fmt.Fprint(os.Stderr, "usage: grass test [file-or-dir]\n")
@@ -547,6 +659,7 @@ func cmdTest(args []string) int {
 		return 2
 	}
 	var files []string
+	skipped := 0
 	if info.IsDir() {
 		entries, err := os.ReadDir(target)
 		if err != nil {
@@ -554,8 +667,17 @@ func cmdTest(args []string) int {
 			return 2
 		}
 		for _, e := range entries {
-			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), "_test.grass") {
-				files = append(files, filepath.Join(target, e.Name()))
+			if !strings.HasSuffix(e.Name(), "_test.grass") {
+				continue
+			}
+			path := filepath.Join(target, e.Name())
+			// Stat follows symlinks: a link to a regular
+			// file is a test; anything else is loud.
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				files = append(files, path)
+			} else {
+				skipped++
+				fmt.Fprintf(os.Stderr, "SKIP %s (not a regular file: broken symlink, device, pipe or directory)\n", path)
 			}
 		}
 		sort.Strings(files)
@@ -567,6 +689,10 @@ func cmdTest(args []string) int {
 		files = []string{target}
 	}
 	if len(files) == 0 {
+		if skipped > 0 {
+			fmt.Fprintf(os.Stderr, "grass: no runnable *_test.grass files in %q (%d skipped above)\n", target, skipped)
+			return 1
+		}
 		fmt.Fprintf(os.Stderr, "grass: no *_test.grass files in %q\n", target)
 		return 2
 	}
@@ -603,7 +729,7 @@ func cmdTest(args []string) int {
 		}
 	}
 	fmt.Printf("%d/%d tests passed\n", passed, len(files))
-	if passed != len(files) {
+	if passed != len(files) || skipped > 0 {
 		return 1
 	}
 	return 0

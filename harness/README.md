@@ -74,13 +74,13 @@ compiler code is touched by this directory.
   separately; each failure shows source, expected vs actual.
   Gate integrity (v2.1.2, audit RC-3): duplicate program names
   refuse the run; the full gate (`--corpus --leak`, no `--limit`)
-  asserts exact counts per kind (476 enum + 18 negative + 72 corpus
+  asserts exact counts per kind (476 enum + 18 negative + 73 corpus
   + 48 leak = 615), so deleting a corpus file or template row
   fails loudly instead of shrinking the gate; `--limit` prints a
   PARTIAL RUN warning and skips the count assertion — it is a dev
   loop, never the acceptance gate.
 
-- `corpus/` — 72 programs: 44 audit shapes, rounds 4–11
+- `corpus/` — 73 programs: 44 audit shapes, rounds 4–11
   (`r<round>_<id>.grass`), 6 map shapes (`map_*.grass`, v2.1.0),
   2 v2.1-audit F1 shapes (`r212_f1*.grass`, v2.1.2), 4 JSON
   shapes (`json_*.grass`, v2.2.0), 4 usable-pack string
@@ -98,8 +98,10 @@ compiler code is touched by this directory.
   constructors + functional json_set/json_push alias/copy
   semantics deterministic; depth/string caps and
   wrong-kind fatals are Rust tests), plus 2 data-structure
-  shapes (v3.9.0 CP4) and 2 float shapes (v3.10.0 CP5:
-  `float_ops.grass`, `json_float.grass`);
+  shapes (v3.9.0 CP4), 2 float shapes (v3.10.0 CP5:
+  `float_ops.grass`, `json_float.grass`), and 1
+  assert/float_to_string shape (v3.11.0 CP6:
+  `assert_float_string.grass`);
   expected output from the oracle, never hand-written.
   See `corpus/README.md` for sources and the
   compile-error-by-design shapes deliberately skipped.

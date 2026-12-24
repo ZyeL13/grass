@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -556,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.11.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.11.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.12.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.12.0", code, stdout)
 	}
 }
 
@@ -620,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.11.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.12.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -633,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.11.0" ||
-			lines[1] != "grassc 3.11.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.12.0" ||
+			lines[1] != "grassc 3.12.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -716,5 +717,112 @@ func TestCmdTestRunsAssertFiles(t *testing.T) {
 	code, _, _ = runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", empty)
 	if code != 2 {
 		t.Fatalf("empty dir code=%d, want 2", code)
+	}
+}
+
+// TestCmdTestSymlinkFollowedBrokenLoud — CP6 LOW fix
+// (v3.12): a symlinked *_test.grass to a regular file is
+// run, not silently skipped; a broken *_test.grass link
+// is a loud SKIP and fails the run even when tests pass.
+func TestCmdTestSymlinkFollowedBrokenLoud(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	grassc := findGrasscForTest(t)
+	real := writeFile(t, dir, "real.grass", "fn main() { print(assert(2 == 2, \"two\")) }\n")
+	if err := os.Symlink(real, filepath.Join(dir, "linked_test.grass")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	code, stdout, _ := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		!strings.Contains(stdout, "linked_test.grass") ||
+		!strings.Contains(stdout, "1/1 tests passed") {
+		t.Fatalf("symlink code=%d stdout:\n%s", code, stdout)
+	}
+	if err := os.Symlink(filepath.Join(dir, "gone.grass"), filepath.Join(dir, "broken_test.grass")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
+	if code != 1 || !strings.Contains(stderr, "SKIP ") ||
+		!strings.Contains(stderr, "broken_test.grass") ||
+		!strings.Contains(stdout, "1/1 tests passed") {
+		t.Fatalf("broken code=%d stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+}
+
+// TestFmtMultiTargetDirStdin — CP7 (v3.12): fmt takes
+// several files and directories, --check reports every
+// unformatted file, '-' formats stdin to stdout.
+func TestFmtMultiTargetDirStdin(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	a := writeFile(t, dir, "a.grass", "fn main() {\nprint(1)\n}\n")
+	b := writeFile(t, dir, "b.grass", "fn main() {\nprint(2)\n}\n")
+	writeFile(t, dir, "note.txt", "not grass\n")
+	code, _, stderr := runGrass(t, bin, nil, "fmt", "--check", dir)
+	if code != 1 || !strings.Contains(stderr, "a.grass is not formatted") ||
+		!strings.Contains(stderr, "b.grass is not formatted") {
+		t.Fatalf("check dir code=%d stderr:\n%s", code, stderr)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", a, b, a)
+	if code != 0 {
+		t.Fatalf("fmt multi code=%d stderr:\n%s", code, stderr)
+	}
+	for path, want := range map[string]string{
+		a: "fn main() {\n    print(1)\n}\n",
+		b: "fn main() {\n    print(2)\n}\n",
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q err=%v, want %q", path, got, err, want)
+		}
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", "--check", dir)
+	if code != 0 {
+		t.Fatalf("check after fmt code=%d stderr:\n%s", code, stderr)
+	}
+	cmd := exec.Command(bin, "fmt", "-")
+	cmd.Stdin = strings.NewReader("fn main() {\nprint(3) # three\n}\n")
+	out, err := cmd.Output()
+	if err != nil || string(out) != "fn main() {\n    print(3) # three\n}\n" {
+		t.Fatalf("fmt stdin out=%q err=%v", out, err)
+	}
+	code, _, _ = runGrass(t, bin, nil, "fmt", "--check", "-")
+	if code != 2 {
+		t.Fatalf("fmt --check - code=%d, want 2", code)
+	}
+	code, _, _ = runGrass(t, bin, nil, "fmt", "--typo", a)
+	if code != 2 {
+		t.Fatalf("fmt --typo code=%d, want 2", code)
+	}
+}
+
+// TestEditorHighlightingCoversLexerKeywords — CP7
+// (v3.12): every keyword in compiler/src/lexer.rs must
+// appear in both editor files, so highlighting cannot
+// drift behind the language silently.
+func TestEditorHighlightingCoversLexerKeywords(t *testing.T) {
+	lexer, err := os.ReadFile("../../compiler/src/lexer.rs")
+	if err != nil {
+		t.Fatalf("read lexer: %v", err)
+	}
+	re := regexp.MustCompile(`"([a-z_]+)" => TokenKind::`)
+	matches := re.FindAllStringSubmatch(string(lexer), -1)
+	if len(matches) < 70 {
+		t.Fatalf("only %d lexer keywords found; regex stale?", len(matches))
+	}
+	for _, path := range []string{
+		"../../editors/vim/syntax/grass.vim",
+		"../../editors/nano/grass.nanorc",
+	} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		for _, m := range matches {
+			word := regexp.MustCompile(`\b` + m[1] + `\b`)
+			if !word.Match(data) {
+				t.Errorf("%s missing lexer keyword %q", path, m[1])
+			}
+		}
 	}
 }

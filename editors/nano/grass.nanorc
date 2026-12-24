@@ -1,0 +1,17 @@
+## Grass syntax highlighting for nano (CP7, v3.12.0).
+## Keyword lists mirror compiler/src/lexer.rs; a Go test
+## (TestEditorHighlightingCoversLexerKeywords) fails if a
+## lexer keyword is missing here or in the vim file.
+syntax grass "\.grass$"
+comment "#"
+
+color brightgreen "\b(fn|if|else|while|for|in|break|continue|return|import)\b"
+color brightcyan "\b(let|mut)\b"
+color brightmagenta "\b(true|false)\b"
+color cyan "\b(print|len|push|has|del|assert)\b"
+color cyan "\b(json_parse|json_stringify|json_kind|json_get|json_at|json_len|json_has|json_as_int|json_as_float|json_as_string|json_as_bool|json_is_null|json_obj|json_arr|json_null|json_from_string|json_from_int|json_from_float|json_from_bool|json_set|json_push)\b"
+color cyan "\b(http_get|http_post_json|http_get_h|http_post_json_h)\b"
+color cyan "\b(args|env|read_file|write_file|sleep_ms|concat|contains|starts_with|trim|to_int|exit_code|eprint|now_ms|to_string|split|join|list_dir|substring|replace|path_join|file_exists|mkdir|remove_file|append_file|read_stdin|format_ms|is_error|error_message|with_context|expect_ok|to_float|float_to_int|float_to_string)\b"
+color brightyellow "\b[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?\b"
+color yellow "\"(\\.|[^\"\\])*\""
+color brightblack "#.*$"

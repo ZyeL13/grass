@@ -267,9 +267,13 @@ VERIFIED. v3.9.0 is CP4 data-structure cost (map hash
 index, push capacity/reuse; BUILD-REPORT §66). Phone
 v3.9.0 NOT VERIFIED. v3.10.0 is CP5 numbers (f64 float
 scalar, explicit conversions, JSON float kind;
-BUILD-REPORT §67). Phone v3.10.0 NOT VERIFIED (318 tests
-+ 614-program harness; expect banner v3.10.0, Rust 292,
-Go 26, harness 614/614;
+BUILD-REPORT §67). Phone v3.10.0 NOT VERIFIED.
+v3.11.0 is CP6 testing/debugging (assert, grass test,
+BUILD-REPORT §68), phone NOT VERIFIED. v3.12.0 is CP7
+tooling (fmt multi-target/stdin, editors/ highlighting,
+BUILD-REPORT §69). Phone v3.12.0 NOT VERIFIED (325 tests
++ 615-program harness; expect banner v3.12.0, Rust 295,
+Go 30, harness 615/615;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

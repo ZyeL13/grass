@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.11.0**. Repo:
+Current version: **v3.12.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -674,10 +674,33 @@ there.
   (directory mode: non-recursive, sorted, at most 256
   files; each test gets a 30s timeout and 64 KiB captured
   output), prints PASS/FAIL per file plus a summary, and
-  exits 1 when any test fails. See
+  exits 1 when any test fails. A symlinked
+  `*_test.grass` to a regular file is followed and run;
+  a broken/non-regular one is a loud SKIP that fails
+  the run, never silently ignored (v3.12). See
   `examples/sample_test.grass`.
 - `float_to_string(x)` — shortest-round-trip float text,
   byte-equal to `print(x)` without the newline, interned.
+
+### Tooling (v3.12, CP7)
+
+- `grass fmt` takes several files and directories
+  (`grass fmt .` formats every `.grass` in a directory,
+  non-recursive, cap 256), `--check` reports **every**
+  unformatted file instead of stopping at the first,
+  and `grass fmt -` formats stdin to stdout — the
+  editor format-on-save hook. Unchanged files are not
+  rewritten; a symlinked file is refused in place
+  (format the real file), `--check` reads through it.
+- Syntax highlighting for vim and nano (the editors
+  that exist in Termux) lives in `editors/` with
+  install steps. Keyword lists mirror the lexer, and
+  a Go test fails if any of the 78 lexer keywords is
+  missing from either file.
+- No LSP (rejected in BUILD-REPORT §69): `grassc` has
+  no check-only mode, so diagnostics per keystroke
+  would link a binary each time, and hover/completion
+  need compiler internals that are not exposed.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -867,7 +890,8 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass check <file>` | Compile to a temp dir and discard it. Prints `OK: <file> compiles` or diagnostics. |
 | `grass version` | Versions of `grass` and `grassc`, plus platform and compiler path. |
 | `grass --help` | Welcome/identity frame, commands, grammar sketch. |
-| `grass fmt [--check] <file>` | Conservative formatter (reindent by brace depth, trim, collapse blank lines); `--check` verifies without writing. |
+| `grass fmt [--check] <file-or-dir>...` | Conservative formatter (reindent by brace depth, trim, collapse blank lines); directories expand non-recursively, `--check` reports every unformatted file without writing, `grass fmt -` formats stdin to stdout (editor hook). |
+| `grass test [file-or-dir]` | Run `*_test.grass` (non-recursive, sorted, cap 256; symlinks to regular files followed, broken ones loud SKIP). PASS/FAIL per file + summary. |
 
 **Terminal identity (v3.1.0).** One visual language across the
 CLI, `build-termux.sh`, and `test.sh`: the `grass.` wordmark, a
@@ -896,7 +920,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **322 automated tests** (295 Rust + 27 Go) plus a
+- **325 automated tests** (295 Rust + 30 Go) plus a
   **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -904,7 +928,7 @@ is bounded by the evidence:
   negatives, a
   73-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
-  JSON-construction/data-structure/float shapes; args/env/file/
+  JSON-construction/data-structure/float/assert shapes; args/env/file/
   stdin/HTTP depend on the host and stay outside the harness
   bound), and 48 leak
   shapes flat under a memory cap. The gate asserts its exact
@@ -978,8 +1002,14 @@ is bounded by the evidence:
   testing/debugging: `assert(cond, msg)` with file:line
   failure diagnostics, `grass test` runner for
   `*_test.grass`, and `float_to_string(x)` (BUILD-REPORT
-  §68). Phone v3.11.0 NOT VERIFIED (expect banner
-  v3.11.0, Rust 295, Go 27, harness 615/615 `rss`).
+  §68). Phone v3.11.0 NOT VERIFIED. v3.12.0 is CP7
+  tooling: multi-target/dir/stdin `grass fmt`, vim +
+  nano highlighting gated against the lexer keyword
+  list, and the CP6 LOW fixes (harness corpus count
+  73, `grass test` symlink follow/loud skip)
+  (BUILD-REPORT §69). Phone v3.12.0 NOT VERIFIED
+  (expect banner v3.12.0, Rust 295, Go 30, harness
+  615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1004,7 +1034,10 @@ is bounded by the evidence:
   no implicit int/float mixing, JSON float kind,
   BUILD-REPORT §67. **CP6 (v3.11.0) is done:** testing/
   debugging — assert with location, `grass test`,
-  BUILD-REPORT §68.
+  BUILD-REPORT §68. **CP7 (v3.12.0) is done:**
+  tooling — formatter completion + editor
+  highlighting, LSP rejected with reasons,
+  BUILD-REPORT §69.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -1117,6 +1150,7 @@ grass/
 ├── compiler/            Rust compiler core (crate `grassc`)
 │   └── src/             lexer, parser, types, rc, ir, codegen,
 │                        json/http/sys/float_runtime.c, diag
+├── editors/             vim + nano syntax highlighting (CP7)
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
@@ -1130,7 +1164,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-322 automated tests (295 Rust + 27 Go) plus the 615-program proof
+325 automated tests (295 Rust + 30 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and
