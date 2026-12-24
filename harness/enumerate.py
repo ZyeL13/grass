@@ -74,8 +74,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 68,
-                   "leak": 43}
+EXPECTED_COUNTS = {"enum": 462, "negative": 12, "corpus": 70,
+                   "leak": 45}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -839,6 +839,21 @@ LEAK_BODIES = [
      ' json_from_string("x")))\n'
      ' s = s + json_len(m) + json_as_int(json_get(m, "k0"))\n',
      LEAK_DEEP_ITERS),
+    # CP4 (v3.9): a >=16-entry map carries a hash index; the
+    # index allocation must free exactly once on release and
+    # on the delete rebuild, or every iteration leaks it.
+    # Fewer iterations like the JSON big shapes.
+    ("leak_map_index_big", "",
+     'm := {' + ", ".join(f'"k{i}": [{i}]' for i in range(20))
+     + '}\n s = s + m["k19"][0]\n d := del(m, "k0")\n'
+     + ' s = s + len(m)\n',
+     LEAK_DEEP_ITERS),
+    # CP4: capacity-carrying push with in-place reuse: the
+    # grown block (counted elements included) must release
+    # exactly once per iteration, never once per append.
+    ("leak_push_reuse", "",
+     "r := []\n" + "r = push(r, [7])\n" * 10
+     + " s = s + r[9][0] + len(r)\n"),
 ]
 
 

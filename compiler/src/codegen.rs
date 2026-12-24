@@ -6,10 +6,15 @@
 //! increment; release is a recursive helper (`grass.release`) that
 //! decrements and, at zero, releases counted children (array
 //! elements or map values), frees map key copies and the entries
-//! buffer, and frees the block. Map lookup/insert/delete/has are
-//! generated helpers (`grass.map_*`) doing a linear scan over
-//! insertion-ordered entries — O(n) per operation, stated rather
-//! than hidden; no hash table yet. Iterated keys are interned
+//! buffer and hash index, and frees the block. Map
+//! lookup/insert/update/has are generated helpers
+//! (`grass.map_*`) over insertion-ordered entries: a linear
+//! scan below 16 entries, a seeded-hash open-addressing index
+//! at or above (average O(1)); delete shifts entries and
+//! rebuilds the index, O(n) and stated. Push appends in place
+//! when the refcount proves the block unaliased and spare
+//! capacity exists, else copies into a doubled capacity
+//! (amortized O(1) for `a = push(a, v)`). Iterated keys are interned
 //! (`grass.intern`) so a key string may escape its map. Values are
 //! uniformly i64 words; unproven (polymorphic) values carry a
 //! second shape-tag word in slots/arguments/returns, placed by
@@ -64,6 +69,23 @@ fn emit_flush_stdout(
         .ins()
         .load(pointer_ty, MemFlagsData::new(), stdout_addr, 0);
     builder.ins().call(fflush_ref, &[stdout_ptr]);
+}
+
+/// splitmix64 finalizer (the mix64 of json_runtime.c), emitted
+/// inline: avalanche so the low bits a power-of-two index mask
+/// consumes are as strong as the high bits (CP4).
+fn emit_mix64(builder: &mut FunctionBuilder, mut x: Value) -> Value {
+    for (shift, mul) in [
+        (30i64, 0xbf58_476d_1ce4_e5b9u64),
+        (27, 0x94d0_49bb_1331_11eb),
+    ] {
+        let shifted = builder.ins().ushr_imm_u(x, shift);
+        x = builder.ins().bxor(x, shifted);
+        let mul_v = builder.ins().iconst(types::I64, mul as i64);
+        x = builder.ins().imul(x, mul_v);
+    }
+    let shifted = builder.ins().ushr_imm_u(x, 31);
+    builder.ins().bxor(x, shifted)
 }
 
 struct Emitter {
@@ -242,7 +264,7 @@ impl Emitter {
                 let addr = builder.ins().iadd(ptr, offset);
                 builder
                     .ins()
-                    .load(types::I64, MemFlagsData::new(), addr, 24)
+                    .load(types::I64, MemFlagsData::new(), addr, 32)
             }
             IrExpr::MapGet {
                 map_slot, key_slot, ..
@@ -545,7 +567,7 @@ impl Emitter {
                 let addr = builder.ins().iadd(value, offset);
                 let elem_val = builder
                     .ins()
-                    .load(types::I64, MemFlagsData::new(), addr, 24);
+                    .load(types::I64, MemFlagsData::new(), addr, 32);
                 self.emit_print_elem(builder, module, elem_val, &elem);
                 let next = builder.ins().iadd_imm_s(i, 1);
                 builder.ins().jump(header, &[BlockArg::Value(next)]);
@@ -768,19 +790,23 @@ impl Emitter {
                         .map(|e| self.emit_expr(builder, module, e))
                         .collect();
                     let shape_v = self.emit_shape(builder, shape);
+                    // [rc][len][shape][capacity][elem...]; a
+                    // literal is exact-size (capacity = length),
+                    // push copies carry spare capacity (CP4).
                     let size = builder
                         .ins()
-                        .iconst(types::I64, ((elems.len() + 3) * 8) as i64);
+                        .iconst(types::I64, ((elems.len() + 4) * 8) as i64);
                     let ptr = self.emit_malloc(builder, size);
                     let one = builder.ins().iconst(types::I64, 1);
                     builder.ins().store(MemFlagsData::new(), one, ptr, 0);
                     let len_val = builder.ins().iconst(types::I64, elems.len() as i64);
                     builder.ins().store(MemFlagsData::new(), len_val, ptr, 8);
                     builder.ins().store(MemFlagsData::new(), shape_v, ptr, 16);
+                    builder.ins().store(MemFlagsData::new(), len_val, ptr, 24);
                     for (i, v) in values.iter().enumerate() {
                         builder
                             .ins()
-                            .store(MemFlagsData::new(), *v, ptr, ((i + 3) * 8) as i32);
+                            .store(MemFlagsData::new(), *v, ptr, ((i + 4) * 8) as i32);
                     }
                     self.store_slot(builder, *slot, ptr);
                 }
@@ -789,16 +815,64 @@ impl Emitter {
                     base,
                     value,
                     shape,
+                    reuse_rc,
                 } => {
                     let src = self.emit_expr(builder, module, base);
                     let val = self.emit_expr(builder, module, value);
                     let shape_v = self.emit_shape(builder, shape);
                     let len = builder.ins().load(types::I64, MemFlagsData::new(), src, 8);
                     let base_shape = builder.ins().load(types::I64, MemFlagsData::new(), src, 16);
-                    let words = builder.ins().iadd_imm_s(len, 4);
+                    let cap = builder.ins().load(types::I64, MemFlagsData::new(), src, 24);
+                    // CP4: in-place append only when the placement
+                    // pass accounted for every reference
+                    // (reuse_rc, see ir.rs) and the runtime count
+                    // matches exactly with spare capacity; the
+                    // result reference retains the block once, so
+                    // the base temporary's release (and, for
+                    // `a = push(a, v)`, the target slot's release)
+                    // still land on the exact count. Every other
+                    // case copies, preserving functional semantics
+                    // and alias visibility.
+                    let reuse_block = builder.create_block();
+                    let copy_block = builder.create_block();
+                    let merge_block = builder.create_block();
+                    builder.append_block_param(merge_block, types::I64);
+                    if *reuse_rc != 0 {
+                        let rc = builder.ins().load(types::I64, MemFlagsData::new(), src, 0);
+                        let unaliased = builder.ins().icmp_imm_s(IntCC::Equal, rc, *reuse_rc);
+                        let spare = builder.ins().icmp(IntCC::SignedLessThan, len, cap);
+                        let can_reuse = builder.ins().band(unaliased, spare);
+                        builder
+                            .ins()
+                            .brif(can_reuse, reuse_block, &[], copy_block, &[]);
+                    } else {
+                        builder.ins().jump(copy_block, &[]);
+                    }
+                    builder.switch_to_block(reuse_block);
+                    builder.seal_block(reuse_block);
+                    let offset = builder.ins().imul_imm_s(len, 8);
+                    let addr = builder.ins().iadd(src, offset);
+                    builder.ins().store(MemFlagsData::new(), val, addr, 32);
+                    let new_len = builder.ins().iadd_imm_s(len, 1);
+                    builder.ins().store(MemFlagsData::new(), new_len, src, 8);
+                    builder.ins().store(MemFlagsData::new(), shape_v, src, 16);
+                    self.emit_retain(builder, src);
+                    builder.ins().jump(merge_block, &[BlockArg::Value(src)]);
+                    // Copy path: capacity doubles the new length
+                    // (at least 4), so repeated self-assignment
+                    // push is amortized O(1) per append instead
+                    // of O(n) copying each time.
+                    builder.switch_to_block(copy_block);
+                    builder.seal_block(copy_block);
+                    let new_len = builder.ins().iadd_imm_s(len, 1);
+                    let doubled = builder.ins().imul_imm_s(new_len, 2);
+                    let small = builder.ins().icmp_imm_s(IntCC::SignedLessThan, doubled, 4);
+                    let four = builder.ins().iconst(types::I64, 4);
+                    let new_cap = builder.ins().select(small, four, doubled);
+                    let words = builder.ins().iadd_imm_s(new_cap, 4);
                     let size = builder.ins().imul_imm_s(words, 8);
                     let dst = self.emit_malloc(builder, size);
-                    let old_words = builder.ins().iadd_imm_s(len, 3);
+                    let old_words = builder.ins().iadd_imm_s(len, 4);
                     let old_size = builder.ins().imul_imm_s(old_words, 8);
                     builder.ins().call(
                         self.memcpy_ref.expect("memcpy declared"),
@@ -806,9 +880,9 @@ impl Emitter {
                     );
                     let one = builder.ins().iconst(types::I64, 1);
                     builder.ins().store(MemFlagsData::new(), one, dst, 0);
-                    let new_len = builder.ins().iadd_imm_s(len, 1);
                     builder.ins().store(MemFlagsData::new(), new_len, dst, 8);
                     builder.ins().store(MemFlagsData::new(), shape_v, dst, 16);
+                    builder.ins().store(MemFlagsData::new(), new_cap, dst, 24);
                     // Retain copied elements when they are counted
                     // references (base shape >= 2).
                     let header = builder.create_block();
@@ -835,7 +909,7 @@ impl Emitter {
                     let addr = builder.ins().iadd(dst, offset);
                     let elem = builder
                         .ins()
-                        .load(types::I64, MemFlagsData::new(), addr, 24);
+                        .load(types::I64, MemFlagsData::new(), addr, 32);
                     self.emit_retain(builder, elem);
                     let next = builder.ins().iadd_imm_s(i, 1);
                     builder.ins().jump(header, &[BlockArg::Value(next)]);
@@ -843,9 +917,14 @@ impl Emitter {
                     builder.seal_block(body);
                     builder.switch_to_block(exit);
                     builder.seal_block(exit);
-                    let addr = builder.ins().iadd(dst, old_size);
-                    builder.ins().store(MemFlagsData::new(), val, addr, 0);
-                    self.store_slot(builder, *slot, dst);
+                    let offset = builder.ins().imul_imm_s(len, 8);
+                    let addr = builder.ins().iadd(dst, offset);
+                    builder.ins().store(MemFlagsData::new(), val, addr, 32);
+                    builder.ins().jump(merge_block, &[BlockArg::Value(dst)]);
+                    builder.switch_to_block(merge_block);
+                    builder.seal_block(merge_block);
+                    let result = builder.block_params(merge_block)[0];
+                    self.store_slot(builder, *slot, result);
                 }
                 IrInstr::BoundsCheck { slot, index } => {
                     let ptr = self.load_slot(builder, *slot);
@@ -871,7 +950,7 @@ impl Emitter {
                     let addr = builder.ins().iadd(ptr, offset);
                     let old = builder
                         .ins()
-                        .load(types::I64, MemFlagsData::new(), addr, 24);
+                        .load(types::I64, MemFlagsData::new(), addr, 32);
                     let counted =
                         builder
                             .ins()
@@ -889,7 +968,7 @@ impl Emitter {
                     builder.seal_block(ok_block);
                     let offset = builder.ins().imul_imm_s(idx, 8);
                     let addr = builder.ins().iadd(ptr, offset);
-                    builder.ins().store(MemFlagsData::new(), v, addr, 24);
+                    builder.ins().store(MemFlagsData::new(), v, addr, 32);
                     builder.ins().store(MemFlagsData::new(), new_shape, ptr, 16);
                 }
                 IrInstr::MapLit {
@@ -907,11 +986,14 @@ impl Emitter {
                         })
                         .collect();
                     let shape_v = self.emit_shape(builder, shape);
-                    // Header block [rc][len][shape][capacity][entries]
+                    // Header block
+                    // [rc][len][shape][capacity][entries][index]
                     // plus an entries buffer sized for the literal
                     // (at least 4, so the first inserts do not grow).
+                    // The hash index starts null; map_put builds it
+                    // at 16 entries (CP4).
                     let capacity = entries.len().max(4) as i64;
-                    let header_size = builder.ins().iconst(types::I64, 40);
+                    let header_size = builder.ins().iconst(types::I64, 48);
                     let ptr = self.emit_malloc(builder, header_size);
                     let entries_size = builder.ins().iconst(types::I64, capacity * 16);
                     let entries_ptr = self.emit_malloc(builder, entries_size);
@@ -925,6 +1007,7 @@ impl Emitter {
                     builder
                         .ins()
                         .store(MemFlagsData::new(), entries_ptr, ptr, 32);
+                    builder.ins().store(MemFlagsData::new(), zero, ptr, 40);
                     self.store_slot(builder, *slot, ptr);
                     // One put per entry: keys are copied, duplicate
                     // keys update (releasing the old value) and keep
@@ -1358,6 +1441,7 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                     base,
                     value,
                     shape,
+                    reuse_rc: _,
                 } => {
                     *max = (*max).max(slot + 1);
                     expr_max(base, max);
@@ -1521,7 +1605,9 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             .declare_function(name, Linkage::Import, &sig)
             .map_err(|e| format!("declare {}: {}", name, e))
     };
-    let malloc_id = if needs.malloc {
+    // Map index build/rebuild allocates even in a program that
+    // only deletes from a parameter map (CP4).
+    let malloc_id = if needs.malloc || needs.map {
         Some(declare_libc(
             &mut module,
             "malloc",
@@ -1586,6 +1672,70 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
+    // Map hash index (CP4): memset zeroes a fresh index;
+    // fopen/fread/fclose draw the per-process hash seed from
+    // /dev/urandom with a getpid/time/clock fallback, mirroring
+    // json_runtime.c's seeded hashing.
+    let memset_id = if needs.map {
+        Some(declare_libc(
+            &mut module,
+            "memset",
+            &[pointer_ty, types::I32, types::I64],
+            &[pointer_ty],
+        )?)
+    } else {
+        None
+    };
+    let fopen_id = if needs.map {
+        Some(declare_libc(
+            &mut module,
+            "fopen",
+            &[pointer_ty, pointer_ty],
+            &[pointer_ty],
+        )?)
+    } else {
+        None
+    };
+    let fread_id = if needs.map {
+        Some(declare_libc(
+            &mut module,
+            "fread",
+            &[pointer_ty, types::I64, types::I64, pointer_ty],
+            &[types::I64],
+        )?)
+    } else {
+        None
+    };
+    let fclose_id = if needs.map {
+        Some(declare_libc(
+            &mut module,
+            "fclose",
+            &[pointer_ty],
+            &[types::I32],
+        )?)
+    } else {
+        None
+    };
+    let getpid_id = if needs.map {
+        Some(declare_libc(&mut module, "getpid", &[], &[types::I32])?)
+    } else {
+        None
+    };
+    let time_id = if needs.map {
+        Some(declare_libc(
+            &mut module,
+            "time",
+            &[pointer_ty],
+            &[types::I64],
+        )?)
+    } else {
+        None
+    };
+    let clock_id = if needs.map {
+        Some(declare_libc(&mut module, "clock", &[], &[types::I64])?)
+    } else {
+        None
+    };
     let exit_id = if needs.bounds || needs.malloc || needs.map || needs.json || guarded {
         Some(declare_libc(&mut module, "exit", &[types::I32], &[])?)
     } else {
@@ -1604,7 +1754,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         None
     };
     let oom_sig = Signature::new(call_conv);
-    let oom_id = if needs.malloc {
+    let oom_id = if needs.malloc || needs.map {
         Some(
             module
                 .declare_function("grass.oom", Linkage::Local, &oom_sig)
@@ -1671,10 +1821,16 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    // Map helpers (linear scan over insertion-ordered entries):
-    // grass.map_find(map, key) -> index or -1, and get/has/del/put
-    // built on it. grass.intern(key) -> process-lifetime key copy
-    // for for-loop keys. grass.print_map_key(key) quoted/escaped.
+    // Map helpers over insertion-ordered entries (CP4):
+    // grass.map_find(map, key) -> entry index or -1 (linear scan
+    // below 16 entries, seeded-hash index at or above), and
+    // get/has/del/put built on it; grass.map_hash(key) is the
+    // seeded key hash, grass.map_index_add(map, entry) inserts
+    // one entry position into an existing index, and
+    // grass.map_index_build(map) (re)builds the index for the
+    // current entries (or drops it below the threshold).
+    // grass.intern(key) -> process-lifetime key copy for
+    // for-loop keys. grass.print_map_key(key) quoted/escaped.
     let declare_helper = |module: &mut ObjectModule,
                           name: &str,
                           params: &[Type],
@@ -1736,6 +1892,36 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             &mut module,
             "grass.map_put",
             &[pointer_ty, pointer_ty, types::I64, types::I64],
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let map_hash_id = if needs.map {
+        Some(declare_helper(
+            &mut module,
+            "grass.map_hash",
+            &[pointer_ty],
+            &[types::I64],
+        )?)
+    } else {
+        None
+    };
+    let map_index_add_id = if needs.map {
+        Some(declare_helper(
+            &mut module,
+            "grass.map_index_add",
+            &[pointer_ty, types::I64],
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let map_index_build_id = if needs.map {
+        Some(declare_helper(
+            &mut module,
+            "grass.map_index_build",
+            &[pointer_ty],
             &[],
         )?)
     } else {
@@ -1950,6 +2136,20 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         None
     };
     // Head of the interned-key list, zero-initialized writable data.
+    // Per-process map hash seed, zero until first use (CP4).
+    let map_seed_id = if needs.map {
+        let data_id = module
+            .declare_data("grass.map_seed", Linkage::Local, true, false)
+            .map_err(|e| format!("declare map seed: {}", e))?;
+        let mut data_desc = DataDescription::new();
+        data_desc.define(vec![0u8; 8].into_boxed_slice());
+        module
+            .define_data(data_id, &data_desc)
+            .map_err(|e| format!("define map seed: {}", e))?;
+        Some(data_id)
+    } else {
+        None
+    };
     let intern_head_id = if needs.intern {
         let data_id = module
             .declare_data("grass.intern_head", Linkage::Local, true, false)
@@ -2109,11 +2309,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         string_set.insert("grass: index %lld out of bounds".to_string());
         string_set.insert(" (array length %lld)\n".to_string());
     }
-    if needs.malloc {
+    if needs.malloc || needs.map {
         string_set.insert("grass: out of memory\n".to_string());
     }
     if needs.map {
         string_set.insert("grass: key not found: \"%s\"\n".to_string());
+        string_set.insert("/dev/urandom".to_string());
+        string_set.insert("rb".to_string());
     }
     if guarded {
         string_set.insert("GRASS_NO_DEDICATED_STACK".to_string());
@@ -2347,7 +2549,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let addr = builder.ins().iadd(ptr, offset);
             let elem = builder
                 .ins()
-                .load(types::I64, MemFlagsData::new(), addr, 24);
+                .load(types::I64, MemFlagsData::new(), addr, 32);
             builder.ins().call(self_ref, &[elem]);
             let next_i = builder.ins().iadd_imm_s(i, 1);
             builder.ins().jump(header, &[BlockArg::Value(next_i)]);
@@ -2490,6 +2692,11 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.switch_to_block(m_exit);
             builder.seal_block(m_exit);
             builder.ins().call(free_ref, &[entries]);
+            // Hash index (CP4): one allocation, null below the
+            // threshold; free(NULL) is a no-op. It holds entry
+            // positions only, no counted references.
+            let index = builder.ins().load(types::I64, MemFlagsData::new(), ptr, 40);
+            builder.ins().call(free_ref, &[index]);
             builder.ins().call(free_ref, &[ptr]);
             builder.ins().jump(done, &[]);
             builder.switch_to_block(done);
@@ -2503,10 +2710,427 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
     }
 
+    // Define grass.map_hash(key) -> i64: seeded FNV-1a over the
+    // key bytes with a splitmix64 finalizer, mirroring
+    // json_runtime.c's hash_bytes so externally supplied keys
+    // cannot be precomputed to collide in one bucket. The seed
+    // is drawn once per process from /dev/urandom, with the
+    // same pointer/time/pid/clock fallback as the JSON runtime.
+    if let (
+        Some(map_hash_id),
+        Some(map_seed_id),
+        Some(strlen_id),
+        Some(fopen_id),
+        Some(fread_id),
+        Some(fclose_id),
+        Some(getpid_id),
+        Some(time_id),
+        Some(clock_id),
+    ) = (
+        map_hash_id,
+        map_seed_id,
+        strlen_id,
+        fopen_id,
+        fread_id,
+        fclose_id,
+        getpid_id,
+        time_id,
+        clock_id,
+    ) {
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(pointer_ty));
+        sig.returns.push(AbiParam::new(types::I64));
+        ctx.func.signature = sig;
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let strlen_ref = module.declare_func_in_func(strlen_id, builder.func);
+            let fopen_ref = module.declare_func_in_func(fopen_id, builder.func);
+            let fread_ref = module.declare_func_in_func(fread_id, builder.func);
+            let fclose_ref = module.declare_func_in_func(fclose_id, builder.func);
+            let getpid_ref = module.declare_func_in_func(getpid_id, builder.func);
+            let time_ref = module.declare_func_in_func(time_id, builder.func);
+            let clock_ref = module.declare_func_in_func(clock_id, builder.func);
+            let seed_local = module.declare_data_in_func(map_seed_id, builder.func);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let key = builder.block_params(entry)[0];
+            let seed_ptr = builder.ins().symbol_value(pointer_ty, seed_local);
+            let seed = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), seed_ptr, 0);
+            let init_block = builder.create_block();
+            let hash_block = builder.create_block();
+            builder.append_block_param(hash_block, types::I64);
+            let seeded = builder.ins().icmp_imm_s(IntCC::NotEqual, seed, 0);
+            builder.ins().brif(
+                seeded,
+                hash_block,
+                &[BlockArg::Value(seed)],
+                init_block,
+                &[],
+            );
+            // Draw the seed: /dev/urandom first.
+            builder.switch_to_block(init_block);
+            builder.seal_block(init_block);
+            let buf_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                0,
+            ));
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().stack_store(types::I64, zero, buf_slot, 0);
+            let path_local = module.declare_data_in_func(defined["/dev/urandom"], builder.func);
+            let path_ptr = builder.ins().symbol_value(pointer_ty, path_local);
+            let mode_local = module.declare_data_in_func(defined["rb"], builder.func);
+            let mode_ptr = builder.ins().symbol_value(pointer_ty, mode_local);
+            let call = builder.ins().call(fopen_ref, &[path_ptr, mode_ptr]);
+            let file = builder.inst_results(call)[0];
+            let read_block = builder.create_block();
+            let fallback_block = builder.create_block();
+            let opened = builder.ins().icmp_imm_s(IntCC::NotEqual, file, 0);
+            builder
+                .ins()
+                .brif(opened, read_block, &[], fallback_block, &[]);
+            builder.switch_to_block(read_block);
+            builder.seal_block(read_block);
+            let buf_addr = builder.ins().stack_addr(pointer_ty, buf_slot, 0);
+            let one = builder.ins().iconst(types::I64, 1);
+            let eight = builder.ins().iconst(types::I64, 8);
+            let call = builder.ins().call(fread_ref, &[buf_addr, one, eight, file]);
+            let got = builder.inst_results(call)[0];
+            builder.ins().call(fclose_ref, &[file]);
+            let drawn = builder
+                .ins()
+                .stack_load(types::I64, types::I64, buf_slot, 0);
+            let store_seed_block = builder.create_block();
+            builder.append_block_param(store_seed_block, types::I64);
+            let full_read = builder.ins().icmp_imm_s(IntCC::Equal, got, 8);
+            let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, drawn, 0);
+            let usable = builder.ins().band(full_read, nonzero);
+            builder.ins().brif(
+                usable,
+                store_seed_block,
+                &[BlockArg::Value(drawn)],
+                fallback_block,
+                &[],
+            );
+            // Fallback seed: address/time/pid/clock, as in the
+            // JSON runtime.
+            builder.switch_to_block(fallback_block);
+            builder.seal_block(fallback_block);
+            let null = builder.ins().iconst(types::I64, 0);
+            let call = builder.ins().call(time_ref, &[null]);
+            let now = builder.inst_results(call)[0];
+            let call = builder.ins().call(getpid_ref, &[]);
+            let pid32 = builder.inst_results(call)[0];
+            let pid = builder.ins().uextend(types::I64, pid32);
+            let call = builder.ins().call(clock_ref, &[]);
+            let ticks = builder.inst_results(call)[0];
+            let mut raw = seed_ptr;
+            for (value, mul) in [
+                (now, 0x9e37_79b9_7f4a_7c15u64),
+                (pid, 0xbf58_476d_1ce4_e5b9),
+                (ticks, 0x94d0_49bb_1331_11eb),
+            ] {
+                let mul_v = builder.ins().iconst(types::I64, mul as i64);
+                let term = builder.ins().imul(value, mul_v);
+                raw = builder.ins().bxor(raw, term);
+            }
+            builder
+                .ins()
+                .jump(store_seed_block, &[BlockArg::Value(raw)]);
+            builder.switch_to_block(store_seed_block);
+            builder.seal_block(store_seed_block);
+            let raw = builder.block_params(store_seed_block)[0];
+            let golden = builder
+                .ins()
+                .iconst(types::I64, 0x9e37_79b9_7f4a_7c15u64 as i64);
+            let mixed_in = builder.ins().bxor(raw, golden);
+            let mixed = emit_mix64(&mut builder, mixed_in);
+            // A zero seed would re-draw on every call and make
+            // the index inconsistent; pin it to the constant.
+            let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, mixed, 0);
+            let seed = builder.ins().select(is_zero, golden, mixed);
+            builder.ins().store(MemFlagsData::new(), seed, seed_ptr, 0);
+            builder.ins().jump(hash_block, &[BlockArg::Value(seed)]);
+            // Hash the key bytes.
+            builder.switch_to_block(hash_block);
+            builder.seal_block(hash_block);
+            let seed = builder.block_params(hash_block)[0];
+            let call = builder.ins().call(strlen_ref, &[key]);
+            let key_len = builder.inst_results(call)[0];
+            let golden = builder
+                .ins()
+                .iconst(types::I64, 0x9e37_79b9_7f4a_7c15u64 as i64);
+            let len_term = builder.ins().imul(key_len, golden);
+            let h0 = builder.ins().bxor(seed, len_term);
+            let header = builder.create_block();
+            builder.append_block_param(header, types::I64);
+            builder.append_block_param(header, types::I64);
+            let body = builder.create_block();
+            builder.append_block_param(body, types::I64);
+            builder.append_block_param(body, types::I64);
+            let done = builder.create_block();
+            builder.append_block_param(done, types::I64);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder
+                .ins()
+                .jump(header, &[BlockArg::Value(zero), BlockArg::Value(h0)]);
+            builder.switch_to_block(header);
+            let i = builder.block_params(header)[0];
+            let h = builder.block_params(header)[1];
+            let cond = builder.ins().icmp(IntCC::SignedLessThan, i, key_len);
+            builder.ins().brif(
+                cond,
+                body,
+                &[BlockArg::Value(i), BlockArg::Value(h)],
+                done,
+                &[BlockArg::Value(h)],
+            );
+            builder.switch_to_block(body);
+            builder.seal_block(body);
+            let i = builder.block_params(body)[0];
+            let h = builder.block_params(body)[1];
+            let addr = builder.ins().iadd(key, i);
+            let byte = builder.ins().load(types::I8, MemFlagsData::new(), addr, 0);
+            let byte64 = builder.ins().uextend(types::I64, byte);
+            let h = builder.ins().bxor(h, byte64);
+            let prime = builder.ins().iconst(types::I64, 1099511628211);
+            let h = builder.ins().imul(h, prime);
+            let next_i = builder.ins().iadd_imm_s(i, 1);
+            builder
+                .ins()
+                .jump(header, &[BlockArg::Value(next_i), BlockArg::Value(h)]);
+            builder.seal_block(header);
+            builder.switch_to_block(done);
+            builder.seal_block(done);
+            let h = builder.block_params(done)[0];
+            let result = emit_mix64(&mut builder, h);
+            builder.ins().return_(&[result]);
+            builder.finalize(frontend_config);
+        }
+        module
+            .define_function(map_hash_id, &mut ctx)
+            .map_err(|e| format!("define map_hash helper: {}", e))?;
+        module.clear_context(&mut ctx);
+    }
+
+    // Define grass.map_index_add(map, entry): insert one entry
+    // position into the map's existing hash index (linear
+    // probing; the caller guarantees the index exists, has an
+    // empty slot, and does not already hold this entry).
+    if let (Some(map_index_add_id), Some(map_hash_id)) = (map_index_add_id, map_hash_id) {
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(pointer_ty));
+        sig.params.push(AbiParam::new(types::I64));
+        ctx.func.signature = sig;
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let hash_ref = module.declare_func_in_func(map_hash_id, builder.func);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let args = builder.block_params(entry).to_vec();
+            let (map, entry_idx) = (args[0], args[1]);
+            let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
+            let offset = builder.ins().imul_imm_s(entry_idx, 16);
+            let addr = builder.ins().iadd(entries, offset);
+            let key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+            let call = builder.ins().call(hash_ref, &[key]);
+            let hash = builder.inst_results(call)[0];
+            let index = builder.ins().load(types::I64, MemFlagsData::new(), map, 40);
+            let cap = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), index, 0);
+            let mask = builder.ins().iadd_imm_s(cap, -1);
+            let slot0 = builder.ins().band(hash, mask);
+            let header = builder.create_block();
+            builder.append_block_param(header, types::I64);
+            let store_block = builder.create_block();
+            builder.append_block_param(store_block, types::I64);
+            builder.ins().jump(header, &[BlockArg::Value(slot0)]);
+            builder.switch_to_block(header);
+            let slot = builder.block_params(header)[0];
+            let offset = builder.ins().imul_imm_s(slot, 8);
+            let addr = builder.ins().iadd(index, offset);
+            let cur = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
+            let empty = builder.ins().icmp_imm_s(IntCC::Equal, cur, 0);
+            let next_block = builder.create_block();
+            builder.ins().brif(
+                empty,
+                store_block,
+                &[BlockArg::Value(slot)],
+                next_block,
+                &[],
+            );
+            builder.switch_to_block(next_block);
+            builder.seal_block(next_block);
+            let next_slot = builder.ins().iadd_imm_s(slot, 1);
+            let next_slot = builder.ins().band(next_slot, mask);
+            builder.ins().jump(header, &[BlockArg::Value(next_slot)]);
+            builder.seal_block(header);
+            builder.switch_to_block(store_block);
+            builder.seal_block(store_block);
+            let slot = builder.block_params(store_block)[0];
+            let offset = builder.ins().imul_imm_s(slot, 8);
+            let addr = builder.ins().iadd(index, offset);
+            let stored = builder.ins().iadd_imm_s(entry_idx, 1);
+            builder.ins().store(MemFlagsData::new(), stored, addr, 8);
+            builder.ins().return_(&[]);
+            builder.finalize(frontend_config);
+        }
+        module
+            .define_function(map_index_add_id, &mut ctx)
+            .map_err(|e| format!("define map_index_add helper: {}", e))?;
+        module.clear_context(&mut ctx);
+    }
+
+    // Define grass.map_index_build(map): (re)build the hash
+    // index over the current entries in insertion order, or
+    // drop it when fewer than 16 entries remain (linear scan
+    // wins there and keeps small maps allocation-light, the
+    // JSON runtime's threshold). Capacity is a power of two
+    // grown before load passes 0.7. The old index is freed;
+    // entry positions do not move, so iteration order and the
+    // entries buffer are untouched.
+    if let (
+        Some(map_index_build_id),
+        Some(map_index_add_id),
+        Some(malloc_id),
+        Some(free_id),
+        Some(memset_id),
+        Some(oom_id),
+    ) = (
+        map_index_build_id,
+        map_index_add_id,
+        malloc_id,
+        free_id,
+        memset_id,
+        oom_id,
+    ) {
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(pointer_ty));
+        ctx.func.signature = sig;
+        let mut func_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let add_ref = module.declare_func_in_func(map_index_add_id, builder.func);
+            let malloc_ref = module.declare_func_in_func(malloc_id, builder.func);
+            let free_ref = module.declare_func_in_func(free_id, builder.func);
+            let memset_ref = module.declare_func_in_func(memset_id, builder.func);
+            let oom_ref = module.declare_func_in_func(oom_id, builder.func);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+            let map = builder.block_params(entry)[0];
+            let len = builder.ins().load(types::I64, MemFlagsData::new(), map, 8);
+            let old_index = builder.ins().load(types::I64, MemFlagsData::new(), map, 40);
+            let drop_block = builder.create_block();
+            let size_header = builder.create_block();
+            builder.append_block_param(size_header, types::I64);
+            let small = builder.ins().icmp_imm_s(IntCC::SignedLessThan, len, 16);
+            let cap32 = builder.ins().iconst(types::I64, 32);
+            builder.ins().brif(
+                small,
+                drop_block,
+                &[],
+                size_header,
+                &[BlockArg::Value(cap32)],
+            );
+            builder.switch_to_block(drop_block);
+            builder.seal_block(drop_block);
+            builder.ins().call(free_ref, &[old_index]);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(MemFlagsData::new(), zero, map, 40);
+            builder.ins().return_(&[]);
+            // Smallest power-of-two capacity with load <= 0.7.
+            builder.switch_to_block(size_header);
+            let cap = builder.block_params(size_header)[0];
+            let len10 = builder.ins().imul_imm_s(len, 10);
+            let cap7 = builder.ins().imul_imm_s(cap, 7);
+            let too_small = builder.ins().icmp(IntCC::SignedGreaterThan, len10, cap7);
+            let grow_block = builder.create_block();
+            let alloc_block = builder.create_block();
+            builder.append_block_param(alloc_block, types::I64);
+            builder.ins().brif(
+                too_small,
+                grow_block,
+                &[],
+                alloc_block,
+                &[BlockArg::Value(cap)],
+            );
+            builder.switch_to_block(grow_block);
+            builder.seal_block(grow_block);
+            let doubled = builder.ins().imul_imm_s(cap, 2);
+            builder.ins().jump(size_header, &[BlockArg::Value(doubled)]);
+            builder.seal_block(size_header);
+            builder.switch_to_block(alloc_block);
+            builder.seal_block(alloc_block);
+            let cap = builder.block_params(alloc_block)[0];
+            let words = builder.ins().iadd_imm_s(cap, 1);
+            let size = builder.ins().imul_imm_s(words, 8);
+            let call = builder.ins().call(malloc_ref, &[size]);
+            let index = builder.inst_results(call)[0];
+            let null = builder.ins().icmp_imm_s(IntCC::Equal, index, 0);
+            let oom_block = builder.create_block();
+            let init_block = builder.create_block();
+            builder.ins().brif(null, oom_block, &[], init_block, &[]);
+            builder.switch_to_block(oom_block);
+            builder.seal_block(oom_block);
+            builder.ins().call(oom_ref, &[]);
+            builder.ins().jump(init_block, &[]);
+            builder.switch_to_block(init_block);
+            builder.seal_block(init_block);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            builder.ins().call(memset_ref, &[index, zero32, size]);
+            builder.ins().store(MemFlagsData::new(), cap, index, 0);
+            builder.ins().store(MemFlagsData::new(), index, map, 40);
+            builder.ins().call(free_ref, &[old_index]);
+            let header = builder.create_block();
+            builder.append_block_param(header, types::I64);
+            let body = builder.create_block();
+            builder.append_block_param(body, types::I64);
+            let done = builder.create_block();
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(header, &[BlockArg::Value(zero)]);
+            builder.switch_to_block(header);
+            let i = builder.block_params(header)[0];
+            let cond = builder.ins().icmp(IntCC::SignedLessThan, i, len);
+            builder
+                .ins()
+                .brif(cond, body, &[BlockArg::Value(i)], done, &[]);
+            builder.switch_to_block(body);
+            builder.seal_block(body);
+            let i = builder.block_params(body)[0];
+            builder.ins().call(add_ref, &[map, i]);
+            let next_i = builder.ins().iadd_imm_s(i, 1);
+            builder.ins().jump(header, &[BlockArg::Value(next_i)]);
+            builder.seal_block(header);
+            builder.switch_to_block(done);
+            builder.seal_block(done);
+            builder.ins().return_(&[]);
+            builder.finalize(frontend_config);
+        }
+        module
+            .define_function(map_index_build_id, &mut ctx)
+            .map_err(|e| format!("define map_index_build helper: {}", e))?;
+        module.clear_context(&mut ctx);
+    }
+
     // Define grass.map_find(map, key) -> entry index or -1.
-    // Linear scan in insertion order; maps are small and honest
-    // O(n) beats a hash table nobody asked for yet.
-    if let (Some(map_find_id), Some(strcmp_id)) = (map_find_id, strcmp_id) {
+    // Below 16 entries (no index) a linear scan in insertion
+    // order; at or above, probe the seeded-hash index (CP4).
+    // Either way the result is the entry's insertion-order
+    // position, so get/has/del/put and iteration are unchanged.
+    if let (Some(map_find_id), Some(strcmp_id), Some(map_hash_id)) =
+        (map_find_id, strcmp_id, map_hash_id)
+    {
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(pointer_ty));
         sig.params.push(AbiParam::new(pointer_ty));
@@ -2516,6 +3140,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let strcmp_ref = module.declare_func_in_func(strcmp_id, builder.func);
+            let hash_ref = module.declare_func_in_func(map_hash_id, builder.func);
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
@@ -2524,13 +3149,74 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let (map, key) = (args[0], args[1]);
             let len = builder.ins().load(types::I64, MemFlagsData::new(), map, 8);
             let entries = builder.ins().load(types::I64, MemFlagsData::new(), map, 32);
+            let index = builder.ins().load(types::I64, MemFlagsData::new(), map, 40);
+            let linear_block = builder.create_block();
+            let indexed_block = builder.create_block();
+            let has_index = builder.ins().icmp_imm_s(IntCC::NotEqual, index, 0);
+            builder
+                .ins()
+                .brif(has_index, indexed_block, &[], linear_block, &[]);
+            // Indexed probe: empty slot means absent (load is
+            // kept at or below 0.7, so an empty slot exists).
+            builder.switch_to_block(indexed_block);
+            builder.seal_block(indexed_block);
+            let call = builder.ins().call(hash_ref, &[key]);
+            let hash = builder.inst_results(call)[0];
+            let cap = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), index, 0);
+            let mask = builder.ins().iadd_imm_s(cap, -1);
+            let slot0 = builder.ins().band(hash, mask);
+            let probe = builder.create_block();
+            builder.append_block_param(probe, types::I64);
+            let check_block = builder.create_block();
+            builder.append_block_param(check_block, types::I64);
+            builder.append_block_param(check_block, types::I64);
+            let missing = builder.create_block();
+            builder.ins().jump(probe, &[BlockArg::Value(slot0)]);
+            builder.switch_to_block(probe);
+            let slot = builder.block_params(probe)[0];
+            let offset = builder.ins().imul_imm_s(slot, 8);
+            let addr = builder.ins().iadd(index, offset);
+            let cur = builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
+            let empty = builder.ins().icmp_imm_s(IntCC::Equal, cur, 0);
+            builder.ins().brif(
+                empty,
+                missing,
+                &[],
+                check_block,
+                &[BlockArg::Value(slot), BlockArg::Value(cur)],
+            );
+            builder.switch_to_block(check_block);
+            builder.seal_block(check_block);
+            let slot = builder.block_params(check_block)[0];
+            let cur = builder.block_params(check_block)[1];
+            let entry_idx = builder.ins().iadd_imm_s(cur, -1);
+            let offset = builder.ins().imul_imm_s(entry_idx, 16);
+            let addr = builder.ins().iadd(entries, offset);
+            let entry_key = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+            let call = builder.ins().call(strcmp_ref, &[entry_key, key]);
+            let cmp = builder.inst_results(call)[0];
+            let eq = builder.ins().icmp_imm_s(IntCC::Equal, cmp, 0);
+            let found = builder.create_block();
+            builder.append_block_param(found, types::I64);
+            let next_block = builder.create_block();
+            builder
+                .ins()
+                .brif(eq, found, &[BlockArg::Value(entry_idx)], next_block, &[]);
+            builder.switch_to_block(next_block);
+            builder.seal_block(next_block);
+            let next_slot = builder.ins().iadd_imm_s(slot, 1);
+            let next_slot = builder.ins().band(next_slot, mask);
+            builder.ins().jump(probe, &[BlockArg::Value(next_slot)]);
+            builder.seal_block(probe);
+            // Linear scan (small maps, no index).
+            builder.switch_to_block(linear_block);
+            builder.seal_block(linear_block);
             let header = builder.create_block();
             builder.append_block_param(header, types::I64);
             let body = builder.create_block();
             builder.append_block_param(body, types::I64);
-            let found = builder.create_block();
-            builder.append_block_param(found, types::I64);
-            let missing = builder.create_block();
             let zero = builder.ins().iconst(types::I64, 0);
             builder.ins().jump(header, &[BlockArg::Value(zero)]);
             builder.switch_to_block(header);
@@ -2671,15 +3357,24 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // Define grass.map_del(map, key) -> 1 if an entry was removed,
     // else 0. Removing frees the key copy, releases a counted
     // value, and shifts later entries left (insertion order of
-    // the rest is preserved).
+    // the rest is preserved). The shift moves entry positions,
+    // so an existing hash index is rebuilt over the shifted
+    // entries (dropped below 16); delete stays O(n), stated.
     if let (
         Some(map_del_id),
         Some(map_find_id),
+        Some(map_index_build_id),
         Some(free_id),
         Some(release_id),
         Some(memmove_id),
-    ) = (map_del_id, map_find_id, free_id, release_id, memmove_id)
-    {
+    ) = (
+        map_del_id,
+        map_find_id,
+        map_index_build_id,
+        free_id,
+        release_id,
+        memmove_id,
+    ) {
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(pointer_ty));
         sig.params.push(AbiParam::new(pointer_ty));
@@ -2692,6 +3387,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let free_ref = module.declare_func_in_func(free_id, builder.func);
             let release_ref = module.declare_func_in_func(release_id, builder.func);
             let memmove_ref = module.declare_func_in_func(memmove_id, builder.func);
+            let build_ref = module.declare_func_in_func(map_index_build_id, builder.func);
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
@@ -2739,6 +3435,19 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             builder.ins().call(memmove_ref, &[addr, src, bytes]);
             let new_len = builder.ins().iadd_imm_s(len, -1);
             builder.ins().store(MemFlagsData::new(), new_len, map, 8);
+            let index = builder.ins().load(types::I64, MemFlagsData::new(), map, 40);
+            let has_index = builder.ins().icmp_imm_s(IntCC::NotEqual, index, 0);
+            let rebuild_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(has_index, rebuild_block, &[], done_block, &[]);
+            builder.switch_to_block(rebuild_block);
+            builder.seal_block(rebuild_block);
+            builder.ins().call(build_ref, &[map]);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
+            builder.seal_block(done_block);
             let one = builder.ins().iconst(types::I64, 1);
             builder.ins().return_(&[one]);
             builder.finalize(frontend_config);
@@ -2756,10 +3465,15 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     // and its original key copy. Inserting copies the key bytes
     // into map-owned storage and appends; the entries buffer
     // doubles when full (the header block aliases point at never
-    // moves, so write-through insert is safe).
+    // moves, so write-through insert is safe). The hash index is
+    // built when the map reaches 16 entries, extended by one
+    // slot per insert, and rebuilt before its load passes 0.7
+    // (CP4); updates touch no index state.
     if let (
         Some(map_put_id),
         Some(map_find_id),
+        Some(map_index_add_id),
+        Some(map_index_build_id),
         Some(malloc_id),
         Some(free_id),
         Some(release_id),
@@ -2769,6 +3483,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
     ) = (
         map_put_id,
         map_find_id,
+        map_index_add_id,
+        map_index_build_id,
         malloc_id,
         free_id,
         release_id,
@@ -2786,6 +3502,8 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let find_ref = module.declare_func_in_func(map_find_id, builder.func);
+            let index_add_ref = module.declare_func_in_func(map_index_add_id, builder.func);
+            let index_build_ref = module.declare_func_in_func(map_index_build_id, builder.func);
             let malloc_ref = module.declare_func_in_func(malloc_id, builder.func);
             let free_ref = module.declare_func_in_func(free_id, builder.func);
             let release_ref = module.declare_func_in_func(release_id, builder.func);
@@ -2908,6 +3626,49 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
             let new_len = builder.ins().iadd_imm_s(len, 1);
             builder.ins().store(MemFlagsData::new(), new_len, map, 8);
             builder.ins().store(MemFlagsData::new(), shape, map, 16);
+            // Index maintenance: build at the 16-entry
+            // threshold, rebuild before load passes 0.7,
+            // otherwise add just the new entry position.
+            let index = builder.ins().load(types::I64, MemFlagsData::new(), map, 40);
+            let has_index = builder.ins().icmp_imm_s(IntCC::NotEqual, index, 0);
+            let indexed_block = builder.create_block();
+            let maybe_build_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(has_index, indexed_block, &[], maybe_build_block, &[]);
+            builder.switch_to_block(maybe_build_block);
+            builder.seal_block(maybe_build_block);
+            let at_threshold =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, new_len, 16);
+            let build_block = builder.create_block();
+            builder
+                .ins()
+                .brif(at_threshold, build_block, &[], done_block, &[]);
+            builder.switch_to_block(indexed_block);
+            builder.seal_block(indexed_block);
+            let index_cap = builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), index, 0);
+            let len10 = builder.ins().imul_imm_s(new_len, 10);
+            let cap7 = builder.ins().imul_imm_s(index_cap, 7);
+            let overloaded = builder.ins().icmp(IntCC::SignedGreaterThan, len10, cap7);
+            let add_block = builder.create_block();
+            builder
+                .ins()
+                .brif(overloaded, build_block, &[], add_block, &[]);
+            builder.switch_to_block(add_block);
+            builder.seal_block(add_block);
+            builder.ins().call(index_add_ref, &[map, len]);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(build_block);
+            builder.seal_block(build_block);
+            builder.ins().call(index_build_ref, &[map]);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
+            builder.seal_block(done_block);
             builder.ins().return_(&[]);
             builder.finalize(frontend_config);
         }

@@ -3,12 +3,20 @@
 //!
 //! Memory model (v2.0.0 reference counting, v2.1.0 maps): every
 //! container block starts `[refcount][length][shape]`. An array
-//! block is `[refcount][length][shape][elem0]...`; a map header
-//! block is `[refcount][length][shape][capacity][entries]`, where
+//! block is `[refcount][length][shape][capacity][elem0]...`
+//! (capacity word v3.9.0, CP4: `capacity >= length`, the
+//! allocation holds `capacity` element words, so a push that
+//! provably owns the block can append in place); a map header
+//! block is
+//! `[refcount][length][shape][capacity][entries][index]`, where
 //! `entries` points to a separate buffer of `[key][value]` pairs
 //! in insertion order (separate so insert can grow the buffer
-//! without moving the header aliases point at). Key bytes are
-//! copied into map-owned allocations on insert and freed on
+//! without moving the header aliases point at) and `index`
+//! (v3.9.0, CP4) is either null (fewer than 16 entries: linear
+//! scan) or a seeded-hash open-addressing index over the entry
+//! positions, `[index_capacity][slot...]` with slot = entry
+//! position + 1 (0 = empty), freed with the header. Key bytes
+//! are copied into map-owned allocations on insert and freed on
 //! delete/drop.
 //!
 //! The shape word generalises v2.0.0's depth word so one release
@@ -214,15 +222,29 @@ pub enum IrInstr {
         entries: Vec<(IrExpr, IrExpr)>,
         shape: ShapeSpec,
     },
-    /// push: grown copy into a slot. Copies header+elements,
-    /// retains copied elements when they are counted references,
-    /// stores value (already retained/transferred), sets rc=1,
-    /// length+1, shape.
+    /// push: grown array into a slot. Normally a copy: copies
+    /// header+elements into a fresh block whose capacity doubles
+    /// the new length (at least 4), retains copied elements when
+    /// they are counted references, stores value (already
+    /// retained/transferred), sets rc=1, length+1, shape; the
+    /// original is untouched. When `reuse_rc` is non-zero the
+    /// placement pass has proven that the only references to the
+    /// base block at this point are ones this push/assignment
+    /// itself accounts for (1 = the materialised base temporary
+    /// of an owned base value, 2 = that temporary plus the
+    /// assignment target slot in `a = push(a, v)`), so codegen
+    /// may append in place when the runtime refcount equals
+    /// `reuse_rc` exactly and spare capacity exists, retaining
+    /// the block once for the result reference. Any other
+    /// refcount (an alias, a container element, an in-flight
+    /// reference) or a full block takes the copy path, so the
+    /// functional semantics are unchanged (v3.9.0, CP4).
     Push {
         slot: usize,
         base: IrExpr,
         value: IrExpr,
         shape: ShapeSpec,
+        reuse_rc: i64,
     },
     /// Bounds check for slot[index]; exits 1 with message if bad.
     BoundsCheck {

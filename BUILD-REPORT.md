@@ -3850,3 +3850,163 @@ and forced RSS, leak-allowed 0; clippy --all-targets
 gcc -Wall -Wextra -Werror clean. Phone v3.8.1 NOT
 VERIFIED: expect banner v3.8.1, Rust 274, Go 26, harness
 585/585 rss.
+
+## 66. CP4 — data-structure cost (v3.9.0, 2026-12-24)
+
+CP4, measured against the §59 baseline method: the known
+costs frozen at CP0 were map lookup/insert/delete O(n)
+linear scan, repeated push O(n^2) exact-size copying, and
+repeated concat O(n^2). No syntax, builtin signature, or
+semantics changed; this is a cost slice only, minor bump.
+
+Benchmark method (reproducible, `bench/run_bench.py` in
+repo): the script generates one Grass program per
+(case, n), compiles with the release grassc, runs the
+binary 1 warmup + 5 timed times, and reports the median
+wall time (process startup included) and per-operation
+cost. Repetitions inside each program keep total ops
+constant per case (200k map/push ops, 20k concat calls).
+Map keys are a literal array in the generated source, so
+key construction is not measured; concat appends one byte
+per call and its interned intermediates are part of the
+measured cost. Machine: same VM class as §59 — x86_64,
+AMD EPYC 9D64 (4 vCPU visible), ~8 GiB RAM, Linux 7.0,
+rustc 1.100.1, go1.27.4, gcc 13.3.0, release builds, warm
+caches, 2026-12-24. Before = v3.8.1 (61ea7dc), after =
+v3.9.0, same script, same programs, checksums identical.
+
+| case | n | before median | before/op | after median | after/op |
+|---|---|---|---|---|---|
+| map_insert | 100 | 284.35 ms | 1421.7 ns | 65.88 ms | 329.4 ns |
+| map_insert | 1000 | 1805.18 ms | 9025.9 ns | 44.80 ms | 224.0 ns |
+| map_insert | 10000 | 13089.42 ms | 65447.1 ns | 79.21 ms | 396.0 ns |
+| map_lookup | 100 | 188.49 ms | 942.4 ns | 8.15 ms | 40.8 ns |
+| map_lookup | 1000 | 2720.99 ms | 13604.9 ns | 9.67 ms | 48.4 ns |
+| map_lookup | 10000 | 14698.48 ms | 73492.4 ns | 17.89 ms | 89.4 ns |
+| push | 100 | 15.29 ms | 76.5 ns | 6.67 ms | 33.4 ns |
+| push | 1000 | 117.17 ms | 585.8 ns | 5.48 ms | 27.4 ns |
+| push | 10000 | 975.77 ms | 4878.8 ns | 7.84 ms | 39.2 ns |
+| concat | 100 | 8.14 ms | 406.9 ns | 6.06 ms | 303.1 ns |
+| concat | 1000 | 87.59 ms | 4379.3 ns | 66.82 ms | 3340.9 ns |
+| concat | 10000 | 966.04 ms | 48302.2 ns | 390.87 ms | 19543.6 ns |
+
+Reading: at n=10000, insert 165x, lookup 822x, push
+124x, concat 2.5x. Per-op cost is now flat in n for
+insert/lookup/push (the n=100 insert number is dominated
+by per-repetition map allocation/free and index build at
+2000 repetitions, not by the scan). Concat per-op still
+grows linearly in n: the quadratic is reduced by a
+constant factor only, stated below. Phone numbers will
+differ and are not claimed here.
+
+Map design: the header gains an index word,
+`[rc][len][shape][capacity][entries][index]`. Below 16
+entries the index is null and find is the old linear scan;
+at 16, `grass.map_index_build` allocates one block
+`[index_capacity][slot...]`, slot = entry position + 1
+(0 = empty), power-of-two capacity grown before load
+passes 0.7 — the JSON runtime's object-index design
+(§62/`json_runtime.c`), including the seeded hash:
+FNV-1a over the key bytes with a splitmix64 finalizer,
+seed drawn once per process from `/dev/urandom` with the
+pointer/time/pid/clock fallback, so externally supplied
+keys cannot be precomputed into one bucket. Insert adds
+one slot (or rebuilds at the threshold / load bound);
+update and `has` touch no index state; entries never move
+except on delete, which shifts and rebuilds the index
+(dropping it below 16), so delete stays O(n). Iteration,
+print, and `MapKeyAt` read the entries buffer exactly as
+before: insertion order is a property of the entries, the
+index only stores positions. The index holds no counted
+references and is freed with the header in
+`grass.release`; alias mutation is consistent because the
+index lives in the shared header. Helpers are generated
+Cranelift like the old map helpers, not a new C runtime:
+a map-only program still links no embedded C, so the §59
+compile floor does not regress for map programs.
+
+Push design: the array header gains a capacity word,
+`[rc][len][shape][capacity][elem...]` (literals and
+sys-runtime arrays are exact-size, capacity = length).
+The copy path now allocates capacity `max(4, 2*(len+1))`.
+In-place append is allowed only where the placement pass
+accounts for every reference: `a = push(a, v)` (target
+slot + materialised base temporary = refcount 2) or an
+owned base value (base temporary alone = refcount 1),
+and only when the runtime refcount equals that account
+exactly and spare capacity exists; the result retains the
+block once so the temporary/target releases still land on
+the exact count. Any alias, container element, in-flight
+reference, or a value expression that itself references
+the base (`push(a, a)`) raises the count and forces the
+copy, so functional semantics and alias visibility are
+unchanged — proven by the alias/container/borrower tests
+and the harness corpus/leak shapes, not by inspection.
+Repeated `a = push(a, v)` is amortized O(1) per append;
+pushing onto a shared array still copies O(n), and nested
+`push(push(a, 1), 2)` copies per level. Capacity waste is
+at most about the length again, stated in README.
+
+Concat: `intern_adopt` in sys_runtime.c — concat/join/
+replace/path_join hand their malloc'd result buffer to
+the intern table instead of copying it a second time and
+freeing the original (on an intern hit the buffer is
+freed, existing entry returned). One allocation and one
+full-length copy saved per call, 2.5x at n=10000 above.
+Repeated concat in a loop remains O(n^2) in total length:
+each call copies and hashes the whole result and interns
+it, intermediates retained. A rope/builder type would be
+a new surface decision, not a cost fix, and is not
+smuggled in here. `json_push`/`json_set` likewise stay
+O(children) copies: JSON has no reuse path, because only
+the copy keeps self-storage a DAG (§62).
+
+Alternatives rejected, and why:
+
+- **Map helpers in a new embedded C runtime.** Easier to
+  write, but every map program would pay the per-program
+  C compile §59 measured (~670 ms for the JSON/HTTP/sys
+  runtimes on monitor) where today it links no C at all.
+  Generated helpers keep the compile floor and match the
+  existing map implementation's shape.
+- **Tombstone entries for O(1) delete.** Deleting without
+  shifting needs dead-entry markers that iteration, print,
+  `len`, and `MapKeyAt` index mapping must all skip — a
+  second representation invariant across every reader, to
+  speed up the one operation whose O(n) is now stated.
+  Rebuild-on-delete keeps one invariant (entries are
+  exactly the live entries, in order).
+- **Unconditional in-place push (mutating `push`).**
+  Breaks the functional semantics the language promises:
+  `b := push(a, v)` must leave `a` untouched, and aliases
+  must not see appends. The refcount account is the proof
+  that nobody can observe the mutation; without it, copy.
+- **Realloc growth on the reuse path.** A moved block
+  would leave the target slot and base temporary pointing
+  at freed memory for their releases. Copying at capacity
+  exhaustion (doubled) is the same amortized bound with
+  no slot fixups.
+
+Tests: +8 Rust (index order/delete/reinsert/alias across
+the threshold, growth boundaries 15/16/17/22/23/45/1000
+plus duplicate literal keys past the threshold, counted
+values, push alias/container/borrower safety, capacity
+boundaries, concat-adopt semantics, and two timing-ratio
+perf gates: 100k lookups in a 4000-entry map and 20
+builds of 20000 by push, each bounded at 1 s against
+measured base runs of 3.8 s / 4.5 s wall for the same
+programs under the v3.8.1 binary and tens of ms after —
+fail-at-base by execution, slack far below signal).
+Harness +2 corpus (map_index_order, push_reuse_alias)
+and +2 leak shapes (leak_map_index_big: index freed on
+release and delete-rebuild; leak_push_reuse: grown block
+released once, not per append), counts asserted exactly
+in the harness.
+
+Counts: 308 tests (282 Rust + 26 Go), harness 589/589
+VA (69.9s) and forced RSS (107.9s), leak-allowed 0;
+test.sh quiet green in 3m57s wall; clippy --all-targets
+-D warnings, cargo fmt, go vet/gofmt, grass fmt --check
+on examples, gcc -Wall -Wextra -Werror on the three C
+runtimes clean. Phone v3.9.0 NOT VERIFIED: expect banner
+v3.9.0, Rust 282, Go 26, harness 589/589 rss.

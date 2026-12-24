@@ -758,9 +758,10 @@ static char *reader_read_line(struct reader *r, size_t cap,
 /* ---- custom headers (v2.4) ---- */
 
 /* The headers argument is a Grass map of strings:
- * header [refcount][length][shape][capacity][entries],
+ * header [refcount][length][shape][capacity][entries][index],
  * entries a buffer of [key][value] word pairs in insertion
- * order (see ir.rs). The runtime only reads it. Validation
+ * order (see ir.rs); the index word is not read here. The
+ * runtime only reads it. Validation
  * happens once, before any connection: at most 64 headers,
  * 16 KiB of name+value total, token names, values without
  * CR/LF/control bytes (header injection), and none of the

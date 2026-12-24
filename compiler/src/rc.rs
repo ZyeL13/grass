@@ -679,6 +679,12 @@ struct Lower<'a> {
     /// Enclosing for loops: (var slot, var tag, var kind, container slot).
     for_stack: Vec<(usize, Option<usize>, Kind, usize)>,
     ret_kind: Kind,
+    /// Set by an assignment `a = push(a, v)` immediately before
+    /// evaluating its right-hand side, consumed by that push:
+    /// the refcount at which in-place append is provably
+    /// unobserved (v3.9.0, CP4; see IrInstr::Push). Cleared on
+    /// consumption so a nested push never inherits it.
+    push_reuse_rc: Option<i64>,
 }
 
 impl<'a> Lower<'a> {
@@ -1243,8 +1249,26 @@ impl<'a> Lower<'a> {
                 }
             }
             HirExpr::Push { array, value, ty } => {
+                // Consume the self-assignment reuse hint before
+                // evaluating subexpressions, so no nested push
+                // can inherit it (v3.9.0, CP4).
+                let self_assign_rc = self.push_reuse_rc.take();
                 let mark = self.pending.len();
                 let base = self.eval(array, out);
+                // In-place append is allowed only when the
+                // runtime refcount proves no other observer:
+                // an owned base's materialised temporary is the
+                // one accounted reference (reuse_rc 1); a
+                // self-assignment `a = push(a, v)` accounts for
+                // the target slot plus that temporary (2). The
+                // value evaluation below may add references
+                // (e.g. `push(a, a)`), which raises the count
+                // past the hint and forces the copy path.
+                let reuse_rc = match self_assign_rc {
+                    Some(rc) => rc,
+                    None if base.own == Own::Owned && base.kind != Kind::Scalar => 1,
+                    None => 0,
+                };
                 let base_m = self.materialise(base, Kind::Container, out);
                 let elem_kind = match ty {
                     IrType::Array(elem) => ty_proof(elem).kind(),
@@ -1271,6 +1295,7 @@ impl<'a> Lower<'a> {
                     base: base_m.value,
                     value: v_m.value,
                     shape,
+                    reuse_rc,
                 });
                 // Base temporary (if owned) dies after the copy.
                 self.flush(mark, out);
@@ -1578,7 +1603,25 @@ impl<'a> Lower<'a> {
             }
             HirStmt::Assign { name, value, .. } => {
                 let vs = self.env.get(name).cloned().expect("declared variable");
+                // `a = push(a, v)`: the target slot is about to
+                // be overwritten and the base temporary is
+                // released right after the push, so a runtime
+                // refcount of exactly 2 proves no alias or
+                // container observes the block and in-place
+                // append cannot change any visible value
+                // (v3.9.0, CP4). Any other shape copies.
+                if let HirExpr::Push { array, .. } = value {
+                    if let HirExpr::Var {
+                        name: base_name, ..
+                    } = &**array
+                    {
+                        if base_name == name {
+                            self.push_reuse_rc = Some(2);
+                        }
+                    }
+                }
                 let e = self.eval(value, out);
+                self.push_reuse_rc = None;
                 let m = self.materialise(e, vs.kind, out);
                 self.release_slot(vs.slot, vs.tag, vs.kind, out);
                 self.transfer(&m);
@@ -1992,6 +2035,7 @@ pub fn lower(module: &HirModule) -> IrModule {
         releasable: Vec::new(),
         for_stack: Vec::new(),
         ret_kind: Kind::Scalar,
+        push_reuse_rc: None,
     };
     let functions = module.functions.iter().map(|f| lower.function(f)).collect();
     IrModule { functions }

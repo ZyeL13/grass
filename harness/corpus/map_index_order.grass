@@ -1,0 +1,43 @@
+# CP4: a map past the 16-entry hash-index threshold keeps
+# insertion order, update position, delete/reinsert append,
+# and alias visibility exactly as the linear-scan map did.
+fn main() {
+  keys := ["k00", "k01", "k02", "k03", "k04", "k05", "k06", "k07",
+           "k08", "k09", "k10", "k11", "k12", "k13", "k14", "k15",
+           "k16", "k17", "k18", "k19", "k20", "k21", "k22", "k23",
+           "k24", "k25", "k26", "k27", "k28", "k29", "k30", "k31",
+           "k32", "k33", "k34", "k35", "k36", "k37", "k38", "k39"]
+  m := {}
+  n := 0
+  for key in keys {
+    m[key] = n
+    n = n + 1
+  }
+  print(len(m))
+  print(m["k00"])
+  print(m["k39"])
+  print(has(m, "k20"))
+  print(has(m, "nope"))
+  m["k20"] = 999
+  print(m["k20"])
+  print(len(m))
+  gone := del(m, "k20")
+  print(gone)
+  print(has(m, "k20"))
+  m["k20"] = 20
+  last := ""
+  total := 0
+  for key in m {
+    last = key
+    total = total + m[key]
+  }
+  print(last)
+  print(total)
+  alias := m
+  alias["k40"] = 40
+  print(m["k40"])
+  print(len(alias))
+  gone2 := del(alias, "k00")
+  print(has(m, "k00"))
+  print(len(m))
+}

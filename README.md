@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.8.1**. Repo:
+Current version: **v3.9.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -148,10 +148,18 @@ fn main() {
 Arrays are homogeneous and heap-allocated, nested arrays included.
 Indexing is bounds-checked: an out-of-range index prints
 `grass: index 5 out of bounds (array length 3)` to stderr and exits 1 (fatal runtime messages never pollute stdout, v3.3.1; `print` flushes after each line and fatal paths flush stdout before stderr, so a merged `2>&1` pipe keeps earlier output ahead of the fatal, v3.4.0) — it
-never reads arbitrary memory. `push(a, v)` returns a grown copy
+never reads arbitrary memory. `push(a, v)` returns a grown array
 (write `a = push(a, v)`; the original is untouched, elements are
-shared); exact-size allocation means building by repeated push
-copies O(n²) words, stated here rather than hidden. `for x in a`
+shared). Arrays carry a capacity word: a copy allocates double
+the new length, and when the refcount proves the block has no
+other observer (`a = push(a, v)` with no alias, or pushing onto
+a fresh owned value) the append happens in place in the spare
+capacity. Building by repeated `a = push(a, v)` is therefore
+amortized O(1) per append (v3.9.0, CP4, measured in
+BUILD-REPORT §66); pushing onto a shared/aliased array still
+copies O(n) words per push, because the alias must not see the
+append — stated here rather than hidden. Capacity is at most
+about twice the length. `for x in a`
 walks an array, `break`/`continue` work in both loops, and
 `&&`/`||` short-circuit.
 
@@ -179,8 +187,16 @@ index. `len(m)` counts entries; `has(m, "ana")` tests a key and
 `del(m, "ana")` removes one, returning whether it existed. Entries
 keep **insertion order**: updating keeps position,
 delete-then-reinsert appends, a duplicate literal key updates in
-place. Lookup, insert, and delete are a **linear scan** — O(n),
-stated plainly; no hash table for maps yet. Keys are copied into
+place. Lookup, insert, update, and `has` are a linear scan below
+16 entries and use a **seeded-hash index** over the entry
+positions at or above 16 (v3.9.0, CP4, the JSON runtime's
+design: per-process seed from `/dev/urandom`, open addressing,
+grown before load passes 0.7) — average O(1), worst case still
+O(n) under collisions, and the seed keeps externally supplied
+keys from being precomputed into one bucket. `del` shifts later
+entries left and rebuilds the index, so delete stays O(n),
+stated plainly. Iteration order never changes: the index stores
+positions, the entries stay insertion-ordered. Keys are copied into
 map-owned storage on insert, so a key built from a variable or a
 loop never dangles. See `examples/maps.grass`.
 
@@ -209,7 +225,10 @@ elements/values + temporaries + in-flight arguments/returns),
 freed exactly at zero. Reference cycles cannot be constructed —
 the type checker's occurs check rejects infinite types (`a[0] = a`
 is a type error) — so counting needs no cycle collector. Costs,
-stated not hidden: a 3-word header per array block,
+stated not hidden: a 4-word header per array block
+(refcount, length, shape, capacity; spare capacity up to about
+the length again), a hash index allocation on maps with at
+least 16 entries,
 retain/release instructions at stores, and one extra tag word in
 flight for polymorphic values only.
 
@@ -308,7 +327,10 @@ a clean runtime error with exit 1 naming the builtin, never a
 crash. There is no element/entry count cap, matching
 `json_parse`, array `push`, and map insert; each copy is
 O(children), so building by repeated `json_push`/`json_set` is
-O(n^2) in the final size, stated plainly like `push`.
+O(n^2) in the final size, stated plainly — JSON values have no
+capacity/reuse path like array `push` (CP4), because a JSON
+child can be stored into its own ancestor and only the copy
+keeps that a DAG.
 
 ### HTTP that refuses to be unsafe
 
@@ -419,8 +441,11 @@ fn main() {
   message — a string has no error-value channel, which also
   means the `write_file` 16 MiB cap is only reachable via
   file/HTTP-sourced content; building a string by repeated
-  concat in a loop is O(n²) in total length, like repeated
-  `push`), `contains`,
+  concat in a loop is still O(n²) in total length — each call
+  copies and hashes the whole result and interns it, and the
+  intermediates stay interned; CP4 removed one of the two
+  full-length copies, a constant factor, not the quadratic),
+  `contains`,
   `starts_with`, `trim` (ASCII whitespace), and `to_int(s)` —
   `{"ok": true, "value": n}` or `{"error": ...}`; surrounding
   whitespace and a sign are allowed, fractions and out-of-range
@@ -583,9 +608,11 @@ A language's character shows in what it will not do:
   program is a diagnostic, not a compiler crash. There is no
   shell exec / subprocess builtin: running other programs is a
   separate decision, not a convenience to slip in.
-- **No hidden cost.** Repeated `push` is O(n²) and the README says
-  so. Repeated `concat` in a loop is O(n²) too. Map lookup is
-  O(n) and the README says so. The compiler may
+- **No hidden cost.** Repeated `a = push(a, v)` is amortized
+  O(1) per append and the README says when it is not (aliased
+  base: O(n) copy). Repeated `concat` in a loop is O(n²) and
+  the README says so. Map lookup is average O(1) past 16
+  entries, delete is O(n), and the README says so. The compiler may
   make complex decisions on your behalf; it may not hide what they
   cost.
 - **No guessing at ownership.** Sharing aliases truthfully, the
@@ -770,20 +797,21 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **298 automated tests** (273 Rust + 25 Go) plus a
-  **585-program proof harness** (`harness/`): an independent
+- **308 automated tests** (282 Rust + 26 Go) plus a
+  **589-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (462 generated programs, depth ≤3, sentinel-observed,
   including JSON shapes), 12 compile-error-expected negatives, a
-  68-program corpus (audit triggers plus deterministic
+  70-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
-  JSON-construction shapes; args/env/file/stdin/HTTP depend on
-  the host and stay outside the harness bound), and 43 leak
+  JSON-construction/data-structure shapes; args/env/file/
+  stdin/HTTP depend on the host and stay outside the harness
+  bound), and 45 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 585/585
+  then-334 programs); under reference counting it passes 589/589
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -837,8 +865,13 @@ is bounded by the evidence:
   is bounded and regular-file-only (FIFO/`/dev/zero`
   imports are clean diagnostics, never hang/OOM), C lint
   gate `-Werror`, canonical cycle chains (§65). Phone
-  v3.8.1 NOT VERIFIED (expect banner v3.8.1, Rust 274,
-  Go 26, harness 585/585 `rss`).
+  v3.8.1 NOT VERIFIED. v3.9.0 is CP4 data-structure cost
+  (seeded-hash map index at 16+ entries, capacity-carrying
+  push with refcount-proven in-place append, concat/join
+  intern-adopt; no syntax or semantics change, measured
+  before/after in BUILD-REPORT §66). Phone v3.9.0 NOT
+  VERIFIED (expect banner v3.9.0, Rust 282, Go 26, harness
+  589/589 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -854,7 +887,10 @@ is bounded by the evidence:
   the existing error values, BUILD-REPORT §61. **CP2
   (v3.7.0) is done:** JSON construction with functional
   copy semantics, BUILD-REPORT §62. **CP3 (v3.8.0) is
-  done:** local `import` modules, BUILD-REPORT §64.
+  done:** local `import` modules, BUILD-REPORT §64. **CP4
+  (v3.9.0) is done:** data-structure cost — map hash index,
+  push capacity/reuse, concat constant factor — measured
+  against the §59 baseline method, BUILD-REPORT §66.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -976,7 +1012,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-298 automated tests (273 Rust + 25 Go) plus the 585-program proof
+308 automated tests (282 Rust + 26 Go) plus the 589-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

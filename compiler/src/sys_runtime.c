@@ -185,6 +185,35 @@ static const char *intern(const char *text, size_t len) {
     return copy;
 }
 
+/* intern_adopt(owned, len): like intern, but `owned` is a
+ * malloc'd NUL-terminated buffer of exactly len bytes whose
+ * ownership transfers: on a miss it becomes the interned copy
+ * itself instead of being copied again and freed (CP4: one
+ * allocation and one full-length copy saved per concat/join/
+ * replace/path_join; the O(len) hash and the caller's copy of
+ * the inputs remain, so repeated concat in a loop is still
+ * O(n^2) in total length, stated in README). On a hit the
+ * buffer is freed and the existing entry returned. */
+static const char *intern_adopt(char *owned, size_t len) {
+    uint64_t hash = hash_bytes(owned, len);
+    if ((intern_count + 1) * 10 > intern_cap * 7) intern_grow();
+    size_t i = (size_t)hash & (intern_cap - 1);
+    while (intern_table[i].text) {
+        if (intern_table[i].hash == hash &&
+            intern_table[i].len == len &&
+            memcmp(intern_table[i].text, owned, len) == 0) {
+            free(owned);
+            return intern_table[i].text;
+        }
+        i = (i + 1) & (intern_cap - 1);
+    }
+    intern_table[i].hash = hash;
+    intern_table[i].text = owned;
+    intern_table[i].len = len;
+    intern_count++;
+    return owned;
+}
+
 /* ---- JSON result construction (layout: see json_runtime.c) ---- */
 
 static word *new_leaf(word kind, word payload, word len) {
@@ -283,18 +312,20 @@ static int valid_utf8_text(const unsigned char *s, size_t len) {
 
 word *grass_args(void) {
     word count = grass_sys_argc > 1 ? grass_sys_argc - 1 : 0;
-    /* Array block: [refcount][length][shape][elem...],
-     * shape 0 (scalar children), elements interned. */
-    word *block = xmalloc((3 + (size_t)count) * sizeof(word));
+    /* Array block: [refcount][length][shape][capacity][elem...]
+     * (capacity word CP4, exact-size here), shape 0 (scalar
+     * children), elements interned. */
+    word *block = xmalloc((4 + (size_t)count) * sizeof(word));
     block[0] = 1;
     block[1] = count;
     block[2] = 0;
+    block[3] = count;
     for (word i = 0; i < count; i++) {
         const char *arg = grass_sys_argv[i + 1];
         size_t len = strlen(arg);
         if (!valid_utf8_text((const unsigned char *)arg, len))
             arg = "", len = 0;
-        block[3 + i] = (word)(intptr_t)intern(arg, len);
+        block[4 + i] = (word)(intptr_t)intern(arg, len);
     }
     return block;
 }
@@ -469,9 +500,7 @@ const char *grass_concat(const char *a, const char *b) {
     char *joined = xmalloc(len_a + len_b + 1);
     memcpy(joined, a, len_a);
     memcpy(joined + len_a, b, len_b + 1);
-    const char *result = intern(joined, len_a + len_b);
-    free(joined);
-    return result;
+    return intern_adopt(joined, len_a + len_b);
 }
 
 word grass_contains(const char *haystack, const char *needle) {
@@ -607,17 +636,18 @@ word *grass_split(const char *text, const char *sep) {
             fatal_msg("grass: split result too large (limit 1000000 pieces)\n");
         scan += sep_len;
     }
-    word *block = xmalloc((3 + count) * sizeof(word));
+    word *block = xmalloc((4 + count) * sizeof(word));
     block[0] = 1;
     block[1] = (word)count;
     block[2] = 0; /* scalar children */
+    block[3] = (word)count; /* capacity, exact-size (CP4) */
     const char *start = text;
     for (size_t i = 0; i < count; i++) {
         const char *hit = strstr(start, sep);
         size_t len = hit ? (size_t)(hit - start) : strlen(start);
         if (len > CONCAT_CAP)
             fatal_msg("grass: split result too large (limit 16 MiB)\n");
-        block[3 + i] = (word)(intptr_t)intern(start, len);
+        block[4 + i] = (word)(intptr_t)intern(start, len);
         if (hit) start = hit + sep_len;
     }
     return block;
@@ -631,7 +661,7 @@ const char *grass_join(const word *parts, const char *sep) {
     size_t sep_len = strlen(sep);
     size_t total = 0;
     for (word i = 0; i < count; i++) {
-        const char *piece = (const char *)(intptr_t)parts[3 + i];
+        const char *piece = (const char *)(intptr_t)parts[4 + i];
         size_t piece_len = strlen(piece);
         size_t add = piece_len + (i + 1 < count ? sep_len : 0);
         if (add < piece_len || total > JOIN_CAP ||
@@ -642,7 +672,7 @@ const char *grass_join(const word *parts, const char *sep) {
     char *joined = xmalloc(total + 1);
     size_t at = 0;
     for (word i = 0; i < count; i++) {
-        const char *piece = (const char *)(intptr_t)parts[3 + i];
+        const char *piece = (const char *)(intptr_t)parts[4 + i];
         size_t len = strlen(piece);
         memcpy(joined + at, piece, len);
         at += len;
@@ -652,9 +682,7 @@ const char *grass_join(const word *parts, const char *sep) {
         }
     }
     joined[at] = '\0';
-    const char *result = intern(joined, total);
-    free(joined);
-    return result;
+    return intern_adopt(joined, total);
 }
 
 static int cmp_names(const void *a, const void *b) {
@@ -817,9 +845,7 @@ const char *grass_replace(const char *text, const char *from,
     memcpy(out + at, start, tail);
     at += tail;
     out[at] = '\0';
-    const char *result = intern(out, total);
-    free(out);
-    return result;
+    return intern_adopt(out, total);
 }
 
 /* path_join(a, b): join with exactly one '/'. An absolute
@@ -849,9 +875,7 @@ const char *grass_path_join(const char *a, const char *b) {
     memcpy(out, a, len_a);
     out[len_a] = '/';
     memcpy(out + len_a + 1, b, len_b + 1);
-    const char *result = intern(out, len_a + 1 + len_b);
-    free(out);
-    return result;
+    return intern_adopt(out, len_a + 1 + len_b);
 }
 
 /* file_exists(path): true when stat() succeeds (file or

@@ -25,11 +25,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.8.1";
+const VERSION: &str = "3.9.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.8.1, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.9.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -8120,5 +8120,162 @@ fn main() {
         );
         assert!(!diags[0].message.contains("/./"), "{}", diags[0].message);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- CP4 data-structure cost (v3.9.0) ----
+
+    #[test]
+    fn cp4_map_index_order_delete_reinsert() {
+        // Past the 16-entry index threshold: insertion order,
+        // update keeps position, delete-then-reinsert appends,
+        // alias insert/delete visible, and lookups stay correct
+        // after deleting back below the threshold.
+        let (stdout, code) = compile_and_run(
+            "cp4-map-index",
+            "fn main() {\n    m := {}\n    i := 0\n    while i < 100 {\n        m[concat(\"k\", to_string(i))] = i * 2\n        i = i + 1\n    }\n    print(len(m))\n    print(m[\"k0\"])\n    print(m[\"k99\"])\n    print(has(m, \"k50\"))\n    print(has(m, \"nope\"))\n    m[\"k50\"] = 999\n    print(m[\"k50\"])\n    print(len(m))\n    pos := 0\n    at := 0 - 1\n    for k in m {\n        if k == \"k50\" { at = pos }\n        pos = pos + 1\n    }\n    print(at)\n    print(del(m, \"k50\"))\n    print(has(m, \"k50\"))\n    print(del(m, \"k50\"))\n    m[\"k50\"] = 5\n    last := \"\"\n    for k in m { last = k }\n    print(last)\n    print(len(m))\n    alias := m\n    alias[\"new\"] = 7\n    print(m[\"new\"])\n    print(del(alias, \"new\"))\n    print(has(m, \"new\"))\n    i = 0\n    while i < 90 {\n        gone := del(m, concat(\"k\", to_string(i)))\n        i = i + 1\n    }\n    print(len(m))\n    print(m[\"k99\"])\n    print(has(m, \"k50\"))\n    for k in m { print(k) }\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "100\n0\n198\ntrue\nfalse\n999\n100\n50\ntrue\nfalse\nfalse\nk50\n100\n7\ntrue\nfalse\n10\n198\nfalse\nk90\nk91\nk92\nk93\nk94\nk95\nk96\nk97\nk98\nk99\n"
+        );
+    }
+
+    #[test]
+    fn cp4_map_index_growth_boundaries() {
+        // Sizes straddling the index threshold (16), the first
+        // load-factor rebuild (23 entries at capacity 32), and
+        // the next (45 at capacity 64): every key resolves,
+        // missing keys miss, duplicate literal keys update in
+        // place past the threshold.
+        let mut src = String::from("fn check(n) {\n    m := {}\n    i := 0\n    while i < n {\n        m[concat(\"k\", to_string(i))] = i\n        i = i + 1\n    }\n    total := 0\n    i = 0\n    while i < n {\n        total = total + m[concat(\"k\", to_string(i))]\n        i = i + 1\n    }\n    print(len(m))\n    print(total)\n    print(has(m, \"missing\"))\n    return total\n}\nfn main() {\n    t := 0\n");
+        for n in [0, 1, 15, 16, 17, 22, 23, 24, 44, 45, 46, 100, 1000] {
+            src.push_str(&format!("    t = check({n})\n"));
+        }
+        src.push_str(
+            "    lit := {\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4, \"e\": 5, \"f\": 6, \"g\": 7, \"h\": 8, \"i\": 9, \"j\": 10, \"k\": 11, \"l\": 12, \"m\": 13, \"n\": 14, \"o\": 15, \"p\": 16, \"q\": 17, \"r\": 18, \"a\": 99}\n    print(len(lit))\n    print(lit[\"a\"])\n    first := \"\"\n    for k in lit {\n        if first == \"\" { first = k }\n    }\n    print(first)\n}\n",
+        );
+        let (stdout, code) = compile_and_run("cp4-map-boundaries", &src);
+        assert_eq!(code, 0);
+        let mut expected = String::new();
+        for n in [0i64, 1, 15, 16, 17, 22, 23, 24, 44, 45, 46, 100, 1000] {
+            expected.push_str(&format!("{n}\n{}\nfalse\n", n * (n - 1) / 2));
+        }
+        expected.push_str("18\n99\na\n");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn cp4_map_index_counted_values() {
+        // Counted (array) values past the threshold: update and
+        // delete release the old value exactly once, an element
+        // borrower stays valid, alias writes are visible.
+        let (stdout, code) = compile_and_run(
+            "cp4-map-counted",
+            "fn main() {\n    m := {}\n    i := 0\n    while i < 50 {\n        m[concat(\"k\", to_string(i))] = [i]\n        i = i + 1\n    }\n    row := m[\"k7\"]\n    m[\"k7\"] = [700]\n    print(row)\n    print(m[\"k7\"])\n    print(del(m, \"k8\"))\n    print(has(m, \"k8\"))\n    alias := m\n    row2 := alias[\"k9\"]\n    row2[0] = 900\n    print(m[\"k9\"])\n    total := 0\n    for k in m { total = total + m[k][0] }\n    print(total)\n    print(len(m))\n}\n",
+        );
+        assert_eq!(code, 0);
+        // sum 0..49 = 1225; k7: 7 -> 700 (+693), k8 removed (-8),
+        // k9: 9 -> 900 (+891): 1225 + 693 - 8 + 891 = 2801.
+        assert_eq!(stdout, "[7]\n[700]\ntrue\nfalse\n[900]\n2801\n49\n");
+    }
+
+    #[test]
+    fn cp4_push_reuse_alias_safety() {
+        // In-place append must be invisible to every other
+        // observer: an alias, a container holding the array, an
+        // element borrower, and the pushed value itself.
+        let (stdout, code) = compile_and_run(
+            "cp4-push-alias",
+            "fn fresh() => [1, 2]\nfn main() {\n    a := []\n    i := 0\n    while i < 1000 {\n        a = push(a, i)\n        i = i + 1\n    }\n    print(len(a))\n    print(a[999])\n    b := a\n    a = push(a, 1000)\n    print(len(a))\n    print(len(b))\n    c := push(b, 555)\n    print(len(b))\n    print(len(c))\n    print(c[1000])\n    holder := [a]\n    a = push(a, 2000)\n    print(len(holder[0]))\n    print(len(a))\n    rows := []\n    i = 0\n    while i < 100 {\n        rows = push(rows, [i, i + 1])\n        i = i + 1\n    }\n    r0 := rows[0]\n    rows = push(rows, [1000])\n    print(r0)\n    print(len(rows))\n    print(rows[99])\n    x := [1, 2]\n    x = push(x, x[0])\n    print(x)\n    y := push(fresh(), 3)\n    y[0] = 9\n    print(y)\n    print(fresh())\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1000\n999\n1001\n1000\n1000\n1001\n555\n1001\n1002\n[0, 1]\n101\n[99, 100]\n[1, 2, 1]\n[9, 2, 3]\n[1, 2]\n"
+        );
+    }
+
+    #[test]
+    fn cp4_push_capacity_boundaries() {
+        // Lengths around every early capacity doubling stay
+        // exact, interleaved with alias copies.
+        let (stdout, code) = compile_and_run(
+            "cp4-push-boundaries",
+            "fn main() {\n    a := []\n    i := 0\n    while i < 40 {\n        a = push(a, i)\n        if len(a) == 1 || len(a) == 4 || len(a) == 5 || len(a) == 8 || len(a) == 9 || len(a) == 16 || len(a) == 17 || len(a) == 32 || len(a) == 33 {\n            snap := a\n            a = push(a, 1000 + i)\n            print(len(snap))\n            print(len(a))\n            print(a[len(a) - 1])\n        }\n        i = i + 1\n    }\n    total := 0\n    for v in a { total = total + v }\n    print(len(a))\n    print(total)\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1\n2\n1000\n4\n5\n1002\n8\n9\n1005\n16\n17\n1012\n32\n33\n1027\n45\n5826\n"
+        );
+    }
+
+    #[test]
+    fn cp4_concat_adopt_semantics() {
+        // intern_adopt paths (concat/join/replace/path_join)
+        // return the same strings, including the intern-hit
+        // branch when the result already exists.
+        let (stdout, code) = compile_and_run(
+            "cp4-concat-adopt",
+            "fn main() {\n    s := \"\"\n    i := 0\n    while i < 100 {\n        s = concat(s, \"ab\")\n        i = i + 1\n    }\n    print(len(s))\n    print(s == concat(s, \"\"))\n    print(concat(\"foo\", \"bar\"))\n    print(concat(\"foo\", \"bar\") == \"foobar\")\n    print(join(split(\"a,b,c\", \",\"), \"-\"))\n    print(join([\"x\", \"y\"], \"\"))\n    print(replace(\"aaa\", \"a\", \"bb\"))\n    print(replace(\"aaa\", \"a\", \"bb\") == \"bbbbbb\")\n    print(path_join(\"/tmp/\", \"x\"))\n    print(path_join(\"/tmp\", \"x\") == \"/tmp/x\")\n}\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "200\ntrue\nfoobar\ntrue\na-b-c\nxy\nbbbbbb\ntrue\n/tmp/x\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn cp4_map_lookup_perf_gate() {
+        // Fail-at-base gate: 100k lookups in a 4000-entry map.
+        // The linear scan measured ~29 us/lookup at this size
+        // (BUILD-REPORT section 66 bench: 73 us at n=10000),
+        // ~2.9 s total; the hash index runs in tens of ms.
+        // The 1 s bound sits far above the indexed time and
+        // far below the scan time, so load noise cannot flip it.
+        let keys: Vec<String> = (0..4000).map(|i| format!("\"k{i}\"")).collect();
+        let src = format!(
+            "fn main() {{\n    keys := [{}]\n    m := {{}}\n    i := 0\n    while i < 4000 {{\n        m[keys[i]] = i\n        i = i + 1\n    }}\n    total := 0\n    r := 0\n    while r < 25 {{\n        i = 0\n        while i < 4000 {{\n            total = total + m[keys[i]]\n            i = i + 1\n        }}\n        r = r + 1\n    }}\n    print(total)\n}}\n",
+            keys.join(", ")
+        );
+        let dir = test_dir("cp4-map-perf");
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let start = std::time::Instant::now();
+        let (stdout, code) = run_binary(&out);
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "199950000\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "map lookup perf gate: {elapsed:?} for 100k lookups in a 4000-entry map"
+        );
+    }
+
+    #[test]
+    fn cp4_push_perf_gate() {
+        // Fail-at-base gate: building a 20000-element array by
+        // repeated self-assignment push, 20 times. Exact-size
+        // copying measured ~49 ms per 10000-build (section 66),
+        // ~3.9 s at this size; capacity reuse runs in tens of
+        // ms. Same 1 s bound logic as the map gate.
+        let src = "fn main() {\n    total := 0\n    r := 0\n    while r < 20 {\n        a := []\n        i := 0\n        while i < 20000 {\n            a = push(a, i)\n            i = i + 1\n        }\n        total = total + len(a) + a[19999]\n        r = r + 1\n    }\n    print(total)\n}\n";
+        let dir = test_dir("cp4-push-perf");
+        let input = write_source(&dir, "prog.grass", src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let start = std::time::Instant::now();
+        let (stdout, code) = run_binary(&out);
+        let elapsed = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "799980\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "push perf gate: {elapsed:?} for 20 builds of 20000 by push"
+        );
     }
 }

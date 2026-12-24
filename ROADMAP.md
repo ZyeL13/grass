@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.8.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.9.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -477,7 +477,23 @@ bersih, bukan hang/OOM), C lint `-Werror`, cycle chain
 canonical. HP v3.8.1 belum terverifikasi (expect banner
 v3.8.1, Rust 274, Go 26, harness 585/585 rss). Detail: §65.
 
-**Yang belum:** verifikasi HP v3.8.1 (v3.8.0 juga belum,
+**v3.9.0 — CP4 biaya struktur data:** map >=16 entry dapat
+hash index seeded (desain JSON runtime: seed per-proses dari
+`/dev/urandom`, open addressing, load <=0.7; lookup/insert/
+update/has rata-rata O(1), `del` tetap O(n) shift+rebuild,
+urutan insertion tidak berubah); array dapat capacity word,
+copy `push` alokasi 2x dan append in-place hanya kalau
+refcount membuktikan tidak ada alias/pengamat lain
+(`a = push(a, v)` amortized O(1), base ter-alias tetap copy
+O(n)); concat/join/replace/path_join intern-adopt (satu copy
+penuh hilang, loop concat tetap O(n^2) dinyatakan). Tanpa
+perubahan sintaks/semantik. Diukur sebelum/sesudah lawan
+metode baseline §59: lookup map n=10000 73,5 us -> 89 ns/op,
+push n=10000 4,88 us -> 39 ns/op (§66). HP v3.9.0 belum
+terverifikasi (expect banner v3.9.0, Rust 282, Go 26,
+harness 589/589 rss). Detail: §66.
+
+**Yang belum:** verifikasi HP v3.9.0 (v3.8.x juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
@@ -637,7 +653,8 @@ konstruktor JSON ✅ v3.7.0 (fungsional shallow-copy,
 ownership diputuskan di §62);
 CP3 modules/import lokal Termux ✅ v3.8.0
 (`import "lib.grass"`, §64); CP4 biaya struktur
-data (hash map, capacity push, diukur lawan §59);
+data ✅ v3.9.0 (hash index map, capacity push,
+diukur lawan §59, §66);
 CP5 keputusan angka (float atau fixed-point, termasuk
 cerita angka JSON); CP6 testing/debugging (assertions,
 diagnostic runtime ber-lokasi); CP7 tooling (formatter,

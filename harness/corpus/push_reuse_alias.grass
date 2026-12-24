@@ -1,0 +1,39 @@
+# CP4: capacity-carrying push. Self-assignment growth must
+# never be visible through an alias, a container, or an
+# element borrower; the functional copy semantics hold.
+fn main() {
+  a := []
+  i := 0
+  while i < 100 {
+    a = push(a, i)
+    i = i + 1
+  }
+  print(len(a))
+  print(a[0])
+  print(a[99])
+  b := a
+  a = push(a, 100)
+  print(len(a))
+  print(len(b))
+  print(b[99])
+  c := push(b, 555)
+  print(len(b))
+  print(len(c))
+  print(c[100])
+  rows := []
+  i = 0
+  while i < 50 {
+    rows = push(rows, [i, i + 1])
+    i = i + 1
+  }
+  print(len(rows))
+  print(rows[49])
+  first := rows[0]
+  rows = push(rows, [1000])
+  print(first)
+  print(len(rows))
+  holder := [a]
+  a = push(a, 200)
+  print(len(holder[0]))
+  print(len(a))
+}
