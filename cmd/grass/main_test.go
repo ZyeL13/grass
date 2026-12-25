@@ -478,7 +478,7 @@ func TestDanglingPolicySymlinkErrors(t *testing.T) {
 	bin := buildGrass(t, dir)
 	src := writeFile(t, dir, "hello.grass", helloSource)
 	if err := os.Symlink(filepath.Join(dir, "nope"), filepath.Join(dir, "grass.policy")); err != nil {
-		t.Skipf("symlink: %v", err)
+		t.Fatalf("symlink: %v", err)
 	}
 	code, _, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "check", src)
 	if code == 0 {
@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.12.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.12.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.13.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.13.0", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.12.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.13.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.12.0" ||
-			lines[1] != "grassc 3.12.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.13.0" ||
+			lines[1] != "grassc 3.13.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -686,7 +686,7 @@ func TestFmtNonRegularIsCleanError(t *testing.T) {
 	bin := buildGrass(t, dir)
 	link := filepath.Join(dir, "zero.grass")
 	if err := os.Symlink("/dev/zero", link); err != nil {
-		t.Skipf("symlink: %v", err)
+		t.Fatalf("symlink: %v", err)
 	}
 	code, _, stderr := runGrass(t, bin, nil, "fmt", "--check", link)
 	if code == 0 || !strings.Contains(stderr, "not a regular file") {
@@ -730,7 +730,7 @@ func TestCmdTestSymlinkFollowedBrokenLoud(t *testing.T) {
 	grassc := findGrasscForTest(t)
 	real := writeFile(t, dir, "real.grass", "fn main() { print(assert(2 == 2, \"two\")) }\n")
 	if err := os.Symlink(real, filepath.Join(dir, "linked_test.grass")); err != nil {
-		t.Skipf("symlink: %v", err)
+		t.Fatalf("symlink: %v", err)
 	}
 	code, stdout, _ := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
 	if code != 0 || !strings.Contains(stdout, "PASS ") ||
@@ -739,7 +739,7 @@ func TestCmdTestSymlinkFollowedBrokenLoud(t *testing.T) {
 		t.Fatalf("symlink code=%d stdout:\n%s", code, stdout)
 	}
 	if err := os.Symlink(filepath.Join(dir, "gone.grass"), filepath.Join(dir, "broken_test.grass")); err != nil {
-		t.Skipf("symlink: %v", err)
+		t.Fatalf("symlink: %v", err)
 	}
 	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
 	if code != 1 || !strings.Contains(stderr, "SKIP ") ||
@@ -797,9 +797,9 @@ func TestFmtMultiTargetDirStdin(t *testing.T) {
 }
 
 // TestEditorHighlightingCoversLexerKeywords — CP7
-// (v3.12): every keyword in compiler/src/lexer.rs must
-// appear in both editor files, so highlighting cannot
-// drift behind the language silently.
+// (v3.12; bidirectional v3.13): editor keyword lists
+// must equal the lexer keyword set exactly, so
+// highlighting can drift neither behind nor ahead.
 func TestEditorHighlightingCoversLexerKeywords(t *testing.T) {
 	lexer, err := os.ReadFile("../../compiler/src/lexer.rs")
 	if err != nil {
@@ -810,19 +810,242 @@ func TestEditorHighlightingCoversLexerKeywords(t *testing.T) {
 	if len(matches) < 70 {
 		t.Fatalf("only %d lexer keywords found; regex stale?", len(matches))
 	}
-	for _, path := range []string{
-		"../../editors/vim/syntax/grass.vim",
-		"../../editors/nano/grass.nanorc",
-	} {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		for _, m := range matches {
-			word := regexp.MustCompile(`\b` + m[1] + `\b`)
-			if !word.Match(data) {
-				t.Errorf("%s missing lexer keyword %q", path, m[1])
+	lexerWords := map[string]bool{}
+	for _, m := range matches {
+		lexerWords[m[1]] = true
+	}
+	// Bidirectional (v3.13 LOW fix): the gate used to
+	// check only lexer -> editor, so a stale editor
+	// keyword for a removed builtin passed forever.
+	// Editor keyword lists are parsed out and must
+	// equal the lexer set exactly, both ways.
+	vimData, err := os.ReadFile("../../editors/vim/syntax/grass.vim")
+	if err != nil {
+		t.Fatalf("read vim syntax: %v", err)
+	}
+	vimWords := map[string]bool{}
+	for _, line := range strings.Split(string(vimData), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == "syntax" && fields[1] == "keyword" {
+			for _, w := range fields[3:] {
+				vimWords[w] = true
 			}
 		}
+	}
+	nanoData, err := os.ReadFile("../../editors/nano/grass.nanorc")
+	if err != nil {
+		t.Fatalf("read nano syntax: %v", err)
+	}
+	nanoWords := map[string]bool{}
+	group := regexp.MustCompile(`\\b\(([a-z_|]+)\)\\b`)
+	for _, m := range group.FindAllStringSubmatch(string(nanoData), -1) {
+		for _, w := range strings.Split(m[1], "|") {
+			nanoWords[w] = true
+		}
+	}
+	for path, words := range map[string]map[string]bool{
+		"editors/vim/syntax/grass.vim": vimWords,
+		"editors/nano/grass.nanorc":    nanoWords,
+	} {
+		if len(words) == 0 {
+			t.Fatalf("%s: no editor keywords parsed; parser stale?", path)
+		}
+		for w := range lexerWords {
+			if !words[w] {
+				t.Errorf("%s missing lexer keyword %q", path, w)
+			}
+		}
+		for w := range words {
+			if !lexerWords[w] {
+				t.Errorf("%s has stale keyword %q (not in lexer.rs)", path, w)
+			}
+		}
+	}
+}
+
+// TestFmtAtomicWriteFailureStopsBatch — CP7 MEDIUM fix
+// (v3.13): under RLIMIT_FSIZE the write fails; the
+// original must stay byte-identical (the old in-place
+// write truncated it to the limit), no temp litter may
+// remain, and the batch stops instead of marching on
+// to destroy the next file.
+func TestFmtAtomicWriteFailureStopsBatch(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	var b strings.Builder
+	b.WriteString("fn main() {\n")
+	for i := 0; i < 400; i++ {
+		b.WriteString("print(1)\n")
+	}
+	b.WriteString("}\n")
+	big := writeFile(t, dir, "big.grass", b.String())
+	small := writeFile(t, dir, "small.grass", "fn main() {\nprint(1)\n}\n")
+	cmd := exec.Command("sh", "-c", `trap "" XFSZ; ulimit -f 1; exec "$@"`, "sh", bin, "fmt", big, small)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run fmt under RLIMIT_FSIZE: %v", err)
+		}
+	}
+	if code != 1 || !strings.Contains(stderr.String(), "stopping after the write failure") {
+		t.Fatalf("code=%d stderr:\n%s", code, stderr.String())
+	}
+	got, err := os.ReadFile(big)
+	if err != nil || string(got) != b.String() {
+		t.Fatalf("big.grass not byte-identical after failed write (len %d, want %d)", len(got), b.Len())
+	}
+	got, err = os.ReadFile(small)
+	if err != nil || string(got) != "fn main() {\nprint(1)\n}\n" {
+		t.Fatalf("small.grass was processed after write failure: %q", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "grass-tmp") {
+			t.Fatalf("temp litter left behind: %s", e.Name())
+		}
+	}
+	// Mode is preserved across the atomic replace.
+	locked := writeFile(t, dir, "mode.grass", "fn main() {\nprint(1)\n}\n")
+	if err := os.Chmod(locked, 0o640); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	code, _, stderr2 := runGrass(t, bin, nil, "fmt", locked)
+	info, statErr := os.Stat(locked)
+	if code != 0 || statErr != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("mode code=%d perm=%v err=%v stderr:\n%s", code, info.Mode().Perm(), statErr, stderr2)
+	}
+}
+
+// TestFmtExpansionSymlinkDedup — CP7 LOW fixes (v3.13):
+// a bad target no longer aborts the batch, dedup is by
+// canonical path, a symlinked directory is refused for
+// rewrite like a symlinked leaf, and --check advice
+// names the real file.
+func TestFmtExpansionSymlinkDedup(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	good := writeFile(t, dir, "good.grass", "fn main() {\nprint(1)\n}\n")
+	code, _, stderr := runGrass(t, bin, nil, "fmt", filepath.Join(dir, "missing.grass"), good)
+	got, _ := os.ReadFile(good)
+	if code != 1 || string(got) != "fn main() {\n    print(1)\n}\n" || !strings.Contains(stderr, "missing.grass") {
+		t.Fatalf("expansion-continue code=%d good=%q stderr:\n%s", code, got, stderr)
+	}
+	real := writeFile(t, dir, "real.grass", "fn main() {\nprint(2)\n}\n")
+	link := filepath.Join(dir, "link.grass")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Canonical dedup: link + real is one file, and the
+	// real spelling wins, so the rewrite succeeds once.
+	code, _, stderr = runGrass(t, bin, nil, "fmt", link, real)
+	got, _ = os.ReadFile(real)
+	if code != 0 || string(got) != "fn main() {\n    print(2)\n}\n" {
+		t.Fatalf("dedup code=%d real=%q stderr:\n%s", code, got, stderr)
+	}
+	// --check advice names the real file, not the link.
+	writeFile(t, dir, "real.grass", "fn main() {\nprint(2)\n}\n")
+	code, _, stderr = runGrass(t, bin, nil, "fmt", "--check", link)
+	if code != 1 || !strings.Contains(stderr, "run: grass fmt "+real) {
+		t.Fatalf("check advice code=%d stderr:\n%s", code, stderr)
+	}
+	// Symlinked directory: rewrite refused, check reads.
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	inner := writeFile(t, sub, "inner.grass", "fn main() {\nprint(3)\n}\n")
+	dirLink := filepath.Join(dir, "sublink")
+	if err := os.Symlink(sub, dirLink); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", dirLink)
+	got, _ = os.ReadFile(inner)
+	if code != 1 || string(got) != "fn main() {\nprint(3)\n}\n" || !strings.Contains(stderr, "symlinked directory") {
+		t.Fatalf("symlink dir code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", "--check", dirLink)
+	if code != 1 || !strings.Contains(stderr, "is not formatted") {
+		t.Fatalf("symlink dir check code=%d stderr:\n%s", code, stderr)
+	}
+}
+
+// TestLockVerifyDrift — CP8 (v3.13): grass lock pins
+// entry + transitive imports by sha256 in grass.lock;
+// grass verify is read-only and reports changed /
+// added / removed drift with exit 1.
+func TestLockVerifyDrift(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	grassc := findGrasscForTest(t)
+	env := []string{"GRASS_GRASSC=" + grassc}
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeFile(t, filepath.Join(dir, "lib"), "math.grass", "fn double(x) => x * 2\n")
+	main := writeFile(t, dir, "main.grass",
+		"import \"lib/math.grass\"\nfn main() { print(double(21)) }\n")
+	// Verify before lock: loud, names the fix.
+	code, _, stderr := runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "grass lock") {
+		t.Fatalf("verify-no-lock code=%d stderr:\n%s", code, stderr)
+	}
+	code, stdout, stderr := runGrass(t, bin, env, "lock", main)
+	if code != 0 || !strings.Contains(stdout, "2 files pinned") {
+		t.Fatalf("lock code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
+	}
+	lockRaw, err := os.ReadFile(filepath.Join(dir, "grass.lock"))
+	if err != nil || !strings.Contains(string(lockRaw), `"path": "lib/math.grass"`) ||
+		!strings.Contains(string(lockRaw), `"entry": "main.grass"`) {
+		t.Fatalf("lockfile err=%v:\n%s", err, lockRaw)
+	}
+	code, stdout, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 0 || !strings.Contains(stdout, "matches grass.lock (2 files)") {
+		t.Fatalf("verify code=%d stdout=%q stderr:\n%s", code, stdout, stderr)
+	}
+	// Changed import drifts; verify writes nothing.
+	writeFile(t, filepath.Join(dir, "lib"), "math.grass", "fn double(x) => x * 3\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	after, _ := os.ReadFile(filepath.Join(dir, "grass.lock"))
+	if code != 1 || !strings.Contains(stderr, "changed lib/math.grass") ||
+		string(after) != string(lockRaw) {
+		t.Fatalf("changed code=%d stderr:\n%s", code, stderr)
+	}
+	// Added import drifts as added (and entry changed).
+	writeFile(t, filepath.Join(dir, "lib"), "extra.grass", "fn triple(x) => x * 3\n")
+	writeFile(t, dir, "main.grass",
+		"import \"lib/math.grass\"\nimport \"lib/extra.grass\"\nfn main() { print(double(21) + triple(1)) }\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "added   lib/extra.grass") {
+		t.Fatalf("added code=%d stderr:\n%s", code, stderr)
+	}
+	// Re-lock, then drop the import: removed drift.
+	code, _, stderr = runGrass(t, bin, env, "lock", main)
+	if code != 0 {
+		t.Fatalf("re-lock code=%d stderr:\n%s", code, stderr)
+	}
+	writeFile(t, dir, "main.grass", "fn main() { print(42) }\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "removed lib/math.grass") ||
+		!strings.Contains(stderr, "removed lib/extra.grass") {
+		t.Fatalf("removed code=%d stderr:\n%s", code, stderr)
+	}
+	// Malformed lockfile is a clean error, not a pass.
+	writeFile(t, dir, "grass.lock", "{nope\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "not a valid lockfile") {
+		t.Fatalf("malformed code=%d stderr:\n%s", code, stderr)
+	}
+	code, _, _ = runGrass(t, bin, env, "lock")
+	if code != 2 {
+		t.Fatalf("lock usage code=%d, want 2", code)
 	}
 }

@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.12.0"
+const version = "3.13.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -70,6 +72,10 @@ func usageFor(t theme) string {
       (dir: non-recursive; '-' = stdin)
   grass test [file-or-dir]
       run *_test.grass (default: .)
+  grass lock <file.grass>
+      pin entry + imports in grass.lock
+  grass verify <file.grass>
+      read-only check against grass.lock
   grass version
       versions and environment
 
@@ -360,40 +366,131 @@ func braceDelta(line string) (opens, closes int) {
 	return opens, closes
 }
 
-// expandGrassTargets (v3.12, CP7) expands fmt targets:
-// files pass through, directories contribute their
-// non-recursive *.grass entries sorted. A symlinked
-// *.grass entry is collected (fmt --check reads through
-// it; a rewrite refuses it per file, as before); a
-// broken/non-regular *.grass entry is a loud error,
-// never a silent skip. Duplicates (same absolute path)
-// collapse to the first spelling. Cap 256 files total,
-// like grass test.
-func expandGrassTargets(targets []string) ([]string, error) {
+// writeFileAtomic (v3.13, CP7 MEDIUM fix) replaces path
+// with data via a temp file in the same directory:
+// write, fsync, chmod to mode, rename, fsync the
+// directory. A failed write (disk full, RLIMIT_FSIZE)
+// leaves the original byte-identical and no temp litter;
+// the in-place os.WriteFile it replaces truncated the
+// file first, so one failure destroyed the source, and
+// a multi-file batch destroyed each file in turn.
+// Rename swaps the inode: hard links to the old file
+// keep the old content, and ownership/xattrs are the
+// temp file's, not preserved. Mode (including
+// setuid/setgid/sticky) is preserved. If before is
+// non-nil and the file changed since it was read
+// (size/mtime), the write is refused instead of
+// clobbering the newer content.
+func writeFileAtomic(path string, data []byte, mode os.FileMode, before os.FileInfo) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".grass-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if before != nil {
+		now, err := os.Stat(path)
+		if err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+		if now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
+			os.Remove(tmpName)
+			return fmt.Errorf("%s changed while it was being processed; refusing to overwrite the newer content", path)
+		}
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	// The rename landed; a directory fsync failure only
+	// weakens crash durability, so name that exactly
+	// instead of claiming the write failed.
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("%s was replaced, but its directory could not be opened to fsync: %v", path, err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("%s was replaced, but fsyncing its directory failed: %v", path, err)
+	}
+	return nil
+}
+
+// expandGrassTargets (v3.12, CP7; v3.13 LOW fixes)
+// expands fmt targets: files pass through, directories
+// contribute their non-recursive *.grass entries sorted.
+// Expansion failures are per-target errors, collected
+// and returned alongside the files that did expand, so
+// one bad target no longer aborts the whole batch with
+// zero files processed (the v3.12 claim said all
+// targets were processed; expansion contradicted it).
+// Duplicates collapse by canonical path (symlinks
+// resolved), so the same file named three ways formats
+// once; a non-symlink spelling wins over a symlink
+// spelling of the same file. Symlink policy is uniform:
+// a rewrite never follows a symlink, leaf or directory
+// target; --check reads through both. Cap 256 files:
+// beyond it the excess is an error and only the first
+// 256 are processed.
+func expandGrassTargets(targets []string, check bool) ([]string, []error) {
 	var files []string
-	seen := map[string]bool{}
+	var errs []error
+	index := map[string]int{}
 	add := func(path string) {
 		key := path
-		if abs, err := filepath.Abs(path); err == nil {
+		if canon, err := filepath.EvalSymlinks(path); err == nil {
+			key = canon
+		} else if abs, err := filepath.Abs(path); err == nil {
 			key = abs
 		}
-		if !seen[key] {
-			seen[key] = true
-			files = append(files, path)
+		if i, dup := index[key]; dup {
+			// Prefer the spelling that is not a symlink:
+			// it is the one a rewrite will accept.
+			if isSymlink(files[i]) && !isSymlink(path) {
+				files[i] = path
+			}
+			return
 		}
+		index[key] = len(files)
+		files = append(files, path)
 	}
 	for _, target := range targets {
 		info, err := os.Stat(target)
 		if err != nil {
-			return nil, fmt.Errorf("fmt target %q: %v", target, err)
+			errs = append(errs, fmt.Errorf("fmt target %q: %v", target, err))
+			continue
 		}
 		if !info.IsDir() {
 			add(target)
 			continue
 		}
+		if isSymlink(target) && !check {
+			errs = append(errs, fmt.Errorf("%s is a symlinked directory; refusing to rewrite through it (format the real directory)", target))
+			continue
+		}
 		entries, err := os.ReadDir(target)
 		if err != nil {
-			return nil, fmt.Errorf("read dir %q: %v", target, err)
+			errs = append(errs, fmt.Errorf("read dir %q: %v", target, err))
+			continue
 		}
 		var names []string
 		for _, e := range entries {
@@ -403,31 +500,46 @@ func expandGrassTargets(targets []string) ([]string, error) {
 		}
 		sort.Strings(names)
 		if len(names) == 0 {
-			return nil, fmt.Errorf("no .grass files in %q", target)
+			errs = append(errs, fmt.Errorf("no .grass files in %q", target))
+			continue
 		}
 		for _, name := range names {
 			path := filepath.Join(target, name)
 			info, err := os.Stat(path)
 			if err != nil || !info.Mode().IsRegular() {
-				return nil, fmt.Errorf("%s is not a regular file (refusing to format a broken symlink, device, pipe or directory)", path)
+				errs = append(errs, fmt.Errorf("%s is not a regular file (refusing to format a broken symlink, device, pipe or directory)", path))
+				continue
 			}
 			add(path)
 		}
 	}
 	if len(files) > 256 {
-		return nil, fmt.Errorf("too many files (%d, limit 256)", len(files))
+		errs = append(errs, fmt.Errorf("too many files (%d, limit 256); only the first 256 are processed", len(files)))
+		files = files[:256]
 	}
-	return files, nil
+	return files, errs
 }
 
-// cmdFmt (v0.10; CP7 v3.12 multi-target): format one or
-// more files/directories in place, or stdin to stdout
-// with '-' (the editor format-on-save hook; bounded
-// 32 MiB like file reads). --check writes nothing and
-// reports EVERY unformatted file, not just the first.
-// All targets are processed even when some fail; exit 1
-// if any failed, 2 on usage. Unchanged files are not
-// rewritten (mtime stays put, so watchers do not loop).
+func isSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// cmdFmt (v0.10; CP7 v3.12 multi-target; v3.13 atomic):
+// format one or more files/directories in place, or
+// stdin to stdout with '-' (the editor format-on-save
+// hook; bounded 32 MiB like file reads). --check writes
+// nothing and reports EVERY unformatted file, not just
+// the first; its advice names the real file when the
+// checked path is a symlink (the advice used to name
+// the symlink, which a rewrite then refused). Expansion
+// and per-file read/symlink failures do not stop the
+// batch; a WRITE failure stops it immediately, so a
+// full disk cannot march through 256 files — with the
+// atomic writer each file is either fully replaced or
+// byte-identical either way. Exit 1 if anything failed,
+// 2 on usage. Unchanged files are not rewritten (mtime
+// stays put, so watchers do not loop).
 func cmdFmt(args []string) int {
 	check := false
 	var targets []string
@@ -465,15 +577,21 @@ func cmdFmt(args []string) int {
 			return 0
 		}
 	}
-	files, err := expandGrassTargets(targets)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
-		return 2
-	}
+	files, errs := expandGrassTargets(targets, check)
 	failed := false
-	for _, file := range files {
-		if info, err := os.Lstat(file); err == nil && info.Mode()&os.ModeSymlink != 0 && !check {
+	for _, err := range errs {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		failed = true
+	}
+	for i, file := range files {
+		if isSymlink(file) && !check {
 			fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", file)
+			failed = true
+			continue
+		}
+		before, err := os.Stat(file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
 			failed = true
 			continue
 		}
@@ -486,7 +604,11 @@ func cmdFmt(args []string) int {
 		formatted := formatGrass(string(src))
 		if check {
 			if formatted != string(src) {
-				fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", file, file)
+				advice := file
+				if real, err := filepath.EvalSymlinks(file); err == nil {
+					advice = real
+				}
+				fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", file, advice)
 				failed = true
 			}
 			continue
@@ -494,9 +616,20 @@ func cmdFmt(args []string) int {
 		if formatted == string(src) {
 			continue
 		}
-		if err := os.WriteFile(file, []byte(formatted), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		// A read-only file stays read-only: rename would
+		// happily replace it through a writable directory,
+		// which in-place write never could.
+		if before.Mode().Perm()&0o200 == 0 {
+			fmt.Fprintf(os.Stderr, "grass: %s is read-only; refusing to rewrite it\n", file)
 			failed = true
+			continue
+		}
+		if err := writeFileAtomic(file, []byte(formatted), before.Mode(), before); err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			if remaining := len(files) - i - 1; remaining > 0 {
+				fmt.Fprintf(os.Stderr, "grass: stopping after the write failure; %d file(s) not processed\n", remaining)
+			}
+			return 1
 		}
 	}
 	if failed {
@@ -631,6 +764,222 @@ func cmdCheck(args []string) int {
 		return 1
 	}
 	fmt.Printf("%s %s compiles\n", stdoutTheme().pass("OK:"), input)
+	return 0
+}
+
+// ---- CP8 ecosystem (v3.13): local dependency lockfile
+// + read-only verifier. The decision (BUILD-REPORT
+// §70): no registry, no network fetch, no semver
+// resolution, no manifest — imports stay local files
+// (CP3). What an agent workflow needs before running
+// code it did not write is proof the code is the code
+// that was reviewed: `grass lock` pins the entry file
+// plus every transitive import by sha256 in grass.lock
+// next to the entry; `grass verify` recomputes and
+// reports drift, writing nothing, compiling nothing,
+// running nothing. The file list comes from grassc
+// deps — the compiler's own loader — so the lock can
+// never disagree with what would be compiled. Paths
+// are relative to the lock directory, so a checkout
+// can move as a tree. Verify is a point-in-time check,
+// not a guarantee about a later run (TOCTOU stated).
+
+type lockEntry struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type lockFile struct {
+	Version int         `json:"version"`
+	Entry   string      `json:"entry"`
+	Files   []lockEntry `json:"files"`
+}
+
+// depsFiles asks grassc for the canonical entry+imports
+// list. Diagnostics print exactly like compile errors.
+func depsFiles(input string) ([]string, bool) {
+	grassc, err := findGrassc()
+	if err != nil {
+		printDiagnostics([]diagnostic{{File: input, Message: err.Error()}})
+		return nil, false
+	}
+	cmd := exec.Command(grassc, "deps", input)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var doc diagnosticsDoc
+		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
+			printDiagnostics(doc.Diagnostics)
+			return nil, false
+		}
+		msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+		if msg == "" {
+			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
+		}
+		printDiagnostics([]diagnostic{{File: input, Message: msg}})
+		return nil, false
+	}
+	var doc struct {
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil || len(doc.Files) == 0 {
+		fmt.Fprintf(os.Stderr, "grass: grassc deps returned no file list\n")
+		return nil, false
+	}
+	return doc.Files, true
+}
+
+// currentLock hashes the entry plus transitive imports
+// into lockfile shape. lockDir is the canonical entry
+// directory; recorded paths are relative to it.
+func currentLock(input string) (*lockFile, string, bool) {
+	files, ok := depsFiles(input)
+	if !ok {
+		return nil, "", false
+	}
+	absInput, err := filepath.Abs(input)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return nil, "", false
+	}
+	entryCanon, err := filepath.EvalSymlinks(absInput)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return nil, "", false
+	}
+	lockDir := filepath.Dir(entryCanon)
+	rel := func(p string) string {
+		if r, err := filepath.Rel(lockDir, p); err == nil {
+			return r
+		}
+		return p
+	}
+	lock := &lockFile{Version: 1, Entry: rel(entryCanon)}
+	for _, f := range files {
+		data, err := readBoundedRegular(f, 32*1024*1024)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			return nil, "", false
+		}
+		sum := sha256.Sum256(data)
+		lock.Files = append(lock.Files, lockEntry{
+			Path:   rel(f),
+			SHA256: hex.EncodeToString(sum[:]),
+			Bytes:  int64(len(data)),
+		})
+	}
+	sort.Slice(lock.Files, func(i, j int) bool { return lock.Files[i].Path < lock.Files[j].Path })
+	return lock, lockDir, true
+}
+
+func cmdLock(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: grass lock <file.grass>\n")
+		return 2
+	}
+	lock, lockDir, ok := currentLock(args[0])
+	if !ok {
+		return 1
+	}
+	lockPath := filepath.Join(lockDir, "grass.lock")
+	if isSymlink(lockPath) {
+		fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (lock the real directory)\n", lockPath)
+		return 1
+	}
+	mode := os.FileMode(0o644)
+	var before os.FileInfo
+	if info, err := os.Stat(lockPath); err == nil {
+		mode = info.Mode()
+		before = info
+	}
+	data, err := json.MarshalIndent(lock, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return 1
+	}
+	data = append(data, '\n')
+	if err := writeFileAtomic(lockPath, data, mode, before); err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		return 1
+	}
+	fmt.Printf("%s %s (%d files pinned)\n", stdoutTheme().pass("Locked"), lockPath, len(lock.Files))
+	return 0
+}
+
+func cmdVerify(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: grass verify <file.grass>\n")
+		return 2
+	}
+	current, lockDir, ok := currentLock(args[0])
+	if !ok {
+		return 1
+	}
+	lockPath := filepath.Join(lockDir, "grass.lock")
+	raw, err := readBoundedRegular(lockPath, 1024*1024)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %v (run: grass lock %s)\n", err, args[0])
+		return 1
+	}
+	var pinned lockFile
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pinned); err != nil {
+		fmt.Fprintf(os.Stderr, "grass: %s is not a valid lockfile: %v\n", lockPath, err)
+		return 1
+	}
+	if pinned.Version != 1 {
+		fmt.Fprintf(os.Stderr, "grass: %s has lockfile version %d, this grass understands version 1\n", lockPath, pinned.Version)
+		return 1
+	}
+	if pinned.Entry != current.Entry {
+		fmt.Fprintf(os.Stderr, "grass: %s pins entry %q, not %q (run: grass lock %s)\n", lockPath, pinned.Entry, current.Entry, args[0])
+		return 1
+	}
+	want := map[string]lockEntry{}
+	for _, f := range pinned.Files {
+		if _, dup := want[f.Path]; dup {
+			fmt.Fprintf(os.Stderr, "grass: %s lists %q twice\n", lockPath, f.Path)
+			return 1
+		}
+		if len(f.SHA256) != 64 {
+			fmt.Fprintf(os.Stderr, "grass: %s has a malformed sha256 for %q\n", lockPath, f.Path)
+			return 1
+		}
+		if _, err := hex.DecodeString(f.SHA256); err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %s has a malformed sha256 for %q\n", lockPath, f.Path)
+			return 1
+		}
+		want[f.Path] = f
+	}
+	var drift []string
+	seen := map[string]bool{}
+	for _, f := range current.Files {
+		seen[f.Path] = true
+		w, pinnedFile := want[f.Path]
+		switch {
+		case !pinnedFile:
+			drift = append(drift, fmt.Sprintf("added   %s (not in grass.lock)", f.Path))
+		case w.SHA256 != f.SHA256 || w.Bytes != f.Bytes:
+			drift = append(drift, fmt.Sprintf("changed %s", f.Path))
+		}
+	}
+	for path := range want {
+		if !seen[path] {
+			drift = append(drift, fmt.Sprintf("removed %s (in grass.lock, no longer imported)", path))
+		}
+	}
+	if len(drift) > 0 {
+		sort.Strings(drift)
+		for _, d := range drift {
+			fmt.Fprintf(os.Stderr, "grass: %s\n", d)
+		}
+		fmt.Fprintf(os.Stderr, "grass: %s does not match grass.lock; review the change, then re-run: grass lock %s\n", args[0], args[0])
+		return 1
+	}
+	fmt.Printf("%s %s matches grass.lock (%d files)\n", stdoutTheme().pass("OK:"), args[0], len(current.Files))
 	return 0
 }
 
@@ -808,6 +1157,10 @@ func run(args []string) int {
 		return cmdFmt(args[1:])
 	case "test":
 		return cmdTest(args[1:])
+	case "lock":
+		return cmdLock(args[1:])
+	case "verify":
+		return cmdVerify(args[1:])
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":

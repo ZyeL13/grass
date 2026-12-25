@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   grassc compile <input.grass> -o <output> [--diagnostics-json]
+//!   grassc deps <input.grass>  (JSON list of merged files, CP8)
 //!   grassc --version
 //!   grassc --help
 //!
@@ -25,14 +26,15 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.12.0";
+const VERSION: &str = "3.13.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.12.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.13.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
+         \x20 grassc deps <input.grass>  (JSON list of merged files)\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
@@ -278,6 +280,11 @@ struct Loader {
     fn_origin: std::collections::HashMap<String, String>,
     file_count: usize,
     total_bytes: u64,
+    /// Canonical paths of every file merged, entry first
+    /// (v3.13, CP8): the dependency list `grassc deps`
+    /// reports for the lockfile. Same set as `visited`,
+    /// in load order.
+    files: Vec<PathBuf>,
 }
 
 impl Loader {
@@ -403,6 +410,7 @@ impl Loader {
                 continue;
             }
             self.visited.insert(canonical.clone());
+            self.files.push(canonical.clone());
             let source = self.read_source(&resolved, &display)?;
             let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
             let module = ast::parse_module(&display, &tokens).map_err(|d| vec![d])?;
@@ -425,6 +433,18 @@ impl Loader {
 /// the importing file; absolute local paths are allowed;
 /// there is no network, package registry or search path.
 fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnostic>> {
+    load_program_with_files(input, display).map(|(program, _)| program)
+}
+
+/// load_program plus the canonical path of every file
+/// merged (entry first, diamond imports once) — the
+/// exact dependency set of the program, from the same
+/// loader the compiler uses, so `grass lock`/`verify`
+/// can never disagree with what would be compiled.
+fn load_program_with_files(
+    input: &Path,
+    display: &str,
+) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut loader = Loader {
         visited: std::collections::HashSet::new(),
         stack: Vec::new(),
@@ -432,9 +452,11 @@ fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnos
         fn_origin: std::collections::HashMap::new(),
         file_count: 0,
         total_bytes: 0,
+        files: Vec::new(),
     };
     if let Ok(canonical) = std::fs::canonicalize(input) {
         loader.visited.insert(canonical.clone());
+        loader.files.push(canonical.clone());
         loader.stack.push((canonical, display.to_string()));
     }
     let source = loader.read_source(input, display)?;
@@ -451,7 +473,7 @@ fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnos
     let entry_functions = std::mem::take(&mut program.functions);
     loader.add_functions(entry_functions, display)?;
     program.functions = loader.functions;
-    Ok(program)
+    Ok((program, loader.files))
 }
 
 fn compile_file_inner(
@@ -554,6 +576,11 @@ enum Action {
         mode: rc::Mode,
         policy_path: Option<PathBuf>,
     },
+    /// List the entry file plus transitive imports as
+    /// JSON (v3.13, CP8): read-only, compiles nothing,
+    /// writes nothing. The Go CLI hashes these files
+    /// for `grass lock` / `grass verify`.
+    Deps { input: PathBuf },
 }
 
 /// Parse the command line (excluding argv[0]). The error string is
@@ -628,6 +655,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                 policy_path = Some(PathBuf::from(&args[i]));
             }
             "compile" if command.is_none() => command = Some("compile".to_string()),
+            "deps" if command.is_none() => command = Some("deps".to_string()),
             "-o" => {
                 i += 1;
                 if i >= args.len() {
@@ -642,7 +670,10 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                     usage()
                 ));
             }
-            other if command.as_deref() == Some("compile") && input.is_none() => {
+            other
+                if matches!(command.as_deref(), Some("compile") | Some("deps"))
+                    && input.is_none() =>
+            {
                 input = Some(PathBuf::from(other));
             }
             other => {
@@ -656,18 +687,28 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         i += 1;
     }
 
-    if command.as_deref() != Some("compile") {
+    if !matches!(command.as_deref(), Some("compile") | Some("deps")) {
         return Err(usage());
     }
     let input = match input {
         Some(p) => p,
         None => {
             return Err(format!(
-                "grassc: error: 'compile' needs an input file\n{}\n",
+                "grassc: error: '{}' needs an input file\n{}\n",
+                command.as_deref().unwrap_or("compile"),
                 usage()
             ));
         }
     };
+    if command.as_deref() == Some("deps") {
+        if output.is_some() || as_json || policy_path.is_some() {
+            return Err(format!(
+                "grassc: error: 'deps' takes only an input file\n{}\n",
+                usage()
+            ));
+        }
+        return Ok(Action::Deps { input });
+    }
     let output = match output {
         Some(p) => p,
         None => {
@@ -735,6 +776,30 @@ fn main() -> ExitCode {
                 }
                 Err(diags) => {
                     emit(&diags, as_json);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Ok(Action::Deps { input }) => {
+            let display = input.display().to_string();
+            match load_program_with_files(&input, &display) {
+                Ok((_, files)) => {
+                    let mut out = String::from("{\"files\":[");
+                    for (i, f) in files.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&format!(
+                            "\"{}\"",
+                            diag::json_escape(&f.display().to_string())
+                        ));
+                    }
+                    out.push_str("]}");
+                    println!("{out}");
+                    ExitCode::from(0)
+                }
+                Err(diags) => {
+                    emit(&diags, true);
                     ExitCode::from(1)
                 }
             }
@@ -7906,6 +7971,49 @@ fn main() {
         assert!(
             stdout.contains("asserted at 2/3"),
             "quiet gate must show asserted count: {stdout:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp8_deps_lists_entry_and_transitive_imports_once() {
+        // grassc deps (v3.13, CP8): the lockfile file
+        // list is the loader's own merged set — entry
+        // first, diamond imports once, canonical paths.
+        let dir = test_dir("cp8-deps");
+        write_source(&dir, "base.grass", "fn base() => 10\n");
+        write_source(
+            &dir,
+            "a.grass",
+            "import \"base.grass\"\nfn a() => base() + 1\n",
+        );
+        write_source(
+            &dir,
+            "b.grass",
+            "import \"base.grass\"\nfn b() => base() + 2\n",
+        );
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\"\nimport \"b.grass\"\nfn main() { print(a() + b()) }\n",
+        );
+        let (_, files) =
+            load_program_with_files(&input, &input.display().to_string()).expect("load");
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 4, "entry + a + b + base once: {names:?}");
+        assert_eq!(names[0], "main.grass");
+        assert_eq!(names.iter().filter(|n| *n == "base.grass").count(), 1);
+        // deps takes only an input file.
+        assert!(matches!(
+            parse_args(&["deps".into(), "main.grass".into()]),
+            Ok(Action::Deps { .. })
+        ));
+        assert!(parse_args(&["deps".into()]).is_err());
+        assert!(
+            parse_args(&["deps".into(), "main.grass".into(), "-o".into(), "x".into()]).is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

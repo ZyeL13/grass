@@ -4270,3 +4270,94 @@ Rust + 30 Go), harness 615/615 (476 enum + 18 negative
 + 73 corpus + 48 leak) VA + forced RSS, leak-allowed 0.
 Phone v3.12.0 NOT VERIFIED: expect banner v3.12.0,
 Rust 295, Go 30, harness 615/615 rss.
+
+## 70. v3.13.0 — CP8 ecosystem + CP7 MEDIUM/LOW fixes
+
+CP7 audit PASS WITH WARNINGS, one MEDIUM fixed first
+by mechanism: `grass fmt` wrote in place, so under
+RLIMIT_FSIZE (the auditor's proof) each file was
+truncated to the limit and the batch marched on
+destroying the next. Now every fmt write is atomic —
+temp file in the same directory, write, fsync, chmod
+to the original mode, rename, fsync the directory —
+a failed write leaves the original byte-identical
+with no temp litter, and the batch stops at the first
+write failure naming how many files were not
+processed. A file that changed between read and
+rename is refused instead of clobbered; a read-only
+file stays read-only (rename through a writable
+directory must not become a way around it). Rename
+swaps the inode: hard links keep the old content and
+ownership/xattrs are not preserved, stated in README.
+`grass lock` writes grass.lock through the same
+atomic writer. LOWs fixed as a class: expansion
+failures are per-target errors collected alongside
+the files that did expand (v3.12 claimed all targets
+were processed; an expansion error aborted with zero
+processed — claim and behavior now agree, cap excess
+reports and processes the first 256); dedup is by
+canonical path with the non-symlink spelling winning;
+symlink policy is uniform (a rewrite follows no
+symlink, leaf or directory target; --check reads
+through both and its advice names the real file,
+where it used to name the symlink a rewrite refuses);
+the editor keyword gate is bidirectional (editor lists
+parsed and set-compared against lexer.rs both ways,
+so a stale keyword fails too); the conditional
+symlink Skipf calls are Fatalf (a platform where
+symlinks cannot be created is a loud failure, not a
+quiet skip; the grassc-not-found skip remains and
+test.sh already fails loud on any SKIP).
+
+CP8 slice (smallest coherent, per ROADMAP "package/
+dependency + verifier read-only, masing-masing
+keputusan sendiri"): a local dependency lockfile plus
+read-only verifier, one decision covering both halves
+without a registry. `grass lock <file.grass>` pins
+the entry plus every transitive import by sha256
+(and byte count) in grass.lock next to the entry,
+paths relative to the lock directory so a checkout
+moves as a tree; `grass verify <file.grass>`
+recomputes and reports changed/added/removed drift,
+exit 1, writing nothing, compiling nothing, running
+nothing. The file list comes from a new read-only
+`grassc deps` mode over the compiler's own loader
+(entry first, diamond once, canonical paths), so the
+lock can never disagree with what would be compiled;
+the Go CLI owns hashing and the lockfile, keeping
+language intelligence in Rust. Malformed lockfiles
+(unknown fields, wrong version, wrong entry,
+duplicate paths, malformed sha256) are clean errors,
+never a pass. Verify is point-in-time: it proves the
+bytes at verify time, not at a later run (TOCTOU
+stated, not hidden).
+
+Rejected alternatives: package registry / network
+fetch (imports are local files by CP3 decision;
+fetching code is a trust decision that needs signing,
+mirrors and an offline story a phone workflow does
+not have yet — the lockfile is the prerequisite that
+makes any future fetch verifiable); semver resolution
++ manifest (nothing to resolve against without a
+registry; a manifest inventing name/version metadata
+no tool consumes is ceremony); vendoring copies (the
+lock pins in place; copying sources creates a second
+tree to drift); contract/tx verifier (a separate
+decision from source integrity — it needs ABI/RPC
+scope and stays behind preview + explicit yes for
+anything that signs or sends; `grass verify` is
+deliberately only about source bytes); verifying by
+compiling or running (a verifier that executes the
+code it checks proves nothing about safety and has
+side effects).
+
+Tests: +1 Rust (deps list entry/transitive/diamond
+once + arg shape), +3 Go (fmt atomic failure under
+RLIMIT_FSIZE byte-identical + batch stop + mode
+preserved, expansion-continue/canonical-dedup/
+symlink-dir/check-advice, lock/verify changed/added/
+removed/malformed). Counts: 329 tests (296 Rust +
+33 Go), harness 615/615 (476 enum + 18 negative + 73
+corpus + 48 leak) VA + forced RSS, leak-allowed 0.
+Phone v3.13.0 NOT VERIFIED: expect banner v3.13.0,
+Rust 296, Go 33, harness 615/615 rss. CP0–CP8 done.

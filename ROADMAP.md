@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.12.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.13.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -542,11 +542,29 @@ yang rusak. HP v3.12.0 belum terverifikasi (expect
 banner v3.12.0, Rust 295, Go 30, harness 615/615
 rss). Detail: §69.
 
-**Yang belum:** verifikasi HP v3.12.0 (v3.8.x–v3.11.0 juga belum,
+**v3.13.0 — CP8 ekosistem + fix CP7:** fix MEDIUM
+audit CP7 (`grass fmt` menulis atomik temp+fsync+
+rename, mode dipertahankan; write gagal = file
+byte-identical + batch berhenti) dan LOW-nya
+(expansion per-target tidak lagi abort, dedup
+canonical, symlink dir/leaf konsisten, gate editor
+dua arah, Skipf jadi Fatalf). CP8: `grass lock`
+mem-pin entry + import transitif by sha256 ke
+`grass.lock`, `grass verify` memeriksa drift secara
+read-only (tidak menulis/compile/run); daftar file
+dari loader grassc sendiri (`grassc deps`). Registry,
+network fetch, semver resolution, manifest, dan
+contract verifier ditolak/ditunda beralasan (§70).
+HP v3.13.0 belum terverifikasi (expect banner
+v3.13.0, Rust 296, Go 33, harness 615/615 rss).
+Detail: §70.
+
+**Yang belum:** verifikasi HP v3.13.0 (v3.8.x–v3.12.0 juga belum,
 superseded); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
-(keputusan terpisah); verifier read-only.
+(keputusan terpisah); contract verifier (keputusan
+terpisah dari CP8).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 
@@ -711,5 +729,7 @@ CP6 testing/debugging ✅ v3.11.0
 runner `*_test.grass`, `float_to_string`, §68); CP7 tooling ✅ v3.12.0
 (formatter multi-target/stdin + highlighting vim/nano
 tergate keyword lexer, LSP ditolak beralasan, §69);
-CP8 ekosistem (package/dependency + verifier read-only,
-masing-masing keputusan sendiri).
+CP8 ekosistem ✅ v3.13.0 (lockfile dependensi lokal
++ verifier read-only `grass lock`/`grass verify`,
+registry/network ditolak beralasan, §70). CP0–CP8
+selesai.

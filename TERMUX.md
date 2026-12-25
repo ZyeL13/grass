@@ -271,9 +271,12 @@ BUILD-REPORT §67). Phone v3.10.0 NOT VERIFIED.
 v3.11.0 is CP6 testing/debugging (assert, grass test,
 BUILD-REPORT §68), phone NOT VERIFIED. v3.12.0 is CP7
 tooling (fmt multi-target/stdin, editors/ highlighting,
-BUILD-REPORT §69). Phone v3.12.0 NOT VERIFIED (325 tests
-+ 615-program harness; expect banner v3.12.0, Rust 295,
-Go 30, harness 615/615;
+BUILD-REPORT §69). Phone v3.12.0 NOT VERIFIED. v3.13.0
+fixes the CP7 fmt atomic-write MEDIUM and is CP8
+ecosystem (grass lock/verify, BUILD-REPORT §70). Phone
+v3.13.0 NOT VERIFIED (329 tests
++ 615-program harness; expect banner v3.13.0, Rust 296,
+Go 33, harness 615/615;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
