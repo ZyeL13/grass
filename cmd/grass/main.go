@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.13.0"
+const version = "3.13.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -370,7 +370,12 @@ func braceDelta(line string) (opens, closes int) {
 // with data via a temp file in the same directory:
 // write, fsync, chmod to mode, rename, fsync the
 // directory. A failed write (disk full, RLIMIT_FSIZE)
-// leaves the original byte-identical and no temp litter;
+// leaves the original byte-identical and removes the
+// temp file; a SIGKILL/power loss mid-write cannot run
+// that cleanup, so a `.grass-tmp-*` temp file may be
+// left behind (the original is still byte-identical
+// until the rename lands) — disclosed, not hidden
+// (v3.13.1 CP8 LOW);
 // the in-place os.WriteFile it replaces truncated the
 // file first, so one failure destroyed the source, and
 // a multi-file batch destroyed each file in turn.
@@ -445,10 +450,12 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode, before os.FileI
 // targets were processed; expansion contradicted it).
 // Duplicates collapse by canonical path (symlinks
 // resolved), so the same file named three ways formats
-// once; a non-symlink spelling wins over a symlink
-// spelling of the same file. Symlink policy is uniform:
-// a rewrite never follows a symlink, leaf or directory
-// target; --check reads through both. Cap 256 files:
+// once; a spelling with no symlink component wins over
+// one that passes through a symlink. Symlink policy is
+// uniform: a rewrite never follows a symlink — leaf,
+// directory target (trailing slash included), or any
+// parent component of the named path; --check reads
+// through all of them. Cap 256 files:
 // beyond it the excess is an error and only the first
 // 256 are processed.
 func expandGrassTargets(targets []string, check bool) ([]string, []error) {
@@ -463,10 +470,12 @@ func expandGrassTargets(targets []string, check bool) ([]string, []error) {
 			key = abs
 		}
 		if i, dup := index[key]; dup {
-			// Prefer the spelling that is not a symlink:
-			// it is the one a rewrite will accept.
-			if isSymlink(files[i]) && !isSymlink(path) {
-				files[i] = path
+			// Prefer the spelling with no symlink
+			// component: it is the one a rewrite accepts.
+			if _, bad := symlinkComponent(files[i]); bad {
+				if _, bad := symlinkComponent(path); !bad {
+					files[i] = path
+				}
 			}
 			return
 		}
@@ -483,8 +492,8 @@ func expandGrassTargets(targets []string, check bool) ([]string, []error) {
 			add(target)
 			continue
 		}
-		if isSymlink(target) && !check {
-			errs = append(errs, fmt.Errorf("%s is a symlinked directory; refusing to rewrite through it (format the real directory)", target))
+		if comp, bad := symlinkComponent(target); bad && !check {
+			errs = append(errs, fmt.Errorf("%s is a symlinked directory (via %s); refusing to rewrite through it (format the real directory)", target, comp))
 			continue
 		}
 		entries, err := os.ReadDir(target)
@@ -521,8 +530,49 @@ func expandGrassTargets(targets []string, check bool) ([]string, []error) {
 }
 
 func isSymlink(path string) bool {
-	info, err := os.Lstat(path)
+	// Clean first: Lstat("link/") follows the link on
+	// Linux (the trailing slash forces directory
+	// resolution), which let `grass fmt link/` rewrite
+	// through a symlinked directory (v3.13.1 CP8 LOW).
+	info, err := os.Lstat(filepath.Clean(path))
 	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// symlinkComponent reports the first component of the
+// named path that is a symlink, leaf or parent, so a
+// rewrite can refuse `link/file.grass` and
+// `link/subdir/` as firmly as `link.grass` itself
+// (v3.13.1 CP8 LOW: only the leaf was checked, so a
+// symlinked parent was silently followed). Components
+// are checked as named: "." and ".." are not symlinks,
+// and ancestors above a relative path are the caller's
+// cwd, not part of the named path.
+func symlinkComponent(path string) (string, bool) {
+	clean := filepath.Clean(path)
+	vol := filepath.VolumeName(clean)
+	rest := clean[len(vol):]
+	prefix := vol
+	if filepath.IsAbs(clean) {
+		prefix += string(filepath.Separator)
+		rest = strings.TrimPrefix(rest, string(filepath.Separator))
+	}
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		if prefix == "" || strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += part
+		} else {
+			prefix += string(filepath.Separator) + part
+		}
+		if part == ".." {
+			continue
+		}
+		if isSymlink(prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 // cmdFmt (v0.10; CP7 v3.12 multi-target; v3.13 atomic):
@@ -584,8 +634,8 @@ func cmdFmt(args []string) int {
 		failed = true
 	}
 	for i, file := range files {
-		if isSymlink(file) && !check {
-			fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (format the real file)\n", file)
+		if comp, bad := symlinkComponent(file); bad && !check {
+			fmt.Fprintf(os.Stderr, "grass: %s passes through the symlink %s; refusing to rewrite its target (format the real file)\n", file, comp)
 			failed = true
 			continue
 		}
@@ -616,10 +666,16 @@ func cmdFmt(args []string) int {
 		if formatted == string(src) {
 			continue
 		}
-		// A read-only file stays read-only: rename would
-		// happily replace it through a writable directory,
-		// which in-place write never could.
-		if before.Mode().Perm()&0o200 == 0 {
+		// A file this process cannot write stays
+		// unwritten: rename would happily replace it
+		// through a writable directory, which in-place
+		// write never could. Writability is the
+		// applicable permission class (owner/group/
+		// other for this process), not just the owner
+		// bit: that bit may be set for someone else,
+		// or clear while group/other grants the write
+		// (v3.13.1 CP8 LOW).
+		if !fileWritable(file) {
 			fmt.Fprintf(os.Stderr, "grass: %s is read-only; refusing to rewrite it\n", file)
 			failed = true
 			continue
@@ -928,6 +984,15 @@ func cmdVerify(args []string) int {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&pinned); err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %s is not a valid lockfile: %v\n", lockPath, err)
+		return 1
+	}
+	// The lockfile is exactly one JSON value: trailing
+	// garbage (or a second value) after it is malformed,
+	// not a pass (v3.13.1 CP8 LOW — Decode alone stops
+	// at the end of the first value and never looks).
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		fmt.Fprintf(os.Stderr, "grass: %s is not a valid lockfile: trailing data after the JSON value\n", lockPath)
 		return 1
 	}
 	if pinned.Version != 1 {

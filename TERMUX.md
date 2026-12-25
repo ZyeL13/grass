@@ -274,9 +274,12 @@ tooling (fmt multi-target/stdin, editors/ highlighting,
 BUILD-REPORT §69). Phone v3.12.0 NOT VERIFIED. v3.13.0
 fixes the CP7 fmt atomic-write MEDIUM and is CP8
 ecosystem (grass lock/verify, BUILD-REPORT §70). Phone
-v3.13.0 NOT VERIFIED (329 tests
-+ 615-program harness; expect banner v3.13.0, Rust 296,
-Go 33, harness 615/615;
+v3.13.0 GREEN (2026-12-25: Rust 296, Go 33, harness
+615/615 rss). v3.13.1 fixes the CP8 audit LOWs and
+closes the CP0–CP8 roadmap (BUILD-REPORT §71). Phone
+v3.13.1 NOT VERIFIED (330 tests
++ 615-program harness; expect banner v3.13.1, Rust 296,
+Go 34, harness 615/615;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

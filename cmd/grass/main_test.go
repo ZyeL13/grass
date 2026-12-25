@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.13.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.13.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.13.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.13.1", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.13.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.13.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.13.0" ||
-			lines[1] != "grassc 3.13.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.13.1" ||
+			lines[1] != "grassc 3.13.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -976,6 +976,73 @@ func TestFmtExpansionSymlinkDedup(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "is not formatted") {
 		t.Fatalf("symlink dir check code=%d stderr:\n%s", code, stderr)
 	}
+	// Trailing slash must not bypass the symlinked-dir
+	// refusal (Lstat("link/") follows the link), and a
+	// file named through a symlinked parent is refused
+	// like a symlinked leaf (v3.13.1 CP8 LOWs).
+	code, _, stderr = runGrass(t, bin, nil, "fmt", dirLink+"/")
+	got, _ = os.ReadFile(inner)
+	if code != 1 || string(got) != "fn main() {\nprint(3)\n}\n" || !strings.Contains(stderr, "symlinked directory") {
+		t.Fatalf("symlink dir slash code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", filepath.Join(dirLink, "inner.grass"))
+	got, _ = os.ReadFile(inner)
+	if code != 1 || string(got) != "fn main() {\nprint(3)\n}\n" || !strings.Contains(stderr, "passes through the symlink") {
+		t.Fatalf("symlink parent code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	// Dedup prefers the spelling with no symlink
+	// component, so parent-link + real formats once.
+	code, _, stderr = runGrass(t, bin, nil, "fmt", filepath.Join(dirLink, "inner.grass"), inner)
+	got, _ = os.ReadFile(inner)
+	if code != 0 || string(got) != "fn main() {\n    print(3)\n}\n" {
+		t.Fatalf("dedup parent code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	// Read-only stays read-only under the applicable
+	// permission class: 0400 refuses, and 0466 (group/other
+	// write, owner read-only — owner class wins for the
+	// owner) refuses too (v3.13.1 CP8 LOW).
+	ro := writeFile(t, dir, "ro.grass", "fn main() {\nprint(4)\n}\n")
+	for _, mode := range []os.FileMode{0o400, 0o466} {
+		if err := os.Chmod(ro, mode); err != nil {
+			t.Fatalf("chmod %v: %v", mode, err)
+		}
+		code, _, stderr = runGrass(t, bin, nil, "fmt", ro)
+		got, _ = os.ReadFile(ro)
+		if code != 1 || string(got) != "fn main() {\nprint(4)\n}\n" || !strings.Contains(stderr, "read-only") {
+			t.Fatalf("readonly %v code=%d ro=%q stderr:\n%s", mode, code, got, stderr)
+		}
+	}
+	if err := os.Chmod(ro, 0o600); err != nil {
+		t.Fatalf("chmod restore: %v", err)
+	}
+}
+
+// TestFileWritableEffective — v3.13.1 CP8 LOW: the
+// read-only check is the applicable permission class
+// for this process, not the owner write bit alone.
+func TestFileWritableEffective(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFile(t, dir, "w.grass", "fn main() { print(1) }\n")
+	for mode, want := range map[os.FileMode]bool{
+		0o600: true,
+		0o200: true,
+		0o400: false,
+		0o466: false, // owner class wins over group/other
+		0o000: false,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatalf("chmod %v: %v", mode, err)
+		}
+		if got := fileWritable(path); got != want {
+			t.Fatalf("fileWritable mode %v = %v, want %v", mode, got, want)
+		}
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod restore: %v", err)
+	}
+	if fileWritable(filepath.Join(dir, "missing.grass")) {
+		t.Fatalf("fileWritable(missing) = true, want false")
+	}
 }
 
 // TestLockVerifyDrift — CP8 (v3.13): grass lock pins
@@ -1037,6 +1104,23 @@ func TestLockVerifyDrift(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "removed lib/math.grass") ||
 		!strings.Contains(stderr, "removed lib/extra.grass") {
 		t.Fatalf("removed code=%d stderr:\n%s", code, stderr)
+	}
+	// Trailing garbage after the JSON value is
+	// malformed, not a pass (v3.13.1 CP8 LOW: Decode
+	// alone never looked past the first value).
+	current, err := os.ReadFile(filepath.Join(dir, "grass.lock"))
+	if err != nil {
+		t.Fatalf("read lock: %v", err)
+	}
+	writeFile(t, dir, "grass.lock", string(current)+"garbage\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "not a valid lockfile") {
+		t.Fatalf("trailing garbage code=%d stderr:\n%s", code, stderr)
+	}
+	writeFile(t, dir, "grass.lock", string(current)+"{}\n")
+	code, _, stderr = runGrass(t, bin, env, "verify", main)
+	if code != 1 || !strings.Contains(stderr, "not a valid lockfile") {
+		t.Fatalf("second value code=%d stderr:\n%s", code, stderr)
 	}
 	// Malformed lockfile is a clean error, not a pass.
 	writeFile(t, dir, "grass.lock", "{nope\n")

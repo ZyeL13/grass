@@ -4361,3 +4361,56 @@ removed/malformed). Counts: 329 tests (296 Rust +
 corpus + 48 leak) VA + forced RSS, leak-allowed 0.
 Phone v3.13.0 NOT VERIFIED: expect banner v3.13.0,
 Rust 296, Go 33, harness 615/615 rss. CP0–CP8 done.
+
+## 71. v3.13.1 — CP8 audit LOW fixes, roadmap closed
+
+CP8 audit PASS WITH WARNINGS, no HIGH/MEDIUM, six
+LOWs fixed as a class. Phone v3.13.0 GREEN recorded:
+user screenshot 2026-12-25 12:12 WIB, banner v3.13.0,
+Rust 296, Go 33, harness 615/615 `rss`, fallback
+clean-exit asserted at 2/3 stack sizes, 32 KiB
+OUT-OF-CLAIM — the first phone verification since
+v3.3.0, covering CP1–CP8 in one run.
+
+The LOWs: (1) `grass fmt link/` rewrote through a
+symlinked directory — `Lstat("link/")` follows the
+link on Linux, so the leaf check never saw a symlink;
+paths are Cleaned before Lstat now. (2) A file named
+through a symlinked parent (`link/file.grass`) was
+followed; every named path component is checked now
+(leaf, directory target, any parent), dedup prefers
+the spelling with no symlink component, and `--check`
+still reads through all of them. (3) The read-only
+check read only the owner write bit, refusing files
+writable through group/other and allowing files whose
+owner bit belongs to someone else; it evaluates the
+applicable permission class now (owner/group/other
+for this process on linux/android, any-write-bit
+fallback elsewhere), read from the class bits
+directly so even a root process does not bypass a
+read-only file — fail-closed, ACLs beyond the class
+bits not consulted. (4) SIGKILL/power-loss temp litter was
+undisclosed: a killed atomic write may leave a
+`.grass-tmp-*` temp file (original byte-identical
+until the rename lands) — stated in README and the
+writer comment. (5) The README symlink claim now
+matches the enforced policy exactly. (6) `grass
+verify` accepted trailing garbage after the lockfile
+JSON value (Decode stops at the first value); the
+lockfile must be exactly one JSON value now, trailing
+data is malformed. Plus the stale 325 test count in
+README corrected.
+
+Tests: +1 Go (permission-class writability unit), symlink
+trailing-slash/parent/dedup and read-only 0400/0466
+cases folded into the fmt symlink test, trailing
+garbage + second JSON value folded into the lock
+test. Counts: 330 tests (296 Rust + 34 Go), harness
+615/615 (476 enum + 18 negative + 73 corpus + 48
+leak) VA + forced RSS, leak-allowed 0. Phone
+v3.13.1 NOT VERIFIED: expect banner v3.13.1, Rust
+296, Go 34, harness 615/615 rss. CP0–CP8 done and
+closed; what remains is listed in ROADMAP (shell
+exec and contract verifier as separate decisions,
+`clone()`/`json_del` undecided, retain/release
+elision not yet needed).

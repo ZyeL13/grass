@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.13.0**. Repo:
+Current version: **v3.13.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -690,12 +690,20 @@ there.
   unformatted file instead of stopping at the first,
   and `grass fmt -` formats stdin to stdout — the
   editor format-on-save hook. Unchanged files are not
-  rewritten; a symlinked file or directory is refused
-  for rewrite (format the real path), `--check` reads
-  through both and its advice names the real file.
-  Writes are atomic (temp file + fsync + rename,
-  mode preserved): a failed write leaves the original
-  byte-identical and stops the batch (v3.13).
+  rewritten; a rewrite never follows a symlink —
+  leaf, directory (trailing slash included), or any
+  parent component of the named path (format the real
+  path); `--check` reads through all of them and its
+  advice names the real file. A file the process
+  cannot write under its applicable permission class
+  (owner/group/other, not just the owner bit) is
+  refused, not replaced through a writable directory.
+  Writes are atomic (temp file +
+  fsync + rename, mode preserved): a failed write
+  leaves the original byte-identical and stops the
+  batch (v3.13); a SIGKILL/power loss mid-write may
+  leave a `.grass-tmp-*` temp file behind (the
+  original is untouched until the rename lands).
 - Syntax highlighting for vim and nano (the editors
   that exist in Termux) lives in `editors/` with
   install steps. Keyword lists mirror the lexer, and
@@ -898,7 +906,7 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass fmt [--check] <file-or-dir>...` | Conservative formatter (reindent by brace depth, trim, collapse blank lines); directories expand non-recursively, `--check` reports every unformatted file without writing, `grass fmt -` formats stdin to stdout (editor hook). |
 | `grass test [file-or-dir]` | Run `*_test.grass` (non-recursive, sorted, cap 256; symlinks to regular files followed, broken ones loud SKIP). PASS/FAIL per file + summary. |
 | `grass lock <file>` | Pin the entry file + every transitive import by sha256 in `grass.lock` next to the entry (paths relative to it). |
-| `grass verify <file>` | Read-only: recompute the pins and report changed/added/removed drift vs `grass.lock`; writes, compiles and runs nothing. |
+| `grass verify <file>` | Read-only: recompute the pins and report changed/added/removed drift vs `grass.lock` (exactly one JSON value; trailing garbage is malformed); writes, compiles and runs nothing. |
 
 **Terminal identity (v3.1.0).** One visual language across the
 CLI, `build-termux.sh`, and `test.sh`: the `grass.` wordmark, a
@@ -927,7 +935,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **329 automated tests** (296 Rust + 33 Go) plus a
+- **330 automated tests** (296 Rust + 34 Go) plus a
   **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1021,8 +1029,16 @@ is bounded by the evidence:
   ecosystem: `grass lock`/`grass verify` pin and
   read-only-check the entry + transitive imports by
   sha256, no registry or network (BUILD-REPORT §70).
-  Phone v3.13.0 NOT VERIFIED (expect banner v3.13.0,
-  Rust 296, Go 33, harness 615/615 `rss`).
+  **Phone v3.13.0 GREEN** (2026-12-25 screenshot:
+  banner v3.13.0, Rust 296, Go 33, harness 615/615
+  `rss`, fallback 2/3 stack sizes, 32 KiB
+  OUT-OF-CLAIM). v3.13.1 fixes the CP8 audit LOWs
+  (symlink parent/trailing-slash fmt bypass, effective
+  read-only check, SIGKILL temp-litter disclosure,
+  lockfile trailing garbage, stale test count) and
+  closes the roadmap (BUILD-REPORT §71). Phone
+  v3.13.1 NOT VERIFIED (expect banner v3.13.1, Rust
+  296, Go 34, harness 615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1054,7 +1070,9 @@ is bounded by the evidence:
   ecosystem — local dependency lockfile + read-only
   verifier (`grass lock`/`grass verify`), registry/
   network/semver rejected with reasons, BUILD-REPORT
-  §70. That completes CP0–CP8.
+  §70. **That completes CP0–CP8**; v3.13.1 is the
+  CP8 audit LOW fix round that closes the roadmap
+  (§71), phone v3.13.0 GREEN recorded there.
 - **Versioning:** v1.0.0 froze the grammar; v2.0.0 kept it
   byte-for-byte and changed only ownership semantics, hence the
   major bump. Maps (v2.1.0), JSON (v2.2.0), and HTTP (v2.3.0) are
@@ -1181,7 +1199,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-325 automated tests (295 Rust + 30 Go) plus the 615-program proof
+330 automated tests (296 Rust + 34 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

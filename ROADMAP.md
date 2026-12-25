@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.13.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.13.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -555,12 +555,26 @@ read-only (tidak menulis/compile/run); daftar file
 dari loader grassc sendiri (`grassc deps`). Registry,
 network fetch, semver resolution, manifest, dan
 contract verifier ditolak/ditunda beralasan (§70).
-HP v3.13.0 belum terverifikasi (expect banner
-v3.13.0, Rust 296, Go 33, harness 615/615 rss).
+**HP v3.13.0 GREEN** (screenshot 25 Des 2026 12:12
+WIB: banner v3.13.0, Rust 296, Go 33, harness
+615/615 rss, fallback 2/3, 32 KiB OUT-OF-CLAIM).
 Detail: §70.
 
-**Yang belum:** verifikasi HP v3.13.0 (v3.8.x–v3.12.0 juga belum,
-superseded); optimasi elisi retain/release (belum perlu);
+**v3.13.1 — fix LOW audit CP8, roadmap ditutup:**
+rewrite `grass fmt` tidak lagi bisa lewat symlink
+parent maupun trailing slash (`link/`), cek
+read-only jadi kelas izin yang berlaku buat proses
+ini (owner/group/other, bukan owner bit saja), sisa temp `.grass-tmp-*` saat
+SIGKILL/power loss dinyatakan apa adanya, lockfile
+dengan trailing garbage ditolak (tepat satu nilai
+JSON), dan hitungan tes basi 325 dikoreksi jadi 330
+(296 Rust + 34 Go). CP0–CP8 selesai dan ditutup di
+sini; HP v3.13.1 belum terverifikasi (expect banner
+v3.13.1, Rust 296, Go 34, harness 615/615 rss).
+Detail: §71.
+
+**Yang belum:** verifikasi HP v3.13.1 (v3.8.x–v3.12.0 juga belum,
+superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); shell exec
 (keputusan terpisah); contract verifier (keputusan
@@ -732,4 +746,5 @@ tergate keyword lexer, LSP ditolak beralasan, §69);
 CP8 ekosistem ✅ v3.13.0 (lockfile dependensi lokal
 + verifier read-only `grass lock`/`grass verify`,
 registry/network ditolak beralasan, §70). CP0–CP8
-selesai.
+selesai dan ditutup v3.13.1 (fix LOW audit CP8,
+HP v3.13.0 GREEN, §71).
