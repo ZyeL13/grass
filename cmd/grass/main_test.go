@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.18.1") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.18.1", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.18.2") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.18.2", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.18.1\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.18.2\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.18.1" ||
-			lines[1] != "grassc 3.18.1" ||
+		if len(lines) != 4 || lines[0] != "grass 3.18.2" ||
+			lines[1] != "grassc 3.18.2" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -1011,6 +1011,93 @@ func TestCmdTestCacheEmptyCCAndDriverEnv(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout, "PASS ") ||
 		strings.Contains(stdout, "CACHED ") {
 		t.Fatalf("PATH change code=%d stdout:\n%s", code, stdout)
+	}
+}
+
+// TestCmdTestCacheDependencyOutputEnv — v3.18.2:
+// DEPENDENCIES_OUTPUT/SUNPRO_DEPENDENCIES were not
+// hashed, so a pass reported CACHED under a driver
+// environment where gcc fails compiling the
+// embedded runtimes (unwritable dependency file).
+// Machinery-owned namespaces are hashed by prefix
+// too, so a GCC_* variable appearing, changing, or
+// disappearing reruns instead of hitting.
+func TestCmdTestCacheDependencyOutputEnv(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t)}
+	// args() pulls in sys_runtime.c, so the link
+	// compiles C and the dependency-output variables
+	// can bite; a link-only test would not feel them.
+	writeFile(t, dir, "a_test.grass",
+		"fn main() { print(assert(len(args()) >= 0, \"args\")) }\n")
+
+	code, stdout, _ := runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("first code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("second code=%d stdout:\n%s", code, stdout)
+	}
+
+	// Probe whether this platform's cc actually fails
+	// on an unwritable dependency file (gcc does;
+	// a driver that ignores the variable must still
+	// rerun, just pass).
+	probe := writeFile(t, dir, "probe.c", "int main(void) { return 0; }\n")
+	probeCmd := exec.Command("cc", probe, "-o", filepath.Join(dir, "probe"))
+	probeCmd.Env = append(os.Environ(),
+		"DEPENDENCIES_OUTPUT=/nonexistent-grass-dir/deps.d")
+	driverFails := probeCmd.Run() != nil
+
+	for _, name := range []string{
+		"DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
+	} {
+		bad := append(env, name+"=/nonexistent-grass-dir/deps.d")
+		code, stdout, _ = runGrass(t, bin, bad, "test", dir)
+		if strings.Contains(stdout, "CACHED ") {
+			t.Fatalf("%s hit cache stdout:\n%s", name, stdout)
+		}
+		if driverFails && (code != 1 ||
+			!strings.Contains(stdout, "FAIL ")) {
+			t.Fatalf("%s code=%d stdout:\n%s", name, code, stdout)
+		}
+		if !driverFails && (code != 0 ||
+			!strings.Contains(stdout, "PASS ")) {
+			t.Fatalf("%s code=%d stdout:\n%s", name, code, stdout)
+		}
+		// The failure (or pass) evicted/recorded under
+		// its own hash; the clean env reruns and passes.
+		code, stdout, _ = runGrass(t, bin, env, "test", dir)
+		if code != 0 || !strings.Contains(stdout, "PASS ") {
+			t.Fatalf("repass after %s code=%d stdout:\n%s",
+				name, code, stdout)
+		}
+	}
+
+	// Prefix namespaces: appearing, changing, and
+	// disappearing all rerun; the same value hits.
+	probeEnv := append(env, "GCC_GRASS_PROBE=1")
+	code, stdout, _ = runGrass(t, bin, probeEnv, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("prefix appear code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, probeEnv, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("prefix same code=%d stdout:\n%s", code, stdout)
+	}
+	probeEnv = append(env, "GCC_GRASS_PROBE=2")
+	code, stdout, _ = runGrass(t, bin, probeEnv, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("prefix change code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("prefix disappear code=%d stdout:\n%s", code, stdout)
 	}
 }
 

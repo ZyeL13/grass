@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.18.1**. Repo:
+Current version: **v3.18.2**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -744,7 +744,9 @@ there.
   binaries, the compile environment (`CC` as named
   and resolved — present-empty `CC=''` is not absent
   `CC`, v3.18.1 — `GRASS_GRASSC`, the driver/linker/
-  loader variables the C toolchain consults, and the
+  loader variables the C toolchain consults (exact
+  names plus the machinery-owned `LD_`/`GCC_`/
+  `CLANG_`-style namespaces by prefix, v3.18.2), and the
   `grass.policy` beside the test), the platform, and
   the working directory are unchanged.
   Passes are recorded by sha256 closure hash in
@@ -1075,7 +1077,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.18.1
+ -- 🌱 --  grass 3.18.2
   / | \   growing something reliable
 
 grass test
@@ -1125,7 +1127,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **356 automated tests** (303 Rust + 53 Go) plus a
+- **357 automated tests** (303 Rust + 54 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1287,6 +1289,14 @@ is bounded by the evidence:
   test count is corrected (BUILD-REPORT §79).
   Phone v3.18.1 NOT VERIFIED (expect banner
   v3.18.1, Rust 303, Go 53, harness 618/618 `rss`).
+  v3.18.2 fixes the v3.18.1 audit LOW:
+  `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES` are
+  hashed (an unwritable dependency path failed gcc
+  behind a CACHED pass), and the machinery-owned
+  env namespaces are hashed by prefix so the next
+  sibling cannot slip the list (BUILD-REPORT §80).
+  Phone v3.18.2 NOT VERIFIED (expect banner
+  v3.18.2, Rust 303, Go 54, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1452,7 +1462,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-356 automated tests (303 Rust + 53 Go) plus the 618-program proof
+357 automated tests (303 Rust + 54 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.18.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.18.2), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -717,7 +717,26 @@ harness 618/618. HP v3.18.1 belum terverifikasi
 (expect banner v3.18.1, Rust 303, Go 53, harness
 618/618 rss). Detail: §79.
 
-**Yang belum:** verifikasi HP v3.18.1; optimasi elisi retain/release (belum perlu);
+**v3.18.2 — fix audit v3.18.1:** LOW
+`CACHE-DRIVER-ENV-DEPENDENCIES-OUTPUT` ditutup:
+`DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES` ikut
+ke-hash — gcc nulis file dependensi pas compile
+runtime embedded dan gagal kalo path-nya nggak bisa
+ditulis, tapi cache ngelaporin CACHED. Sekalian
+sekelas: namespace env milik machinery
+(`LD_`/`DYLD_`/`GCC_`/`CLANG_`/`CCC_`/`COLLECT_`/
+`GLIBC_`/`MALLOC_`/`OPENSSL_`/`SSL_`/`LC_`/
+`GRASS_`/`CCACHE_`/`SCCACHE_`/`DISTCC_`) ke-hash
+per prefix, jadi sibling berikutnya nggak bisa
+lolos dari daftar nama eksak; variabel eksak
+ditambah (PREFIX + OpenSSL trust, LANG/LANGUAGE/TZ,
+XDG_CONFIG_HOME, SDKROOT dkk, variabel runtime Go).
+Domain hash naik ke `grass-test-cache-v4`. 357 tes
+(303 Rust + 54 Go), harness 618/618. HP v3.18.2
+belum terverifikasi (expect banner v3.18.2,
+Rust 303, Go 54, harness 618/618 rss). Detail: §80.
+
+**Yang belum:** verifikasi HP v3.18.2; optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh

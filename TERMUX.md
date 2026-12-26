@@ -308,7 +308,12 @@ driver environment hashed, bounded cache lock,
 stale README count; BUILD-REPORT §79). Phone
 v3.18.1 NOT VERIFIED
 (356 tests + 618-program harness; expect banner v3.18.1,
-Rust 303, Go 53, harness 618/618;
+Rust 303, Go 53, harness 618/618). v3.18.2 fixes the
+v3.18.1 audit LOW (DEPENDENCIES_OUTPUT/
+SUNPRO_DEPENDENCIES hashed, machinery env namespaces
+hashed by prefix; BUILD-REPORT §80). Phone v3.18.2
+NOT VERIFIED (357 tests + 618-program harness; expect
+banner v3.18.2, Rust 303, Go 54, harness 618/618;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

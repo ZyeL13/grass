@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.18.1"
+const version = "3.18.2"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -1398,35 +1398,79 @@ type cacheInputs struct {
 // compile/link/run machinery consults beyond CC and
 // GRASS_GRASSC (v3.18.1 LOW: they were unhashed, so
 // a pass could be reported CACHED under a driver
-// environment that would not reproduce it). PATH
-// finds the driver's subtools (as/ld/collect2);
-// TMPDIR and HOME place temp files and the clang
-// user config; the include/library search variables
-// steer gcc/clang header and -l resolution;
-// COMPILER_PATH/GCC_EXEC_PREFIX steer subtool and
-// specs lookup; CCC_OVERRIDE_OPTIONS and the clang
-// config dirs steer clang itself; LDEMULATION and
-// GNUTARGET steer ld; the loader variables steer
-// how cc, grassc, and the test binary load shared
-// libraries; SOURCE_DATE_EPOCH steers embedded
-// timestamps; GRASS_NO_DEDICATED_STACK is read by
+// environment that would not reproduce it; v3.18.2
+// LOW: the first list still missed
+// DEPENDENCIES_OUTPUT/SUNPRO_DEPENDENCIES, under
+// which gcc writes a dependency file while
+// compiling the embedded runtimes and fails the
+// link when that path is unwritable — CACHED masked
+// it). PATH finds the driver's subtools
+// (as/ld/collect2); TMPDIR and HOME place temp
+// files and the clang user config; the
+// include/library search variables steer gcc/clang
+// header and -l resolution; COMPILER_PATH and
+// GCC_EXEC_PREFIX steer subtool and specs lookup;
+// the dependency-output variables make gcc write
+// (and fail on) a side file; CCC_OVERRIDE_OPTIONS
+// and the clang config dirs steer clang itself;
+// LDEMULATION and GNUTARGET steer ld; the loader
+// variables steer how cc, grassc, and the test
+// binary load shared libraries; SOURCE_DATE_EPOCH
+// steers embedded timestamps; PREFIX and the
+// OpenSSL variables steer the HTTP runtime's trust
+// anchors; LANG/LANGUAGE/TZ and the LC_ family
+// steer driver diagnostics and libc behaviour;
+// XDG_CONFIG_HOME places the clang user config;
+// SDKROOT and kin steer the Darwin driver/linker;
+// the Go runtime variables steer this binary
+// itself; GRASS_NO_DEDICATED_STACK is read by
 // every compiled Grass program. Make variables
 // (CFLAGS and kin) are deliberately absent: the cc
 // driver does not read them, so they cannot change
 // the outcome. Arbitrary env a test reads itself
 // stays the stated --no-cache limit.
+//
+// An exact-name list alone invites the next missed
+// sibling, so the namespaces the machinery owns are
+// hashed by prefix too (driverEnvPrefixes): every
+// present LD_/DYLD_ loader variable, GCC_/CLANG_/
+// CCC_ driver variable, COLLECT_ collect2 variable,
+// GLIBC_/MALLOC_ libc variable, OPENSSL_/SSL_
+// trust variable, LC_ locale variable, GRASS_
+// variable, and the ccache/sccache/distcc wrapper
+// variables when CC is such a wrapper. A prefix
+// variable appearing, disappearing, or changing
+// value changes the hash; absent ones contribute
+// nothing, so the common environment hashes stably.
 var driverEnvNames = []string{
 	"PATH", "TMPDIR", "HOME",
 	"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
 	"OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
 	"LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+	"DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
 	"CCC_OVERRIDE_OPTIONS",
 	"CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR",
 	"LDEMULATION", "GNUTARGET",
 	"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT",
 	"DYLD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
 	"DYLD_FALLBACK_LIBRARY_PATH",
-	"SOURCE_DATE_EPOCH", "GRASS_NO_DEDICATED_STACK",
+	"SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
+	"PREFIX", "SSL_CERT_FILE", "SSL_CERT_DIR",
+	"SSLKEYLOGFILE",
+	"LANG", "LANGUAGE", "TZ", "XDG_CONFIG_HOME",
+	"SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+	"IPHONEOS_DEPLOYMENT_TARGET", "DEVELOPER_DIR",
+	"TOOLCHAINS",
+	"GODEBUG", "GOTRACEBACK", "GOMEMLIMIT", "GOGC",
+	"GOMAXPROCS",
+	"GRASS_NO_DEDICATED_STACK",
+}
+
+var driverEnvPrefixes = []string{
+	"LD_", "DYLD_", "GCC_", "CLANG_", "CCC_",
+	"COLLECT_", "GLIBC_", "MALLOC_", "OPENSSL_",
+	"SSL_", "LC_", "GRASS_", "CCACHE_", "SCCACHE_",
+	"DISTCC_",
 }
 
 // envState encodes one variable's exact state:
@@ -1471,8 +1515,33 @@ func collectCacheInputs() (cacheInputs, bool) {
 		in.cc = envState("CC") + resolved + "\x00" + sum
 	}
 	in.grasscEnv = envState("GRASS_GRASSC")
-	var driver strings.Builder
+	// Exact names plus every present variable in a
+	// machinery-owned namespace (driverEnvPrefixes),
+	// deduplicated and sorted so the encoding is
+	// deterministic. Present-empty stays distinct
+	// from absent for exact names; a prefix variable
+	// contributes only while present, so adding or
+	// removing one still changes the hash.
+	names := map[string]bool{}
 	for _, name := range driverEnvNames {
+		names[name] = true
+	}
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		for _, prefix := range driverEnvPrefixes {
+			if strings.HasPrefix(name, prefix) {
+				names[name] = true
+				break
+			}
+		}
+	}
+	sorted := make([]string, 0, len(names))
+	for name := range names {
+		sorted = append(sorted, name)
+	}
+	sort.Strings(sorted)
+	var driver strings.Builder
+	for _, name := range sorted {
 		driver.WriteString(envState(name))
 	}
 	in.driverEnv = driver.String()
@@ -1494,7 +1563,7 @@ func testClosureHash(file, cacheDir string, in cacheInputs, cwd string) (string,
 	}
 	sort.Strings(files)
 	h := sha256.New()
-	fmt.Fprintf(h, "grass-test-cache-v3\x00%s\x00%s/%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+	fmt.Fprintf(h, "grass-test-cache-v4\x00%s\x00%s/%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
 		version, runtime.GOOS, runtime.GOARCH, in.grassHash, in.grasscHash,
 		in.cc, in.grasscEnv, in.driverEnv, cwd)
 	// The grass.policy beside the test file is a compile

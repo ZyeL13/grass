@@ -5128,3 +5128,69 @@ Counts: 356 tests (303 Rust + 53 Go), harness
 618/618 VA + forced RSS, leak-allowed 0. Phone
 v3.18.1 NOT VERIFIED: expect banner v3.18.1,
 Rust 303, Go 53, harness 618/618 rss.
+
+## 80. v3.18.2 — v3.18.1 audit fix (dependency-output env)
+
+The v3.18.1 audit (XU-20261227-001) was PASS WITH
+WARNINGS, MEDIUM closed, with one LOW residual
+sibling in the test cache, fixed here by class:
+
+- LOW `CACHE-DRIVER-ENV-DEPENDENCIES-OUTPUT`:
+  `DEPENDENCIES_OUTPUT` and `SUNPRO_DEPENDENCIES`
+  were not hashed. Under either, gcc writes a
+  dependency file while compiling the embedded C
+  runtimes and fails the link when that path is
+  unwritable (verified against gcc 13.3: exit 1,
+  "opening dependency file ... No such file or
+  directory"; a link-only invocation with no C
+  input is unaffected, which is why the regression
+  test uses `args()` to pull in `sys_runtime.c`).
+  A pass recorded without them therefore reported
+  CACHED under an environment that would not
+  reproduce it. Both names are now hashed with
+  exact absent/present-empty/value state.
+- Siblings, comprehensively: an exact-name list
+  invites the next missed variable, so the
+  namespaces the compile/link/run machinery owns
+  are now hashed by prefix (`driverEnvPrefixes`):
+  every present `LD_`/`DYLD_` loader variable,
+  `GCC_`/`CLANG_`/`CCC_` driver variable,
+  `COLLECT_` collect2 variable, `GLIBC_`/`MALLOC_`
+  libc variable, `OPENSSL_`/`SSL_` trust variable,
+  `LC_` locale variable, `GRASS_` variable, and
+  `CCACHE_`/`SCCACHE_`/`DISTCC_` wrapper variable
+  (for when CC is such a wrapper). A prefix
+  variable appearing, disappearing, or changing
+  value changes the hash; absent ones contribute
+  nothing. Exact names also grew: `ZERO_AR_DATE`,
+  `PREFIX` (read by the HTTP runtime for the
+  Termux CA bundle) and the OpenSSL trust names
+  (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `SSLKEYLOGFILE`), `LANG`/`LANGUAGE`/`TZ`,
+  `XDG_CONFIG_HOME` (clang user config),
+  `SDKROOT`/`MACOSX_DEPLOYMENT_TARGET`/
+  `IPHONEOS_DEPLOYMENT_TARGET`/`DEVELOPER_DIR`/
+  `TOOLCHAINS` (Darwin driver/linker), and the Go
+  runtime variables that steer the grass binary
+  itself (`GODEBUG`, `GOTRACEBACK`, `GOMEMLIMIT`,
+  `GOGC`, `GOMAXPROCS`). Make variables (CFLAGS
+  and kin) remain deliberately unhashed: the cc
+  driver does not read them. Arbitrary env a test
+  reads itself remains the stated --no-cache
+  limit; config files beside the driver binary
+  (clang.cfg and kin) remain unhashed, bounded by
+  the resolved-driver hash plus HOME/config-dir
+  state. The closure-hash domain rises to
+  `grass-test-cache-v4`.
+
+Tests: +1 Go (dependency-output variables rerun
+and, where the platform cc fails on them, FAIL
+instead of CACHED — probed at runtime so a driver
+that ignores them still must rerun; prefix
+namespace appear/change/disappear rerun, same
+value hits). The new test fails at base with
+CACHED, as the audit reported. Counts: 357 tests
+(303 Rust + 54 Go), harness 618/618 VA + forced
+RSS, leak-allowed 0. Phone v3.18.2 NOT VERIFIED:
+expect banner v3.18.2, Rust 303, Go 54, harness
+618/618 rss.
