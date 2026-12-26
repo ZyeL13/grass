@@ -26,3 +26,4 @@ harness/__pycache__/
 # grass test skip-unchanged cache (v3.15): per-directory
 # pass records, regenerated; never source.
 .grass-test-cache.json
+.grass-test-cache.json.lock

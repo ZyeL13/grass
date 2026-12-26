@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.15.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.15.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.15.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.15.1", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.15.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.15.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.15.0" ||
-			lines[1] != "grassc 3.15.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.15.1" ||
+			lines[1] != "grassc 3.15.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -848,6 +848,103 @@ func TestCmdTestCacheSkipUnchanged(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(fresh, ".grass-test-cache.json")); !os.IsNotExist(err) {
 		t.Fatalf("fresh no-cache created a cache file (stat err=%v)", err)
+	}
+}
+
+// TestCmdTestCacheCompileInputsAndMerge — v3.15.1:
+// the three cache MEDIUMs. Compile inputs are hashed
+// (CC, grass.policy), a deps failure evicts, and
+// concurrent runs merge deltas instead of writing
+// back a stale snapshot.
+func TestCmdTestCacheCompileInputsAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t)}
+	writeFile(t, dir, "a_test.grass",
+		"fn main() { print(assert(1 == 1, \"one\")) }\n")
+	cachePath := filepath.Join(dir, ".grass-test-cache.json")
+
+	code, stdout, _ := runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("first code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("second code=%d stdout:\n%s", code, stdout)
+	}
+
+	// CC is a compile input: a pass recorded under cc
+	// must not hit under CC=/bin/false.
+	code, stdout, _ = runGrass(t, bin,
+		append(env, "CC=/bin/false"), "test", dir)
+	if code != 1 || strings.Contains(stdout, "CACHED ") ||
+		!strings.Contains(stdout, "FAIL ") {
+		t.Fatalf("CC change code=%d stdout:\n%s", code, stdout)
+	}
+
+	// grass.policy beside the test is a compile input:
+	// an invalid one after a pass reruns and fails.
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("repass code=%d stdout:\n%s", code, stdout)
+	}
+	writeFile(t, dir, "grass.policy", "not a policy {\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 1 || strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("invalid policy code=%d stdout:\n%s", code, stdout)
+	}
+	if err := os.Remove(filepath.Join(dir, "grass.policy")); err != nil {
+		t.Fatalf("remove policy: %v", err)
+	}
+
+	// A deps failure (missing import) evicts: restoring
+	// the source reruns, never resurrects CACHED.
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("repass2 code=%d stdout:\n%s", code, stdout)
+	}
+	writeFile(t, dir, "a_test.grass",
+		"import \"missing.grass\"\nfn main() { print(1) }\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 1 || !strings.Contains(stdout, "FAIL ") {
+		t.Fatalf("deps break code=%d stdout:\n%s", code, stdout)
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil || strings.Contains(string(raw), `"a_test.grass"`) {
+		t.Fatalf("deps failure did not evict err=%v cache:\n%s", err, raw)
+	}
+	writeFile(t, dir, "a_test.grass",
+		"fn main() { print(assert(1 == 1, \"one\")) }\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("restored code=%d stdout:\n%s", code, stdout)
+	}
+
+	// Concurrent single-file runs in one directory merge:
+	// neither run's entry is lost to the other's save.
+	writeFile(t, dir, "b_test.grass",
+		"fn main() { print(assert(2 == 2, \"two\")) }\n")
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+	errs := make(chan error, 2)
+	for _, name := range []string{"a_test.grass", "b_test.grass"} {
+		go func(name string) {
+			cmd := exec.Command(bin, "test", filepath.Join(dir, name))
+			cmd.Env = append(os.Environ(), env...)
+			errs <- cmd.Run()
+		}(name)
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent run: %v", err)
+		}
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil || !strings.Contains(string(raw), `"a_test.grass"`) ||
+		!strings.Contains(string(raw), `"b_test.grass"`) {
+		t.Fatalf("concurrent merge lost an entry err=%v cache:\n%s", err, raw)
 	}
 }
 

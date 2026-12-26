@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.15.0"
+const version = "3.15.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -1197,8 +1197,13 @@ func cmdVerify(args []string) int {
 // everything that decided the pass is unchanged: the
 // test file plus every transitive import (the grassc
 // deps closure, the same list `grass lock` pins), the
-// grass version, the grassc binary itself, the
-// platform, and the working directory the test ran in.
+// grass version, the grass and grassc binaries
+// themselves, the compile environment (CC as named
+// and as resolved, GRASS_GRASSC), the grass.policy
+// beside the test file, the platform, and the working
+// directory the test ran in (v3.15.1: the first cut
+// hashed only source+grassc, so an invalid policy or
+// CC=/bin/false after a pass still reported CACHED).
 // The record is .grass-test-cache.json in the tested
 // directory (or the single test file's directory):
 // {"version":1,"grass":"<version>","tests":{<path
@@ -1221,6 +1226,14 @@ func cmdVerify(args []string) int {
 // directory is not yours. A cache write failure warns
 // on stderr and changes no exit code: the cache is an
 // optimization, never a gate.
+//
+// Concurrent runs (v3.15.1): a run never writes back
+// the snapshot it loaded — that resurrected entries a
+// concurrent run had evicted for failing. It records
+// only its own deltas (passes set; failures and
+// deps/closure failures evict) and, under an advisory
+// lock on .grass-test-cache.json.lock, re-reads the
+// cache and applies the deltas to the fresh state.
 
 const testCacheName = ".grass-test-cache.json"
 
@@ -1265,13 +1278,41 @@ func loadTestCache(path string) map[string]string {
 	return cache.Tests
 }
 
-// saveTestCache writes the cache atomically (the fmt
-// writer): a failed write leaves the old cache
-// byte-identical. A symlinked cache path is refused,
-// never rewritten through.
-func saveTestCache(path string, tests map[string]string) error {
+// saveTestCache merges this run's deltas into the
+// cache as it stands now and writes the result
+// atomically (the fmt writer): a failed write leaves
+// the old cache byte-identical. A symlinked cache
+// path is refused, never rewritten through. The
+// re-read under the advisory lock is the concurrency
+// fix: entries a concurrent run set or evicted while
+// this run was testing survive, because only this
+// run's own sets/evictions are applied (v3.15.1).
+// keep bounds the merged cache to this run's entries
+// when it would pass the load cap.
+func saveTestCache(path string, sets map[string]string, evicts map[string]bool, keep map[string]bool) error {
 	if isSymlink(path) {
 		return fmt.Errorf("%s is a symlink; refusing to rewrite its target", path)
+	}
+	unlock, err := lockCacheFile(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tests := loadTestCache(path)
+	for name := range evicts {
+		delete(tests, name)
+	}
+	for name, sum := range sets {
+		tests[name] = sum
+	}
+	if len(tests) > 4096 {
+		bounded := map[string]string{}
+		for name := range keep {
+			if sum, ok := tests[name]; ok {
+				bounded[name] = sum
+			}
+		}
+		tests = bounded
 	}
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
@@ -1308,20 +1349,88 @@ func hashFileContents(path string) (string, bool) {
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
+// cacheInputs names the compile environment a pass
+// was decided under, beyond source: both binaries,
+// and the environment variables that steer the
+// compile (CC links the test binary; GRASS_GRASSC
+// picks the compiler). CC is hashed as named and as
+// resolved — CC=/bin/false must not hit a pass
+// recorded under cc, and a swapped cc binary under
+// the same name must not either.
+type cacheInputs struct {
+	grassHash  string
+	grasscHash string
+	cc         string
+}
+
+func collectCacheInputs() (cacheInputs, bool) {
+	var in cacheInputs
+	exe, err := os.Executable()
+	if err != nil {
+		return in, false
+	}
+	var ok bool
+	if in.grassHash, ok = hashFileContents(exe); !ok {
+		return in, false
+	}
+	grassc, err := findGrassc()
+	if err != nil {
+		return in, false
+	}
+	if in.grasscHash, ok = hashFileContents(grassc); !ok {
+		return in, false
+	}
+	cc := os.Getenv("CC")
+	if cc == "" {
+		cc = "cc"
+	}
+	in.cc = cc + "\x00unresolved"
+	if resolved, err := exec.LookPath(cc); err == nil {
+		sum, ok := hashFileContents(resolved)
+		if !ok {
+			return in, false
+		}
+		in.cc = cc + "\x00" + resolved + "\x00" + sum
+	}
+	return in, true
+}
+
 // testClosureHash hashes everything that decided a
 // pass (see the block comment above). Any failure —
 // deps cannot list the closure, a file cannot be read
-// — is "no hash": the test runs, and the compile
-// reports the real error.
-func testClosureHash(file, cacheDir, grasscHash, cwd string) (string, bool) {
+// — is "no hash": the test runs, the compile reports
+// the real error, and the caller evicts any recorded
+// pass (v3.15.1: a deps failure used to leave the old
+// entry in place, so restoring the source resurrected
+// a CACHED pass without a rerun).
+func testClosureHash(file, cacheDir string, in cacheInputs, cwd string) (string, bool) {
 	files, ok := depsFilesMode(file, true)
 	if !ok {
 		return "", false
 	}
 	sort.Strings(files)
 	h := sha256.New()
-	fmt.Fprintf(h, "grass-test-cache-v1\x00%s\x00%s/%s\x00%s\x00%s\x00",
-		version, runtime.GOOS, runtime.GOARCH, grasscHash, cwd)
+	fmt.Fprintf(h, "grass-test-cache-v2\x00%s\x00%s/%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+		version, runtime.GOOS, runtime.GOARCH, in.grassHash, in.grasscHash,
+		in.cc, os.Getenv("GRASS_GRASSC"), cwd)
+	// The grass.policy beside the test file is a compile
+	// input (compile() passes it to grassc when present):
+	// absent, present-with-content, and present-but-
+	// unreadable are three different states, and only
+	// the first two may hash — the third reruns so the
+	// compile reports it.
+	policyPath := filepath.Join(filepath.Dir(file), "grass.policy")
+	if _, err := os.Lstat(policyPath); err == nil {
+		data, err := readBoundedRegular(policyPath, 1024*1024)
+		if err != nil {
+			return "", false
+		}
+		fmt.Fprintf(h, "policy\x00%d\x00", len(data))
+		h.Write(data)
+		h.Write([]byte{0})
+	} else {
+		h.Write([]byte("policy\x00absent\x00"))
+	}
 	for _, f := range files {
 		data, err := readBoundedRegular(f, 32*1024*1024)
 		if err != nil {
@@ -1421,7 +1530,9 @@ func cmdTest(args []string) int {
 	// run: every test simply runs.
 	cacheDir, cachePath := "", ""
 	var cache map[string]string
-	grasscHash, cwd := "", ""
+	var inputs cacheInputs
+	inputsOK := false
+	cwd := ""
 	if !noCache {
 		base := target
 		if !info.IsDir() {
@@ -1437,10 +1548,8 @@ func cmdTest(args []string) int {
 				cwd = canon
 			}
 		}
-		if grassc, err := findGrassc(); err == nil {
-			grasscHash, _ = hashFileContents(grassc)
-		}
-		if cacheDir == "" || cwd == "" || grasscHash == "" {
+		inputs, inputsOK = collectCacheInputs()
+		if cacheDir == "" || cwd == "" || !inputsOK {
 			cacheDir = ""
 		} else {
 			cachePath = filepath.Join(cacheDir, testCacheName)
@@ -1470,12 +1579,23 @@ func cmdTest(args []string) int {
 	defer os.RemoveAll(dir)
 	passed := 0
 	cached := 0
+	// This run's cache deltas (v3.15.1): merged into
+	// the fresh on-disk state at save time, never a
+	// write-back of the loaded snapshot.
+	sets := map[string]string{}
+	evicts := map[string]bool{}
 	for i, file := range files {
 		name, hash, cacheable := "", "", false
 		if cacheDir != "" {
 			if n, ok := cacheName(file); ok {
-				if h, ok := testClosureHash(file, cacheDir, grasscHash, cwd); ok {
-					name, hash, cacheable = n, h, true
+				name = n
+				if h, ok := testClosureHash(file, cacheDir, inputs, cwd); ok {
+					hash, cacheable = h, true
+				} else {
+					// Deps/closure failure evicts: the
+					// recorded pass no longer describes
+					// a test that currently compiles.
+					evicts[name] = true
 				}
 			}
 		}
@@ -1491,8 +1611,8 @@ func cmdTest(args []string) int {
 		out := filepath.Join(dir, fmt.Sprintf("test-%d", i))
 		start := time.Now()
 		if !compile(file, out, "auto") {
-			if cacheable {
-				delete(cache, name)
+			if name != "" {
+				evicts[name] = true
 			}
 			rows = append(rows, treeEntry{label: file, suffix: "compile failed"})
 			if !style.styled() {
@@ -1511,7 +1631,8 @@ func cmdTest(args []string) int {
 		if runErr == nil {
 			passed++
 			if cacheable {
-				cache[name] = hash
+				sets[name] = hash
+				delete(evicts, name)
 			}
 			rows = append(rows, treeEntry{label: file, ok: true, suffix: elapsed})
 			if !style.styled() && !style.quiet {
@@ -1519,8 +1640,8 @@ func cmdTest(args []string) int {
 			}
 			continue
 		}
-		if cacheable {
-			delete(cache, name)
+		if name != "" {
+			evicts[name] = true
 		}
 		var details []string
 		for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
@@ -1536,24 +1657,19 @@ func cmdTest(args []string) int {
 			}
 		}
 	}
-	if cacheDir != "" {
-		// Bound the merged cache: entries for tests not
-		// in this run are kept (a single-file run must
-		// not evict a directory run's passes), but a
-		// cache past the load cap would be read back as
-		// corrupt, so it is cut to this run's entries.
-		if len(cache) > 4096 {
-			keep := map[string]string{}
-			for _, file := range files {
-				if name, ok := cacheName(file); ok {
-					if sum, ok := cache[name]; ok {
-						keep[name] = sum
-					}
-				}
+	if cacheDir != "" && (len(sets) > 0 || len(evicts) > 0) {
+		// Entries for tests not in this run are kept (a
+		// single-file run must not evict a directory
+		// run's passes); keep bounds the merged cache
+		// to this run's entries if it passes the load
+		// cap (see saveTestCache).
+		keep := map[string]bool{}
+		for _, file := range files {
+			if name, ok := cacheName(file); ok {
+				keep[name] = true
 			}
-			cache = keep
 		}
-		if err := saveTestCache(cachePath, cache); err != nil {
+		if err := saveTestCache(cachePath, sets, evicts, keep); err != nil {
 			fmt.Fprintf(os.Stderr, "grass: warning: could not write test cache %s: %v\n", cachePath, err)
 		}
 	}

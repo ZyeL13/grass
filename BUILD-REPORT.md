@@ -4617,3 +4617,46 @@ test now expects CACHED on its second run. Counts:
 forced RSS, leak-allowed 0. Phone v3.15.0 NOT
 VERIFIED: expect banner v3.15.0, Rust 298, Go 39,
 harness 615/615 rss.
+
+## 75. v3.15.1 — test-cache audit MEDIUMs fixed
+
+The v3.15.0 audit confirmed three cache-correctness
+MEDIUMs, all fixed by mechanism. (1)
+`CACHE-UNHASHED-COMPILE-INPUTS`: the closure hash
+covered source + grassc only, so an invalid
+grass.policy or CC=/bin/false after a pass still
+reported CACHED rc0, contradicting "everything that
+decided the pass". The hash (domain bumped to
+grass-test-cache-v2) now also covers the grass
+binary itself, CC as named and as resolved (path +
+binary sha256, so a swapped cc under the same name
+misses too), GRASS_GRASSC, and the grass.policy
+beside the test file — absent vs present-with-content
+hash differently, present-but-unreadable refuses to
+hash so the compile reports it. (2)
+`CACHE-DEPS-BREAK-NO-EVICT`: a deps/closure failure
+(parse error, missing import) left the recorded pass
+in place, so restoring the source resurrected CACHED
+without a rerun; any hash failure now evicts the
+entry, like compile and run failures already did.
+(3) `CACHE-CONCURRENT-NO-MERGE`: concurrent runs
+wrote back the snapshot they loaded, losing each
+other's entries and resurrecting evicted failing
+entries. A run now records only its own deltas
+(passes set; failures evict) and merges them into a
+fresh re-read under an advisory flock on
+.grass-test-cache.json.lock (left behind empty,
+gitignored; off Linux/Android the merge still
+re-reads, only serialization is missing). Cached
+hits contribute no delta, so a concurrent eviction
+is never undone by a hit. The 4096 bound applies to
+the merged state. A run with no deltas writes
+nothing.
+
+Tests: +1 Go (CC change reruns and fails, invalid
+policy reruns and fails, deps break evicts and
+restore reruns, concurrent single-file runs merge
+both entries). Counts: 338 tests (298 Rust + 40 Go),
+harness 615/615 VA + forced RSS, leak-allowed 0.
+Phone v3.15.1 NOT VERIFIED: expect banner v3.15.1,
+Rust 298, Go 40, harness 615/615 rss.

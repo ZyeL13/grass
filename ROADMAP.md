@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.15.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.15.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -617,7 +617,16 @@ test yang baca file/env/network/clock/exec wajib
 v3.15.0, Rust 298, Go 39, harness 615/615 rss).
 Detail: §74.
 
-**Yang belum:** verifikasi HP v3.15.0 (v3.8.x–v3.14.1 juga belum,
+**v3.15.1 — fix 3 MEDIUM cache:** compile inputs ikut
+ke-hash (binary grass, CC named+resolved, GRASS_GRASSC,
+grass.policy di samping test), deps failure nge-evict,
+run concurrent merge delta di bawah lock (nggak nulis
+balik snapshot basi yang nge-resurrect entry ke-evict).
+338 tes (298 Rust + 40 Go), harness 615/615. HP v3.15.1
+belum terverifikasi (expect banner v3.15.1, Rust 298,
+Go 40, harness 615/615 rss). Detail: §75.
+
+**Yang belum:** verifikasi HP v3.15.1 (v3.8.x–v3.14.1 juga belum,
 superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); contract verifier (keputusan

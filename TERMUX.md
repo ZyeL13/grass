@@ -289,9 +289,12 @@ precedence, fmt expansion tree rows; BUILD-REPORT
 skip-unchanged grass test (Blood-inspired): passes
 cached by sha256 closure hash in
 .grass-test-cache.json, corrupt cache reruns,
---no-cache bypasses (BUILD-REPORT §74). Phone v3.15.0
-NOT VERIFIED (337 tests + 615-program harness; expect
-banner v3.15.0, Rust 298, Go 39, harness 615/615;
+--no-cache bypasses (BUILD-REPORT §74). v3.15.1 fixes
+the cache audit MEDIUMs (compile inputs hashed, deps
+failure evicts, concurrent merge under lock;
+BUILD-REPORT §75). Phone v3.15.1 NOT VERIFIED (338
+tests + 615-program harness; expect banner v3.15.1,
+Rust 298, Go 40, harness 615/615;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

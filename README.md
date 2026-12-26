@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.15.0**. Repo:
+Current version: **v3.15.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -720,12 +720,17 @@ there.
 - Skip unchanged tests (v3.15, Blood-inspired): a test
   that passed is reported `CACHED` and not recompiled
   or rerun while the test file, every transitive
-  import, the grass version, the `grassc` binary, the
-  platform, and the working directory are unchanged.
+  import, the grass version, the `grass` and `grassc`
+  binaries, the compile environment (`CC` as named
+  and resolved, `GRASS_GRASSC`, the `grass.policy`
+  beside the test), the platform, and the working
+  directory are unchanged.
   Passes are recorded by sha256 closure hash in
   `.grass-test-cache.json` in the tested directory (or
   the single test file's directory); only passes are
-  recorded, a failure evicts the entry, and a missing
+  recorded, any failure (including a deps/closure
+  failure) evicts the entry, concurrent runs merge
+  their deltas under a lock, and a missing
   or corrupt cache reruns everything. `--no-cache`
   neither reads nor writes it. The hash covers source,
   not the world: a test that reads files, env, the
@@ -978,7 +983,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.15.0
+ -- 🌱 --  grass 3.15.1
   / | \   growing something reliable
 
 grass test
@@ -1028,7 +1033,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **337 automated tests** (298 Rust + 39 Go) plus a
+- **338 automated tests** (298 Rust + 40 Go) plus a
   **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1156,9 +1161,14 @@ is bounded by the evidence:
   transitive imports, grass/grassc/platform/cwd in
   the hash, `.grass-test-cache.json` in the tested
   directory, corrupt cache reruns, `--no-cache`
-  bypasses (BUILD-REPORT §74). Phone v3.15.0 NOT
-  VERIFIED (expect banner v3.15.0, Rust 298, Go 39,
-  harness 615/615 `rss`).
+  bypasses (BUILD-REPORT §74). v3.15.1 fixes the
+  v3.15 cache audit MEDIUMs: compile inputs hashed
+  (grass binary, CC named+resolved, GRASS_GRASSC,
+  grass.policy beside the test), deps failures evict,
+  concurrent runs merge deltas under a lock instead
+  of writing back a stale snapshot (BUILD-REPORT
+  §75). Phone v3.15.1 NOT VERIFIED (expect banner
+  v3.15.1, Rust 298, Go 40, harness 615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1319,7 +1329,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-337 automated tests (298 Rust + 39 Go) plus the 615-program proof
+338 automated tests (298 Rust + 40 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and
