@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.14.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.14.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.14.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.14.1", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.14.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.14.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.14.0" ||
-			lines[1] != "grassc 3.14.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.14.1" ||
+			lines[1] != "grassc 3.14.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)

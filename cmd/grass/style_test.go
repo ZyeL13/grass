@@ -6,6 +6,9 @@ package main
 // styling never writes stderr, sprout alignment literal.
 
 import (
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -149,5 +152,50 @@ func TestStylePrettyQuietIntegration(t *testing.T) {
 		!strings.Contains(stdout, "verify failed · run: grass lock "+app) ||
 		!strings.Contains(stderr, "changed lib.grass") {
 		t.Fatalf("verify drift code=%d stdout:\n%s stderr:\n%s", code, stdout, stderr)
+	}
+}
+
+// v3.14 audit LOWs: TERM=dumb wins over --pretty for the
+// sprout header (tree still renders), and an fmt batch
+// where every target fails expansion renders the errors
+// as tree rows instead of an empty tree.
+func TestStyleDumbPrettyAndExpansionTree(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t), "TERM=dumb"}
+	missing := filepath.Join(dir, "nope.grass")
+	code, stdout, stderr := runGrass(t, bin, env, "fmt", "--pretty", missing)
+	if code != 1 || strings.Contains(stdout, "🌱") ||
+		!strings.Contains(stdout, "grass fmt\n") ||
+		!strings.Contains(stdout, "└─ expansion ✗ error") ||
+		!strings.Contains(stderr, "grass: fmt target") {
+		t.Fatalf("dumb pretty expansion code=%d stdout:\n%s stderr:\n%s", code, stdout, stderr)
+	}
+}
+
+// Every shipped example must compile (v3.14 audit LOW:
+// examples/exec.grass shipped broken). grass check only:
+// examples are never run here (http/monitor would touch
+// the network and the filesystem).
+func TestExamplesCompile(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t)}
+	examples, err := filepath.Glob(filepath.Join("..", "..", "examples", "*.grass"))
+	if err != nil || len(examples) == 0 {
+		t.Fatalf("glob examples: %v (%d found)", err, len(examples))
+	}
+	examples = append(examples,
+		filepath.Join("..", "..", "examples", "modules", "main.grass"))
+	sort.Strings(examples)
+	for _, example := range examples {
+		if _, err := os.Stat(example); err != nil {
+			t.Fatalf("example %s: %v", example, err)
+		}
+		code, stdout, stderr := runGrass(t, bin, env, "check", example)
+		if code != 0 {
+			t.Fatalf("example %s does not compile: code=%d stdout:\n%s stderr:\n%s",
+				example, code, stdout, stderr)
+		}
 	}
 }

@@ -30,7 +30,10 @@ package main
 // (2), command name bold (1), sprout green, tagline dim.
 // NO_COLOR (presence, any value) keeps the sprout and
 // tree and drops color; TERM=dumb drops the header (and
-// color) on a TTY. Plain text stays fully readable:
+// color) — dumb wins over --pretty for the header, so
+// --pretty on a dumb terminal renders the tree alone
+// (v3.14 audit LOW: precedence was ambiguous). Plain
+// text stays fully readable:
 // ✓/✗ carry the meaning without color.
 
 import (
@@ -142,7 +145,7 @@ func renderTree(title string, entries []treeEntry, summary string) string {
 	}
 	color := style.color()
 	var b strings.Builder
-	if !style.quiet {
+	if term, _ := os.LookupEnv("TERM"); !style.quiet && term != "dumb" {
 		b.WriteString(sproutHeader(color))
 	}
 	b.WriteString(ansi(color, "1", title) + "\n")

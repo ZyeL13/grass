@@ -4521,5 +4521,34 @@ stderr byte-identity), dotdot cases folded into the
 fmt symlink test. Counts: 334 tests (298 Rust + 36
 Go), harness 615/615 (476 enum + 18 negative + 73
 corpus + 48 leak) VA + forced RSS, leak-allowed 0.
-Phone v3.14.0 NOT VERIFIED: expect banner v3.14.0,
-Rust 298, Go 36, harness 615/615 rss.
+Phone v3.14.0 GREEN (2026-12-26 screenshot: banner
+v3.14.0, Rust 298, Go 36, harness 615/615 rss).
+
+## 73. v3.14.1 — v3.14 audit LOW fixes
+
+Audit of v3.14.0 PASS WITH WARNINGS (phone GREEN
+scoped), no HIGH/MEDIUM, LOWs only. Fixed by class:
+EXEC-EX1, the shipped `examples/exec.grass` did not
+compile (`print(exit_code(1))`, then bare `eprint(...)`
+— neither is a statement; both are values now, the
+monitor idiom) — and the class is gated: a Go test
+compiles every `examples/*.grass` plus
+`examples/modules/main.grass` with `grass check`
+(never run: http/monitor would touch network/files),
+so a broken example cannot ship again. EXEC-EX2: when
+both exec streams breached the 4 MiB cap in one poll
+round, the second overwrote the first's failure
+classification; the first breach now classifies and
+later appends are skipped (fail-closed either way —
+the error value was never in doubt, only its name).
+Style: TERM=dumb wins over `--pretty` for the sprout
+header (tree still renders; precedence was ambiguous
+and the spec suppresses the header on dumb); fmt
+expansion errors are tree rows, so an
+all-expansion-failure batch no longer renders an
+empty tree, and the --check summary counts file rows
+only; the style usage paragraph is three lines, not
+six. Counts: 336 tests (298 Rust + 38 Go), harness
+615/615 VA + forced RSS, leak-allowed 0. Phone
+v3.14.1 NOT VERIFIED: expect banner v3.14.1,
+Rust 298, Go 38, harness 615/615 rss.

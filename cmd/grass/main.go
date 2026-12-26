@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.14.0"
+const version = "3.14.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -93,11 +93,9 @@ func usageBody(t theme) string {
   grass version
       versions and environment
 
-Report commands render a tree on a
-terminal; piped output is plain.
---pretty forces the tree, --quiet
-keeps only failures (global flags,
-or after the command).
+Report commands: tree on a terminal,
+plain when piped. --pretty forces the
+tree; --quiet keeps only failures.
 
 Ownership is reference counting
 (v2.0.0): arrays and maps are shared,
@@ -666,14 +664,18 @@ func cmdFmt(args []string) int {
 	}
 	files, errs := expandGrassTargets(targets, check)
 	failed := false
-	for _, err := range errs {
-		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
-		failed = true
-	}
 	// Styled report rows (v3.14): collected alongside the
 	// exact plain/stderr output, rendered only when
-	// styled. Plain mode prints nothing extra.
+	// styled. Plain mode prints nothing extra. Expansion
+	// errors are rows too: an all-expansion-failure batch
+	// used to render an empty tree (v3.14 audit LOW).
 	var entries []treeEntry
+	for _, err := range errs {
+		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+		entries = append(entries, treeEntry{label: "expansion", suffix: "error", details: []string{err.Error()}})
+		failed = true
+	}
+	fileEntries := 0
 	formattedCount, unchangedCount := 0, 0
 	title := "grass fmt"
 	if check {
@@ -687,8 +689,8 @@ func cmdFmt(args []string) int {
 					good++
 				}
 			}
-			s := fmt.Sprintf("%d/%d formatted", good, len(entries))
-			if bad := len(entries) - good; bad > 0 {
+			s := fmt.Sprintf("%d/%d formatted", good, fileEntries)
+			if bad := fileEntries - good; bad > 0 {
 				s += fmt.Sprintf(" · %d needs formatting", bad)
 			}
 			return s
@@ -706,6 +708,7 @@ func cmdFmt(args []string) int {
 		return strings.Join(parts, " · ")
 	}
 	for i, file := range files {
+		fileEntries++
 		if comp, bad := symlinkComponent(file); bad && !check {
 			fmt.Fprintf(os.Stderr, "grass: %s passes through the symlink %s; refusing to rewrite its target (format the real file)\n", file, comp)
 			entries = append(entries, treeEntry{label: file, suffix: "refused (symlink)", details: []string{"passes through the symlink " + comp}})

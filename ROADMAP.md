@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.14.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.14.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -587,11 +587,22 @@ style tree + sprout buat report commands (TTY saja;
 piped byte-identical kecuali `--pretty`; `--quiet`
 menyimpan kegagalan saja; NO_COLOR/TERM=dumb
 dihormati). 334 tes (298 Rust + 36 Go), harness
-615/615. HP v3.14.0 belum terverifikasi (expect
+615/615. HP v3.14.0 GREEN (screenshot 26 Des 2026:
 banner v3.14.0, Rust 298, Go 36, harness 615/615
 rss). Detail: §72.
 
-**Yang belum:** verifikasi HP v3.14.0 (v3.8.x–v3.13.1 juga belum,
+**v3.14.1 — fix LOW audit v3.14:** example exec yang
+dikirim rusak sekarang compile dan semua example
+digate tes compile; pelanggaran cap output exec
+pertama yang mengklasifikasi kegagalan; TERM=dumb
+menang atas `--pretty` buat header sprout; error
+expansion fmt tampil sebagai baris tree, bukan tree
+kosong; teks usage style dipadatkan. 336 tes
+(298 Rust + 38 Go), harness 615/615. HP v3.14.1
+belum terverifikasi (expect banner v3.14.1,
+Rust 298, Go 38, harness 615/615 rss). Detail: §73.
+
+**Yang belum:** verifikasi HP v3.14.1 (v3.8.x–v3.13.1 juga belum,
 superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); contract verifier (keputusan

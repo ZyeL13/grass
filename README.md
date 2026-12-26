@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.14.0**. Repo:
+Current version: **v3.14.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -962,7 +962,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.14.0
+ -- 🌱 --  grass 3.14.1
   / | \   growing something reliable
 
 grass test
@@ -1123,9 +1123,18 @@ is bounded by the evidence:
   and the tree + sprout terminal style for report
   commands (TTY only; piped output byte-identical
   plain unless `--pretty`; `--quiet` keeps failures;
-  BUILD-REPORT §72). Phone v3.14.0 NOT VERIFIED
-  (expect banner v3.14.0, Rust 298, Go 36, harness
-  615/615 `rss`).
+  BUILD-REPORT §72). **Phone v3.14.0 GREEN**
+  (2026-12-26 screenshot: banner v3.14.0, Rust 298,
+  Go 36, harness 615/615 `rss`). v3.14.1 fixes the
+  v3.14 audit LOWs: the shipped exec example compiles
+  (every example is now gated by a compile test),
+  the first exec output-cap breach classifies the
+  failure, TERM=dumb wins over `--pretty` for the
+  sprout header, fmt expansion errors render as tree
+  rows instead of an empty tree, and the style usage
+  text is three lines (BUILD-REPORT §73). Phone
+  v3.14.1 NOT VERIFIED (expect banner v3.14.1,
+  Rust 298, Go 38, harness 615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,

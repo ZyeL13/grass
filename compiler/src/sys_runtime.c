@@ -1374,7 +1374,12 @@ word *grass_exec(const char *cmd, const word *args) {
             if (n > 0) {
                 struct exec_buf *buf =
                     i == 0 ? &out_buf : &err_buf;
-                if (exec_buf_append(buf, chunk, (size_t)n) != 0) {
+                if (!failure &&
+                    exec_buf_append(buf, chunk, (size_t)n) != 0) {
+                    /* First cap breach classifies the
+                     * failure; the other stream draining
+                     * in the same poll round must not
+                     * overwrite it (v3.14 audit LOW). */
                     failure = i == 0
                         ? "exec failed: stdout too large (limit 4 MiB)"
                         : "exec failed: stderr too large (limit 4 MiB)";
