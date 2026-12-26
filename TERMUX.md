@@ -285,9 +285,13 @@ GREEN (2026-12-26: Rust 298, Go 36, harness 615/615
 rss). v3.14.1 fixes the v3.14 audit LOWs (example
 compile gate, exec cap classification, dumb/pretty
 precedence, fmt expansion tree rows; BUILD-REPORT
-§73). Phone v3.14.1 NOT VERIFIED (336 tests
-+ 615-program harness; expect banner v3.14.1, Rust 298,
-Go 38, harness 615/615;
+§73). Phone v3.14.1 NOT VERIFIED. v3.15.0 adds
+skip-unchanged grass test (Blood-inspired): passes
+cached by sha256 closure hash in
+.grass-test-cache.json, corrupt cache reruns,
+--no-cache bypasses (BUILD-REPORT §74). Phone v3.15.0
+NOT VERIFIED (337 tests + 615-program harness; expect
+banner v3.15.0, Rust 298, Go 39, harness 615/615;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

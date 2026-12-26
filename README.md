@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.14.1**. Repo:
+Current version: **v3.15.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -708,15 +708,31 @@ there.
   `grass: assertion failed at <file>:<line>: <msg>` to
   stderr (the file the assert was written in, imports
   included), and exits 1.
-- `grass test [file-or-dir]` — runs `*_test.grass` files
-  (directory mode: non-recursive, sorted, at most 256
-  files; each test gets a 30s timeout and 64 KiB captured
-  output), prints PASS/FAIL per file plus a summary, and
-  exits 1 when any test fails. A symlinked
-  `*_test.grass` to a regular file is followed and run;
-  a broken/non-regular one is a loud SKIP that fails
-  the run, never silently ignored (v3.12). See
-  `examples/sample_test.grass`.
+- `grass test [--no-cache] [file-or-dir]` — runs
+  `*_test.grass` files (directory mode: non-recursive,
+  sorted, at most 256 files; each test gets a 30s
+  timeout and 64 KiB captured output), prints PASS/FAIL
+  per file plus a summary, and exits 1 when any test
+  fails. A symlinked `*_test.grass` to a regular file
+  is followed and run; a broken/non-regular one is a
+  loud SKIP that fails the run, never silently ignored
+  (v3.12). See `examples/sample_test.grass`.
+- Skip unchanged tests (v3.15, Blood-inspired): a test
+  that passed is reported `CACHED` and not recompiled
+  or rerun while the test file, every transitive
+  import, the grass version, the `grassc` binary, the
+  platform, and the working directory are unchanged.
+  Passes are recorded by sha256 closure hash in
+  `.grass-test-cache.json` in the tested directory (or
+  the single test file's directory); only passes are
+  recorded, a failure evicts the entry, and a missing
+  or corrupt cache reruns everything. `--no-cache`
+  neither reads nor writes it. The hash covers source,
+  not the world: a test that reads files, env, the
+  network, the clock, or `exec` output belongs under
+  `--no-cache`, and anyone who can write the cache can
+  forge a pass, so delete it in directories that are
+  not yours.
 - `float_to_string(x)` — shortest-round-trip float text,
   byte-equal to `print(x)` without the newline, interned.
 
@@ -952,7 +968,7 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass version` | Versions of `grass` and `grassc`, plus platform and compiler path. |
 | `grass --help` | Welcome/identity frame, commands, grammar sketch. |
 | `grass fmt [--check] <file-or-dir>...` | Conservative formatter (reindent by brace depth, trim, collapse blank lines); directories expand non-recursively, `--check` reports every unformatted file without writing, `grass fmt -` formats stdin to stdout (editor hook). |
-| `grass test [file-or-dir]` | Run `*_test.grass` (non-recursive, sorted, cap 256; symlinks to regular files followed, broken ones loud SKIP). PASS/FAIL per file + summary. |
+| `grass test [--no-cache] [file-or-dir]` | Run `*_test.grass` (non-recursive, sorted, cap 256; symlinks to regular files followed, broken ones loud SKIP). PASS/FAIL/CACHED per file + summary; unchanged passes skip via `.grass-test-cache.json`. |
 | `grass lock <file>` | Pin the entry file + every transitive import by sha256 in `grass.lock` next to the entry (paths relative to it). |
 | `grass verify <file>` | Read-only: recompute the pins and report changed/added/removed drift vs `grass.lock` (exactly one JSON value; trailing garbage is malformed); writes, compiles and runs nothing. |
 
@@ -962,7 +978,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.14.1
+ -- 🌱 --  grass 3.15.0
   / | \   growing something reliable
 
 grass test
@@ -1012,7 +1028,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **334 automated tests** (298 Rust + 36 Go) plus a
+- **337 automated tests** (298 Rust + 39 Go) plus a
   **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1134,7 +1150,15 @@ is bounded by the evidence:
   rows instead of an empty tree, and the style usage
   text is three lines (BUILD-REPORT §73). Phone
   v3.14.1 NOT VERIFIED (expect banner v3.14.1,
-  Rust 298, Go 38, harness 615/615 `rss`).
+  Rust 298, Go 38, harness 615/615 `rss`). v3.15.0
+  adds skip-unchanged `grass test` (Blood-inspired):
+  passes cached by sha256 over the test file plus
+  transitive imports, grass/grassc/platform/cwd in
+  the hash, `.grass-test-cache.json` in the tested
+  directory, corrupt cache reruns, `--no-cache`
+  bypasses (BUILD-REPORT §74). Phone v3.15.0 NOT
+  VERIFIED (expect banner v3.15.0, Rust 298, Go 39,
+  harness 615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1295,7 +1319,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-334 automated tests (298 Rust + 36 Go) plus the 615-program proof
+337 automated tests (298 Rust + 39 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

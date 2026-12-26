@@ -23,3 +23,6 @@ harness/__pycache__/
 
 # test.sh concurrency lock (v2.1.4)
 .grass-test.lock.d/
+# grass test skip-unchanged cache (v3.15): per-directory
+# pass records, regenerated; never source.
+.grass-test-cache.json

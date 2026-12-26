@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.14.1"
+const version = "3.15.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -84,8 +84,9 @@ func usageBody(t theme) string {
   grass fmt [--check] <file-or-dir>...
       format .grass files in place
       (dir: non-recursive; '-' = stdin)
-  grass test [file-or-dir]
-      run *_test.grass (default: .)
+  grass test [--no-cache] [file-or-dir]
+      run *_test.grass (default: .);
+      unchanged passes are cached
   grass lock <file.grass>
       pin entry + imports in grass.lock
   grass verify <file.grass>
@@ -955,9 +956,20 @@ type lockFile struct {
 // depsFiles asks grassc for the canonical entry+imports
 // list. Diagnostics print exactly like compile errors.
 func depsFiles(input string) ([]string, bool) {
+	return depsFilesMode(input, false)
+}
+
+// depsFilesMode is depsFiles with a quiet form for the
+// test cache (v3.15): a cache lookup that cannot list
+// the closure simply does not skip, and the compile
+// that follows reports the real error — printing the
+// deps diagnostics too would say everything twice.
+func depsFilesMode(input string, quiet bool) ([]string, bool) {
 	grassc, err := findGrassc()
 	if err != nil {
-		printDiagnostics([]diagnostic{{File: input, Message: err.Error()}})
+		if !quiet {
+			printDiagnostics([]diagnostic{{File: input, Message: err.Error()}})
+		}
 		return nil, false
 	}
 	cmd := exec.Command(grassc, "deps", input)
@@ -965,23 +977,27 @@ func depsFiles(input string) ([]string, bool) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		var doc diagnosticsDoc
-		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
-			printDiagnostics(doc.Diagnostics)
-			return nil, false
+		if !quiet {
+			var doc diagnosticsDoc
+			if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
+				printDiagnostics(doc.Diagnostics)
+				return nil, false
+			}
+			msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+			if msg == "" {
+				msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
+			}
+			printDiagnostics([]diagnostic{{File: input, Message: msg}})
 		}
-		msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
-		if msg == "" {
-			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
-		}
-		printDiagnostics([]diagnostic{{File: input, Message: msg}})
 		return nil, false
 	}
 	var doc struct {
 		Files []string `json:"files"`
 	}
 	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil || len(doc.Files) == 0 {
-		fmt.Fprintf(os.Stderr, "grass: grassc deps returned no file list\n")
+		if !quiet {
+			fmt.Fprintf(os.Stderr, "grass: grassc deps returned no file list\n")
+		}
 		return nil, false
 	}
 	return doc.Files, true
@@ -1176,6 +1192,152 @@ func cmdVerify(args []string) int {
 	return 0
 }
 
+// ---- Skip unchanged tests (v3.15, Blood-inspired).
+// A test that passed is not recompiled or rerun while
+// everything that decided the pass is unchanged: the
+// test file plus every transitive import (the grassc
+// deps closure, the same list `grass lock` pins), the
+// grass version, the grassc binary itself, the
+// platform, and the working directory the test ran in.
+// The record is .grass-test-cache.json in the tested
+// directory (or the single test file's directory):
+// {"version":1,"grass":"<version>","tests":{<path
+// relative to that directory>: <sha256 closure hash>}}.
+// Only passes are recorded; a failure deletes the
+// entry. A missing, unreadable, or corrupt cache — bad
+// JSON, trailing data, wrong version, malformed hash —
+// is an empty cache: everything reruns, never a skip
+// on a guess, and the next write replaces it.
+// --no-cache neither reads nor writes it.
+//
+// The honest limit, stated: the hash covers source,
+// not the world. A test that reads files, env, the
+// network, the clock, or exec output can pass once and
+// be skipped while that world changes; such tests
+// belong under --no-cache. The cache is also only as
+// trustworthy as the directory: anyone who can write
+// it can forge a pass, exactly like a Makefile
+// timestamp — delete it (or --no-cache) when the
+// directory is not yours. A cache write failure warns
+// on stderr and changes no exit code: the cache is an
+// optimization, never a gate.
+
+const testCacheName = ".grass-test-cache.json"
+
+type testCache struct {
+	Version int               `json:"version"`
+	Grass   string            `json:"grass"`
+	Tests   map[string]string `json:"tests"`
+}
+
+// loadTestCache reads the cache strictly; any doubt is
+// an empty map (rerun everything).
+func loadTestCache(path string) map[string]string {
+	empty := map[string]string{}
+	raw, err := readBoundedRegular(path, 1024*1024)
+	if err != nil {
+		return empty
+	}
+	var cache testCache
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cache); err != nil {
+		return empty
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return empty
+	}
+	if cache.Version != 1 || cache.Grass != version || len(cache.Tests) > 4096 {
+		return empty
+	}
+	for name, sum := range cache.Tests {
+		if name == "" || strings.ContainsRune(name, 0) || len(sum) != 64 {
+			return empty
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			return empty
+		}
+	}
+	if cache.Tests == nil {
+		return empty
+	}
+	return cache.Tests
+}
+
+// saveTestCache writes the cache atomically (the fmt
+// writer): a failed write leaves the old cache
+// byte-identical. A symlinked cache path is refused,
+// never rewritten through.
+func saveTestCache(path string, tests map[string]string) error {
+	if isSymlink(path) {
+		return fmt.Errorf("%s is a symlink; refusing to rewrite its target", path)
+	}
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", path)
+		}
+		mode = info.Mode()
+	}
+	data, err := json.MarshalIndent(testCache{Version: 1, Grass: version, Tests: tests}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(path, data, mode, nil)
+}
+
+// hashFileContents streams a regular file through
+// sha256 (the grassc binary is too large to load whole
+// just to name it). Non-regular files refuse.
+func hashFileContents(path string) (string, bool) {
+	f, err := openNonblock(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", false
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+// testClosureHash hashes everything that decided a
+// pass (see the block comment above). Any failure —
+// deps cannot list the closure, a file cannot be read
+// — is "no hash": the test runs, and the compile
+// reports the real error.
+func testClosureHash(file, cacheDir, grasscHash, cwd string) (string, bool) {
+	files, ok := depsFilesMode(file, true)
+	if !ok {
+		return "", false
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	fmt.Fprintf(h, "grass-test-cache-v1\x00%s\x00%s/%s\x00%s\x00%s\x00",
+		version, runtime.GOOS, runtime.GOARCH, grasscHash, cwd)
+	for _, f := range files {
+		data, err := readBoundedRegular(f, 32*1024*1024)
+		if err != nil {
+			return "", false
+		}
+		name := f
+		if r, err := filepath.Rel(cacheDir, f); err == nil {
+			name = r
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", name, len(data))
+		h.Write(data)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
 // cmdTest (v3.11, CP6): run *_test.grass files. A test file
 // is an ordinary Grass program; assert(cond, msg) failures
 // exit 1 naming file:line. Directory mode is non-recursive,
@@ -1186,10 +1348,22 @@ func cmdVerify(args []string) int {
 // regular file is followed and run; a broken or
 // non-regular *_test.grass entry is a loud SKIP on stderr
 // (and fails the run), never silently ignored.
+// Unchanged passes are skipped via the test cache
+// (v3.15, block comment above); --no-cache runs all.
 func cmdTest(args []string) int {
 	args = parseStyleFlags(args)
+	noCache := false
+	rest := args[:0]
+	for _, a := range args {
+		if a == "--no-cache" {
+			noCache = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	args = rest
 	if len(args) > 1 {
-		fmt.Fprint(os.Stderr, "usage: grass test [file-or-dir]\n")
+		fmt.Fprint(os.Stderr, "usage: grass test [--no-cache] [file-or-dir]\n")
 		return 2
 	}
 	target := "."
@@ -1241,6 +1415,53 @@ func cmdTest(args []string) int {
 		fmt.Fprintf(os.Stderr, "grass: no *_test.grass files in %q\n", target)
 		return 2
 	}
+	// Test cache setup (v3.15): the cache lives in the
+	// tested directory, or the single file's directory.
+	// Any setup failure is "no cache", never a failed
+	// run: every test simply runs.
+	cacheDir, cachePath := "", ""
+	var cache map[string]string
+	grasscHash, cwd := "", ""
+	if !noCache {
+		base := target
+		if !info.IsDir() {
+			base = filepath.Dir(target)
+		}
+		if abs, err := filepath.Abs(base); err == nil {
+			if canon, err := filepath.EvalSymlinks(abs); err == nil {
+				cacheDir = canon
+			}
+		}
+		if wd, err := os.Getwd(); err == nil {
+			if canon, err := filepath.EvalSymlinks(wd); err == nil {
+				cwd = canon
+			}
+		}
+		if grassc, err := findGrassc(); err == nil {
+			grasscHash, _ = hashFileContents(grassc)
+		}
+		if cacheDir == "" || cwd == "" || grasscHash == "" {
+			cacheDir = ""
+		} else {
+			cachePath = filepath.Join(cacheDir, testCacheName)
+			cache = loadTestCache(cachePath)
+		}
+	}
+	// cacheName is a test's cache key: its path relative
+	// to the cache directory, as named (a symlink test
+	// keeps its own name; its closure hash still covers
+	// the target's content).
+	cacheName := func(file string) (string, bool) {
+		abs, err := filepath.Abs(file)
+		if err != nil {
+			return "", false
+		}
+		rel, err := filepath.Rel(cacheDir, abs)
+		if err != nil {
+			return "", false
+		}
+		return rel, true
+	}
 	dir, err := os.MkdirTemp("", "grass-test-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grass: could not create temp dir: %v\n", err)
@@ -1248,10 +1469,31 @@ func cmdTest(args []string) int {
 	}
 	defer os.RemoveAll(dir)
 	passed := 0
+	cached := 0
 	for i, file := range files {
+		name, hash, cacheable := "", "", false
+		if cacheDir != "" {
+			if n, ok := cacheName(file); ok {
+				if h, ok := testClosureHash(file, cacheDir, grasscHash, cwd); ok {
+					name, hash, cacheable = n, h, true
+				}
+			}
+		}
+		if cacheable && cache[name] == hash {
+			passed++
+			cached++
+			rows = append(rows, treeEntry{label: file, ok: true, suffix: "cached"})
+			if !style.styled() && !style.quiet {
+				fmt.Printf("CACHED %s\n", file)
+			}
+			continue
+		}
 		out := filepath.Join(dir, fmt.Sprintf("test-%d", i))
 		start := time.Now()
 		if !compile(file, out, "auto") {
+			if cacheable {
+				delete(cache, name)
+			}
 			rows = append(rows, treeEntry{label: file, suffix: "compile failed"})
 			if !style.styled() {
 				fmt.Printf("FAIL %s (compile)\n", file)
@@ -1268,11 +1510,17 @@ func cmdTest(args []string) int {
 		elapsed := fmt.Sprintf("%.2fs", time.Since(start).Seconds())
 		if runErr == nil {
 			passed++
+			if cacheable {
+				cache[name] = hash
+			}
 			rows = append(rows, treeEntry{label: file, ok: true, suffix: elapsed})
 			if !style.styled() && !style.quiet {
 				fmt.Printf("PASS %s\n", file)
 			}
 			continue
+		}
+		if cacheable {
+			delete(cache, name)
 		}
 		var details []string
 		for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
@@ -1288,18 +1536,46 @@ func cmdTest(args []string) int {
 			}
 		}
 	}
+	if cacheDir != "" {
+		// Bound the merged cache: entries for tests not
+		// in this run are kept (a single-file run must
+		// not evict a directory run's passes), but a
+		// cache past the load cap would be read back as
+		// corrupt, so it is cut to this run's entries.
+		if len(cache) > 4096 {
+			keep := map[string]string{}
+			for _, file := range files {
+				if name, ok := cacheName(file); ok {
+					if sum, ok := cache[name]; ok {
+						keep[name] = sum
+					}
+				}
+			}
+			cache = keep
+		}
+		if err := saveTestCache(cachePath, cache); err != nil {
+			fmt.Fprintf(os.Stderr, "grass: warning: could not write test cache %s: %v\n", cachePath, err)
+		}
+	}
 	if style.styled() {
 		sort.Slice(rows, func(i, j int) bool { return rows[i].label < rows[j].label })
 		summary := fmt.Sprintf("%d/%d passed", passed, len(files))
 		if failed := len(files) - passed; failed > 0 {
 			summary += fmt.Sprintf(" · %d failed", failed)
 		}
+		if cached > 0 {
+			summary += fmt.Sprintf(" · %d cached", cached)
+		}
 		if skipped > 0 {
 			summary += fmt.Sprintf(" · %d skipped", skipped)
 		}
 		printTree("grass test", rows, summary)
 	} else if !style.quiet {
-		fmt.Printf("%d/%d tests passed\n", passed, len(files))
+		if cached > 0 {
+			fmt.Printf("%d/%d tests passed (%d cached)\n", passed, len(files), cached)
+		} else {
+			fmt.Printf("%d/%d tests passed\n", passed, len(files))
+		}
 	}
 	if passed != len(files) || skipped > 0 {
 		return 1

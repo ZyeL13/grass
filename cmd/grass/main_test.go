@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.14.1") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.14.1", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.15.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.15.0", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.14.1\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.15.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.14.1" ||
-			lines[1] != "grassc 3.14.1" ||
+		if len(lines) != 4 || lines[0] != "grass 3.15.0" ||
+			lines[1] != "grassc 3.15.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -744,8 +744,110 @@ func TestCmdTestSymlinkFollowedBrokenLoud(t *testing.T) {
 	code, stdout, stderr := runGrass(t, bin, []string{"GRASS_GRASSC=" + grassc}, "test", dir)
 	if code != 1 || !strings.Contains(stderr, "SKIP ") ||
 		!strings.Contains(stderr, "broken_test.grass") ||
-		!strings.Contains(stdout, "1/1 tests passed") {
+		!strings.Contains(stdout, "CACHED ") ||
+		!strings.Contains(stdout, "1/1 tests passed (1 cached)") {
 		t.Fatalf("broken code=%d stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+}
+
+// TestCmdTestCacheSkipUnchanged — v3.15: an unchanged
+// pass (test file + transitive imports) is skipped as
+// CACHED; an import change reruns exactly its
+// dependents; a failure evicts the entry; a corrupt
+// cache reruns everything; --no-cache neither reads
+// nor writes the cache.
+func TestCmdTestCacheSkipUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t)}
+	writeFile(t, dir, "lib.grass", "fn double(x) => x * 2\n")
+	writeFile(t, dir, "a_test.grass",
+		"import \"lib.grass\"\nfn main() { print(assert(double(2) == 4, \"double\")) }\n")
+	writeFile(t, dir, "b_test.grass",
+		"fn main() { print(assert(1 == 1, \"one\")) }\n")
+	cachePath := filepath.Join(dir, ".grass-test-cache.json")
+
+	code, stdout, _ := runGrass(t, bin, env, "test", dir)
+	if code != 0 || strings.Count(stdout, "PASS ") != 2 ||
+		!strings.Contains(stdout, "2/2 tests passed") ||
+		strings.Contains(stdout, "cached") {
+		t.Fatalf("first code=%d stdout:\n%s", code, stdout)
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil || !strings.Contains(string(raw), `"a_test.grass"`) ||
+		!strings.Contains(string(raw), `"b_test.grass"`) {
+		t.Fatalf("cache file err=%v content:\n%s", err, raw)
+	}
+
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || strings.Count(stdout, "CACHED ") != 2 ||
+		strings.Contains(stdout, "PASS ") ||
+		!strings.Contains(stdout, "2/2 tests passed (2 cached)") {
+		t.Fatalf("second code=%d stdout:\n%s", code, stdout)
+	}
+
+	// Import change: a reruns and fails, b stays cached,
+	// and a's entry is evicted.
+	writeFile(t, dir, "lib.grass", "fn double(x) => x * 3\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 1 || !strings.Contains(stdout, "FAIL ") ||
+		!strings.Contains(stdout, "a_test.grass") ||
+		strings.Count(stdout, "CACHED ") != 1 ||
+		!strings.Contains(stdout, "1/2 tests passed (1 cached)") {
+		t.Fatalf("import change code=%d stdout:\n%s", code, stdout)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil || strings.Contains(string(raw), `"a_test.grass"`) ||
+		!strings.Contains(string(raw), `"b_test.grass"`) {
+		t.Fatalf("cache after fail err=%v content:\n%s", err, raw)
+	}
+
+	// Restoring the import reruns a (entry was evicted),
+	// it does not resurrect the old pass.
+	writeFile(t, dir, "lib.grass", "fn double(x) => x * 2\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || strings.Count(stdout, "PASS ") != 1 ||
+		strings.Count(stdout, "CACHED ") != 1 {
+		t.Fatalf("restored code=%d stdout:\n%s", code, stdout)
+	}
+
+	// Corrupt cache: everything reruns, exit still 0,
+	// and the cache is rewritten valid.
+	if err := os.WriteFile(cachePath, []byte("not json{"), 0o644); err != nil {
+		t.Fatalf("corrupt cache: %v", err)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || strings.Count(stdout, "PASS ") != 2 ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("corrupt code=%d stdout:\n%s", code, stdout)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil || !strings.Contains(string(raw), `"a_test.grass"`) {
+		t.Fatalf("cache after corrupt err=%v content:\n%s", err, raw)
+	}
+
+	// --no-cache runs everything and leaves the cache
+	// byte-identical.
+	code, stdout, _ = runGrass(t, bin, env, "test", "--no-cache", dir)
+	if code != 0 || strings.Count(stdout, "PASS ") != 2 ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("no-cache code=%d stdout:\n%s", code, stdout)
+	}
+	after, err := os.ReadFile(cachePath)
+	if err != nil || string(after) != string(raw) {
+		t.Fatalf("no-cache rewrote cache err=%v\nbefore:\n%s\nafter:\n%s", err, raw, after)
+	}
+
+	// --no-cache in a fresh directory creates no cache.
+	fresh := t.TempDir()
+	writeFile(t, fresh, "only_test.grass",
+		"fn main() { print(assert(2 == 2, \"two\")) }\n")
+	code, stdout, _ = runGrass(t, bin, env, "test", "--no-cache", fresh)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("fresh no-cache code=%d stdout:\n%s", code, stdout)
+	}
+	if _, err := os.Stat(filepath.Join(fresh, ".grass-test-cache.json")); !os.IsNotExist(err) {
+		t.Fatalf("fresh no-cache created a cache file (stat err=%v)", err)
 	}
 }
 

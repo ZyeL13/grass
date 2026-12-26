@@ -4552,3 +4552,68 @@ six. Counts: 336 tests (298 Rust + 38 Go), harness
 615/615 VA + forced RSS, leak-allowed 0. Phone
 v3.14.1 NOT VERIFIED: expect banner v3.14.1,
 Rust 298, Go 38, harness 615/615 rss.
+
+## 74. v3.15.0 — skip unchanged tests (Blood-inspired)
+
+`grass test` no longer recompiles and reruns a test
+whose pass cannot have changed. The idea is Blood's
+(anomalyco/blood, pre-alpha): skip unchanged tests so
+the agent loop stays fast. Grass's version is bounded
+by what Grass can prove changed: the cache key is a
+sha256 over the test file plus every transitive
+import — the `grassc deps` closure, the same list
+`grass lock` pins, so the cache can never disagree
+with the compiler about what a test is made of — plus
+the grass version, the grassc binary's own sha256,
+the platform, and the working directory. A hit is
+reported `CACHED` (tree: `✓ cached`, summary counts
+it: `2/2 tests passed (2 cached)`), counts as passed,
+and compiles and runs nothing.
+
+The record is `.grass-test-cache.json` in the tested
+directory (single-file mode: the file's directory):
+`{"version":1,"grass":"3.15.0","tests":{<path relative
+to that directory>: <closure hash>}}`, written
+atomically through the fmt writer, mode preserved, a
+symlinked cache path refused. Only passes are
+recorded; a compile or run failure evicts the entry,
+so restoring the old source reruns instead of
+resurrecting the old pass. Entries for tests outside
+the current run are kept (a single-file run must not
+evict a directory run's passes), bounded at 4096.
+A missing, unreadable, or corrupt cache — bad JSON,
+trailing data, unknown fields, wrong version,
+malformed hash — is an empty cache: everything
+reruns and the next write replaces it. Corrupt means
+rerun, never skip on a guess. A cache write failure
+warns on stderr and changes no exit code; the cache
+is an optimization, never a gate. `--no-cache`
+neither reads nor writes it. `.gitignore` covers the
+cache file.
+
+The honest limit, stated in README and the code: the
+hash covers source, not the world. A test that reads
+files, env, the network, the clock, or `exec` output
+can pass once and be skipped while that world
+changes; such tests belong under `--no-cache`. Anyone
+who can write the cache can forge a pass, exactly
+like a Makefile timestamp; delete it in directories
+that are not yours. Concurrent runs race the atomic
+rename, last writer wins, lost entries simply rerun.
+Rejected: mtime keys (clock skew and same-second
+edits lie; content hash is the lockfile mechanism
+already trusted), caching failures (a failure must
+stay loud and current), a global cache directory
+(the record belongs next to the tests it describes,
+visible and deletable), caching compiled binaries
+(skip means skip; a binary cache is a different
+feature with its own staleness surface).
+
+Tests: +1 Go (cache skip, import-change rerun of
+exactly the dependent, failure eviction, corrupt
+rerun, --no-cache read/write abstinence); the symlink
+test now expects CACHED on its second run. Counts:
+337 tests (298 Rust + 39 Go), harness 615/615 VA +
+forced RSS, leak-allowed 0. Phone v3.15.0 NOT
+VERIFIED: expect banner v3.15.0, Rust 298, Go 39,
+harness 615/615 rss.

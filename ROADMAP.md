@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.14.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.15.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -602,7 +602,22 @@ kosong; teks usage style dipadatkan. 336 tes
 belum terverifikasi (expect banner v3.14.1,
 Rust 298, Go 38, harness 615/615 rss). Detail: §73.
 
-**Yang belum:** verifikasi HP v3.14.1 (v3.8.x–v3.13.1 juga belum,
+**v3.15.0 — skip unchanged tests (Blood-inspired):**
+`grass test` nge-skip test yang pass dan nggak berubah:
+hash sha256 atas file test + semua import transitif
+(closure `grassc deps`, sama kayak `grass lock`) +
+versi grass + binary grassc + platform + cwd, dicatat
+di `.grass-test-cache.json` di direktori yang dites.
+Cuma pass yang dicatat, failure nge-evict entry, cache
+corrupt = rerun semua, `--no-cache` nggak baca/nggak
+nulis. Batas jujur: hash nutup source, bukan dunia —
+test yang baca file/env/network/clock/exec wajib
+`--no-cache`. 337 tes (298 Rust + 39 Go), harness
+615/615. HP v3.15.0 belum terverifikasi (expect banner
+v3.15.0, Rust 298, Go 39, harness 615/615 rss).
+Detail: §74.
+
+**Yang belum:** verifikasi HP v3.15.0 (v3.8.x–v3.14.1 juga belum,
 superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
 JSON (`json_del`, belum diputuskan); contract verifier (keputusan
