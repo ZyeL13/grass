@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.16.0"
+const version = "3.18.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -91,6 +91,12 @@ func usageBody(t theme) string {
       pin entry + imports in grass.lock
   grass verify <file.grass>
       read-only check against grass.lock
+  grass verify-contract [--yes] <preview.json>
+      offline preview of a contract call;
+      never signs, never sends
+  grass lsp
+      language server (stdio):
+      diagnostics, hover, completion
   grass version
       versions and environment
 
@@ -1786,6 +1792,10 @@ func run(args []string) int {
 		return cmdLock(args[1:])
 	case "verify":
 		return cmdVerify(args[1:])
+	case "verify-contract":
+		return cmdVerifyContract(args[1:])
+	case "lsp":
+		return cmdLSP(args[1:])
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":

@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.16.0**. Repo:
+Current version: **v3.18.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -798,10 +798,72 @@ there.
   a Go test fails if either file's keyword list
   differs from the 81 lexer keywords in either
   direction (missing or stale).
-- No LSP (rejected in BUILD-REPORT §69): `grassc` has
-  no check-only mode, so diagnostics per keystroke
-  would link a binary each time, and hover/completion
-  need compiler internals that are not exposed.
+- LSP-lite (v3.17): `grass lsp` speaks the Language
+  Server Protocol over stdio — diagnostics, hover and
+  completion, nothing else advertised. The §69
+  rejection reason is gone because `grassc` now has a
+  read-only check mode: `grassc diagnose <file>` takes
+  the entry source on stdin (an editor's unsaved
+  buffer), resolves imports relative to the document
+  path, lexes/parses/merges/typechecks, and prints
+  JSON diagnostics — no codegen, no link, no
+  execution, no file written. Go stays the shell
+  (framing, lifecycle, UTF-16 position conversion);
+  Rust stays the brain (every diagnostic is grassc's;
+  there is no Go parser). Full-sync documents only,
+  `file://` URIs only, bounds stated: 4 MiB messages,
+  1 MiB documents, 32 open documents, 100 diagnostics
+  per round, 128 completion items, a 15s diagnose
+  deadline. Hover/completion cover the 81 lexer
+  keywords/builtins (gated against the lexer both
+  ways) plus symbols declared in the open document
+  (bounded scan, first declaration wins, not
+  scope- or type-aware; imported symbols are not
+  offered). Diagnostics in an imported file publish
+  under that file's URI and clear when fixed.
+  Malformed framing/JSON is a clean JSON-RPC error;
+  an oversize message is discarded and answered, the
+  server keeps serving. Editor wiring and the exact
+  rejected scope (definition/references/rename/
+  formatting/code actions/workspace symbols,
+  incremental sync, untitled buffers) are in
+  `editors/README.md` and BUILD-REPORT §77.
+- Contract verifier (v3.18): `grass verify-contract
+  <preview.json>` previews a proposed EVM contract
+  call offline and read-only — the last item in the
+  queue. One strict JSON object (unknown/duplicate
+  fields and trailing data refused; secret-looking
+  fields — private key, seed, password — refused
+  loudly, because this tool never handles them):
+  `chain_id`, `to` (mixed-case must carry a valid
+  EIP-55 checksum; the zero address is refused),
+  `value_wei` (canonical decimal string, shown also
+  as exact ether), `function` + `args` and/or raw
+  `calldata` (when both are given they must agree
+  byte-for-byte; supplied calldata is decoded
+  canonical-only, padding and offsets included),
+  optional `gas_limit` (checked against the
+  intrinsic minimum), optional `expected_codehash`
+  vs supplied `deployed_code` (compared locally;
+  without the code it is stated NOT checked — there
+  is no RPC). ABI subset: address, bool, uintN,
+  intN, bytesN, bytes, string, one-dimensional
+  arrays of static types; tuples and nested/dynamic
+  arrays are refused, never guessed. Keccak-256 is
+  pure Go in the CLI (standard library only), pinned
+  by known vectors. The preview always prints in
+  full, plain and deterministic (`--quiet` never
+  suppresses a safety surface); the verdict needs
+  acknowledgement — type the last 6 hex of the
+  calldata hash on a terminal, or explicit `--yes`
+  for scripts; a non-terminal without `--yes` is
+  refused. Exit 0 acknowledged, 1 verification
+  failed/refused, 2 usage. It never signs and never
+  sends: no wallet, no RPC, no network code path.
+  Example: `examples/contract-preview.json`
+  (gated by a test). Design, threat model, bounds
+  and rejected scope (signing/sending/RPC/source
+  verification/wallet) in BUILD-REPORT §78.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -932,7 +994,9 @@ miscompile:
   `json_del` for object keys landed in v3.16), package
   manager, shell exec/subprocess (argv-only `exec` landed
   in v3.14), HTTP methods beyond GET and POST-JSON, gzip
-  bodies, LSP, `grass test` (landed v3.11), `main:` as an
+  bodies, LSP (LSP-lite landed v3.17: diagnostics/
+  hover/completion only), `grass test` (landed
+  v3.11), `main:` as an
   entry point (`fn main()` stays), a user-facing `clone()`
   (landed v3.16; sharing stays the default semantics),
   codegen optimisations
@@ -998,6 +1062,8 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass test [--no-cache] [file-or-dir]` | Run `*_test.grass` (non-recursive, sorted, cap 256; symlinks to regular files followed, broken ones loud SKIP). PASS/FAIL/CACHED per file + summary; unchanged passes skip via `.grass-test-cache.json`. |
 | `grass lock <file>` | Pin the entry file + every transitive import by sha256 in `grass.lock` next to the entry (paths relative to it). |
 | `grass verify <file>` | Read-only: recompute the pins and report changed/added/removed drift vs `grass.lock` (exactly one JSON value; trailing garbage is malformed); writes, compiles and runs nothing. |
+| `grass lsp` | Language Server Protocol over stdio (LSP-lite): full-sync diagnostics from `grassc diagnose` on the unsaved buffer, hover, completion. No arguments; stdout is protocol-only. |
+| `grass verify-contract [--yes] <preview.json>` | Offline, read-only preview of a proposed EVM contract call: EIP-55 target, exact value, selector/ABI/calldata agreement, codehash vs supplied code. Never signs, never sends, no wallet/RPC/network; acknowledgement is the last 6 hex of the calldata hash (or explicit `--yes`). |
 
 **Terminal style: tree + sprout (v3.14).** Report commands
 (`test`, `fmt`, `lock`, `verify`, `build`, `check`) render a
@@ -1005,7 +1071,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.16.0
+ -- 🌱 --  grass 3.18.0
   / | \   growing something reliable
 
 grass test
@@ -1055,7 +1121,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **341 automated tests** (301 Rust + 40 Go) plus a
+- **348 automated tests** (303 Rust + 45 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1195,8 +1261,20 @@ is bounded by the evidence:
   v3.16.0 adds `clone(x)` (deep copy of arrays/maps/JSON,
   sharing inside the value preserved, no aliasing of the
   original) and functional `json_del(obj, key)`
-  (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED (expect
-  banner v3.16.0, Rust 301, Go 40, harness 618/618 `rss`).
+  (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED.
+  v3.17.0 adds LSP-lite (`grass lsp`: stdio JSON-RPC
+  diagnostics/hover/completion over the new read-only
+  `grassc diagnose` stdin-buffer check; bounds and
+  rejected scope in BUILD-REPORT §77). Phone v3.17.0
+  NOT VERIFIED (expect banner v3.17.0, Rust 303,
+  Go 45, harness 618/618 `rss`). v3.18.0 adds the
+  contract verifier (`grass verify-contract`:
+  offline read-only preview of a proposed EVM call,
+  EIP-55/selector/ABI/calldata/codehash checks,
+  typed-hash acknowledgement, never signs or sends;
+  BUILD-REPORT §78) — the last item in the queue.
+  Phone v3.18.0 NOT VERIFIED (expect banner v3.18.0,
+  Rust 303, Go 51, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1305,9 +1383,13 @@ variables cannot take those names.
 Implementation choices, in service of the identity above — not
 the identity itself:
 
-- The **CLI** (`grass run/build/check/fmt/version`, diagnostics
-  rendering, build orchestration) is a small Go program
-  (`cmd/grass/`). It never parses Grass code.
+- The **CLI** (`grass run/build/check/fmt/test/lock/verify/
+  lsp/version`, diagnostics rendering, build
+  orchestration) is a small Go program (`cmd/grass/`).
+  It never parses Grass code to decide validity; the
+  LSP shell's only language-shaped data is the gated
+  keyword table and a bounded declaration scan for
+  hover/completion hints.
 - The **compiler** (`grassc`: lexer → parser → AST → type
   inference/HIR → reference-count placement → Grass IR → codegen)
   is a Rust program (`compiler/`). The CLI invokes it as a plain
@@ -1344,7 +1426,7 @@ grass/
 ├── compiler/            Rust compiler core (crate `grassc`)
 │   └── src/             lexer, parser, types, rc, ir, codegen,
 │                        json/http/sys/float_runtime.c, diag
-├── editors/             vim + nano syntax highlighting (CP7)
+├── editors/             vim + nano highlighting (CP7) + LSP-lite wiring
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
@@ -1358,7 +1440,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-341 automated tests (301 Rust + 40 Go) plus the 618-program proof
+348 automated tests (303 Rust + 45 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

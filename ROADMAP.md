@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.16.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.18.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -639,10 +639,66 @@ urutan sisa dipertahankan, depth dihitung ulang.
 belum terverifikasi (expect banner v3.16.0, Rust 301,
 Go 40, harness 618/618 rss). Detail: §76.
 
-**Yang belum:** verifikasi HP v3.16.0 (v3.8.x–v3.15.1 juga belum,
+**v3.17.0 — LSP-lite:** `grass lsp` (stdio JSON-RPC,
+Content-Length framing): initialize/shutdown/exit,
+full-sync didOpen/didChange/didClose,
+publishDiagnostics, hover, completion. Diagnostik
+dari mode read-only baru `grassc diagnose <file>`
+(source buffer unsaved via stdin, import relatif ke
+path dokumen, lex/parse/merge/typecheck, JSON out —
+nggak codegen/link/run/nulis file), jadi alasan
+penolakan LSP di §69 (nggak ada check-only mode)
+gugur. Go tetap shell, Rust tetap otak; hover/
+completion dari tabel 81 keyword (tergate ke lexer
+dua arah) + simbol deklarasi di dokumen terbuka
+(scan terbatas, nggak scope/type-aware, simbol
+import nggak ditawarkan). Bound dinyatakan: message
+4 MiB, dokumen 1 MiB, 32 dokumen terbuka, 100
+diagnostik/round, 128 completion, deadline diagnose
+15 detik, URI `file://` saja, posisi UTF-16
+(kolom grassc itu scalar Unicode 1-based, dikonversi
+lewat teks baris). Scope ditolak dinyatakan:
+definition/references/rename/formatting/code
+action/workspace symbol, incremental sync, buffer
+untitled. 348 tes (303 Rust + 45 Go), harness
+618/618. HP v3.17.0 belum terverifikasi (expect
+banner v3.17.0, Rust 303, Go 45, harness 618/618
+rss). Detail: §77.
+
+**v3.18.0 — contract verifier:** `grass verify-contract
+<preview.json> [--yes]`, terakhir di antrian. Preview
+offline read-only panggilan kontrak EVM yang diusulkan:
+satu objek JSON strict (field tak dikenal/duplikat,
+trailing data, dan field mirip secret — private key,
+seed, password — ditolak keras; tool ini nggak pernah
+memegang secret), `chain_id`, `to` (mixed-case wajib
+checksum EIP-55 valid, alamat nol ditolak),
+`value_wei` string desimal kanonis (ditampilkan juga
+sebagai ether eksak), `function`+`args` dan/atau
+`calldata` mentah (keduanya wajib sepakat byte-per-
+byte; calldata yang diberikan didecode canonical-only
+termasuk padding/offset), `gas_limit` opsional (dicek
+terhadap minimum intrinsik), `expected_codehash` vs
+`deployed_code` yang diberikan (dibandingkan lokal;
+tanpa code dinyatakan NOT checked — nggak ada RPC).
+Subset ABI: address, bool, uintN, intN, bytesN, bytes,
+string, array satu dimensi elemen statis; tuple dan
+array bersarang/dinamis ditolak, nggak ditebak.
+Keccak-256 pure Go di CLI (stdlib saja), dipin vektor
+dikenal. Preview selalu tampil penuh, plain,
+deterministik (`--quiet` nggak menyembunyikan surface
+keamanan); verdict butuh acknowledgement — ketik 6 hex
+terakhir hash calldata di terminal, atau `--yes`
+eksplisit buat script; non-terminal tanpa `--yes`
+ditolak. Exit 0/1/2. Nggak pernah sign, nggak pernah
+kirim: nggak ada wallet, RPC, atau jalur network.
+354 tes (303 Rust + 51 Go), harness 618/618. HP
+v3.18.0 belum terverifikasi (expect banner v3.18.0,
+Rust 303, Go 51, harness 618/618 rss). Detail: §78.
+
+**Yang belum:** verifikasi HP v3.18.0 (v3.8.x–v3.17.0 juga belum,
 superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
-hapus elemen array JSON (belum diputuskan); contract verifier (keputusan
-terpisah dari CP8).
+hapus elemen array JSON (belum diputuskan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

@@ -294,9 +294,16 @@ the cache audit MEDIUMs (compile inputs hashed, deps
 failure evicts, concurrent merge under lock;
 BUILD-REPORT §75). v3.16.0 adds clone(x) deep copy
 (arrays/maps/JSON, sharing preserved) and functional
-json_del (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED
-(341 tests + 618-program harness; expect banner v3.16.0,
-Rust 301, Go 40, harness 618/618;
+json_del (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED.
+v3.17.0 adds LSP-lite (`grass lsp` stdio diagnostics/
+hover/completion over read-only `grassc diagnose`;
+BUILD-REPORT §77). Phone v3.17.0 NOT VERIFIED.
+v3.18.0 adds the contract verifier (`grass
+verify-contract`: offline read-only EVM call preview,
+never signs or sends; BUILD-REPORT §78). Phone
+v3.18.0 NOT VERIFIED
+(354 tests + 618-program harness; expect banner v3.18.0,
+Rust 303, Go 51, harness 618/618;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

@@ -1,19 +1,23 @@
-# Editor support (CP7, v3.12.0)
+# Editor support (CP7 v3.12.0; LSP-lite v3.17.0)
 
 Syntax highlighting for the editors that exist where Grass
-runs — vim and nano in Termux — plus the formatter hook
-editors need. No LSP: see BUILD-REPORT §69 for why a
-diagnostics-only server was rejected (grassc has no
-check-only mode, so every keystroke would link a binary;
-hover/completion would need compiler internals that are
-not exposed).
+runs — vim and nano in Termux — the formatter hook
+editors need, and LSP-lite: `grass lsp`, a minimal
+Language Server over stdio (diagnostics, hover,
+completion). BUILD-REPORT §69 rejected an LSP because
+grassc had no check-only mode (every keystroke would
+link a binary); v3.17 adds that mode (`grassc diagnose`,
+buffer on stdin, read-only), so the rejection reason
+is gone and the small server exists. §77 states the
+design, bounds and rejected scope.
 
 Keyword lists in both files mirror
-`compiler/src/lexer.rs` (79 keywords). The Go test
+`compiler/src/lexer.rs` (81 keywords). The Go test
 `TestEditorHighlightingCoversLexerKeywords` parses the
 lexer and fails if any keyword is missing from either
 file, so highlighting cannot silently drift behind the
-language.
+language. The LSP hover/completion keyword table is
+gated the same way (`TestLSPKeywordTableCoversLexer`).
 
 ## vim (Termux: `pkg install vim`)
 
@@ -55,3 +59,52 @@ braces inside them do not count. Unchanged files are not
 rewritten. A symlinked file is refused for in-place
 formatting (format the real file); `--check` reads
 through it.
+
+## LSP-lite (`grass lsp`, v3.17.0)
+
+Any LSP client that can launch a stdio server can use
+it. The server advertises exactly: full-sync document
+open/change/close, publishDiagnostics, hover,
+completion, UTF-16 positions. Diagnostics are
+grassc's own, computed on the unsaved buffer with
+imports resolved relative to the document; the server
+never executes the program, never touches the
+network, and never writes a file. Bounds: 4 MiB
+messages, 1 MiB documents, 32 open documents, 100
+diagnostics per round, 128 completion items, 15s
+diagnose deadline, `file://` URIs only (untitled
+buffers are not served). Hover/completion cover the
+81 keywords/builtins plus symbols declared in the
+open document (not scope/type-aware; imported symbols
+are not offered). No definition/references/rename/
+formatting/code actions/workspace symbols — unknown
+requests get MethodNotFound, honestly.
+
+Generic client shape (command + filetype):
+
+```json
+{ "command": "grass", "args": ["lsp"], "filetypes": ["grass"] }
+```
+
+Neovim (built-in LSP client; run from the project
+root, or set `root_dir` to it):
+
+```lua
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "grass",
+  callback = function(args)
+    vim.lsp.start({
+      name = "grass lsp",
+      cmd = { "grass", "lsp" },
+      root_dir = vim.fn.getcwd(),
+    }, { bufnr = args.buf })
+  end,
+})
+```
+
+`grass` must be on PATH (or use its absolute path in
+`cmd`), and `grassc` must be findable by `grass` the
+usual way (`$GRASS_GRASSC`, next to the binary, PATH).
+The protocol is tested by speaking framed JSON-RPC to
+the real binary in the Go suite; no specific editor
+integration is claimed as tested.

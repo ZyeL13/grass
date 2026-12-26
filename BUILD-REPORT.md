@@ -4740,3 +4740,317 @@ harness 618/618 (476 enum + 18 negative + 74
 corpus + 50 leak) VA + forced RSS, leak-allowed 0.
 Phone v3.16.0 NOT VERIFIED: expect banner v3.16.0,
 Rust 301, Go 40, harness 618/618 rss.
+
+## 77. v3.17.0 — LSP-lite (grass lsp + grassc diagnose)
+
+On zyel's order (2026-12-26, "Antriin lsp, terakhir
+contact verifier" — LSP first, contract verifier
+last; the verifier is not in this version). §69
+rejected an LSP for one stated reason: grassc had no
+check-only mode, so diagnostics per keystroke would
+link a binary each time, and hover/completion would
+need unexposed compiler internals. Both halves are
+answered without exposing internals: a read-only
+diagnose mode in the compiler, and hover/completion
+from a gated keyword table plus declared symbols.
+
+Design (Go shell, Rust brain, as everywhere):
+
+- `grassc diagnose <input.grass>` (new): entry source
+  on stdin, JSON diagnostics on stdout always, exit 0
+  clean / 1 with diagnostics / 2 usage. It is exactly
+  the front half of compile — lex, parse, merge
+  imports, typecheck — on the same large-stack thread
+  shape, with no codegen, no link, no execution and
+  no file written. The input path names the document:
+  the buffer is diagnosed instead of the file on disk
+  (unsaved edits count, the saved file is never read
+  for the entry), imports resolve relative to the
+  document's directory through the existing bounded
+  loader (depth 16, 64 files, 32 MiB/file, 64 MiB
+  total), and diagnostics name the document or the
+  imported file that owns them (per-function file
+  tracking from CP3). Stdin is read bounded (32 MiB
+  cap+1, UTF-8 checked). Stated limits: errors only
+  codegen/link could find (missing `cc`, OpenSSL link
+  failure) are out of scope — diagnose answers "does
+  this source check", not "does it link here"; a
+  not-yet-saved document has no canonical path, so an
+  import cycle back to it fails as an unreadable
+  import instead of a named cycle (an existing
+  document's canonical path still seeds cycle
+  detection). `diagnose` takes only the input path;
+  `-o`/`--policy`/`--mode`/`--diagnostics-json` are
+  usage errors (output is always JSON), and `deps`
+  now rejects `--mode` too instead of ignoring it.
+- `grass lsp` (new, cmd/grass/lsp.go): stdio JSON-RPC
+  with Content-Length framing. Advertised exactly:
+  full-sync open/change/close, publishDiagnostics,
+  hover, completion, UTF-16 positions, serverInfo.
+  Lifecycle per spec: requests before initialize get
+  -32002, a second initialize and requests after
+  shutdown get -32600, unknown requests -32601
+  MethodNotFound, unknown notifications dropped,
+  exit code 0 only when shutdown preceded exit (or a
+  clean EOF after shutdown), else 1. Diagnostics are
+  grassc's via `grassc diagnose` per open/change —
+  no Go parser decides validity, no temp file (buffer
+  on stdin), no network, no program execution, no
+  user file written. Diagnostics in an imported file
+  publish under that file's `file://` URI and are
+  cleared when a later round is clean or the document
+  closes; the document itself always publishes (empty
+  clears), with its version. Hover/completion: the 81
+  lexer keywords/builtins (signature + explanation;
+  table gated against lexer.rs both ways like the
+  editor lists) plus symbols declared in the open
+  document (`fn name(params)`, `let [mut] name`,
+  `name :=`, `for name in`, parameters) from a
+  bounded lexical scan that skips strings/comments.
+  Completion is prefix-filtered, label-sorted,
+  deduplicated and capped; hover inside a string or
+  comment is null.
+- Positions: grassc columns are 1-based Unicode
+  scalar (char) columns — verified in the lexer
+  (one char per advance) and pinned by a Rust test
+  with an astral character before the error — and
+  LSP positions are UTF-16 code units, so ranges are
+  converted through the actual line text in both
+  directions (diagnostic range out, hover/completion
+  position in; a position inside a surrogate pair
+  clamps to that scalar). For an imported file the
+  line text is a bounded read (2 MiB) used only for
+  column conversion; past that, scalar columns are
+  published as-is (exact for ASCII lines, stated).
+
+Bounds (all clean errors/diagnostics, never a panic
+or unbounded allocation): header block 8 KiB,
+message body 4 MiB (an oversize body up to 64 MiB is
+discarded in bounded chunks, answered -32600, and
+the server keeps serving; past 64 MiB it answers and
+exits rather than discarding an unbounded stream on
+trust; malformed/missing/duplicate Content-Length
+and truncated framing answer once and exit 1),
+document 1 MiB and 32 open documents (refusals
+publish a limit diagnostic on the document instead of
+silence that looks like a clean file; the document
+is not held, hover/completion answer null/empty),
+100 diagnostics per round, message text 2000 runes,
+512 declared symbols (names ≤128 bytes, ≤64 params
+in a detail), 128 completion items (isIncomplete
+when capped), diagnose deadline 15s (child killed,
+diagnostic says so), diagnose output capture 1 MiB.
+URIs are `file://` only (empty/localhost host,
+absolute path, no query/fragment); other schemes are
+ignored, not served. A ranged (incremental) change
+is dropped whole — full sync was advertised, and
+applying a ranged change as a full replace would
+corrupt the buffer. Malformed JSON is -32700 and the
+stream stays in sync; batch arrays, non-object
+messages, bad ids and wrong jsonrpc versions are
+-32600; invalid hover/completion params are -32602.
+
+Rejected scope, stated: definition, references,
+rename, formatting (grass fmt - already exists),
+code actions, document/workspace symbols, semantic
+tokens, incremental sync, save notifications,
+untitled/non-file buffers, multi-root/workspace
+features, completion resolve/snippets, and
+scope-/type-aware completion (declared-symbol scan
+is lexical, first declaration wins, imported symbols
+not offered — hover on an imported function name is
+null, its diagnostics still publish). No editor
+extension is shipped; editors/README.md carries the
+generic client shape and a Neovim snippet:
+
+```lua
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "grass",
+  callback = function(args)
+    vim.lsp.start({
+      name = "grass lsp",
+      cmd = { "grass", "lsp" },
+      root_dir = vim.fn.getcwd(),
+    }, { bufnr = args.buf })
+  end,
+})
+```
+
+The protocol is tested by speaking framed JSON-RPC
+to the real binary; no specific editor integration
+is claimed as tested. The contract verifier remains
+queued last, untouched by this version.
+
+Tests: +2 Rust (diagnose checks the unsaved buffer
+over a broken saved file and vice versa, imports
+relative to the document, unsaved-new-document,
+import error naming the import; diagnose/deps
+argument rejection and the scalar-column pin) and
++5 Go (framed session against the real binary +
+grassc: capabilities, diagnostic appear/clear on
+change/close, hover declared+builtin, sorted
+completion with exact count, shutdown/exit 0, saved
+file byte-identical and no litter; malformed/
+oversize/lifecycle incl. fatal framing; bounds and
+document rules incl. import publish/clear, ranged
+change dropped, completion cap, exact diagnose call
+count; UTF-16 conversion both directions; keyword
+table gated both ways). Counts: 348 tests (303 Rust
++ 45 Go), harness 618/618 VA + forced RSS,
+leak-allowed 0. Phone v3.17.0 NOT VERIFIED: expect
+banner v3.17.0, Rust 303, Go 45, harness 618/618 rss.
+
+## 78. v3.18.0 — contract verifier (grass verify-contract)
+
+On zyel's order (2026-12-26, "Antriin lsp, terakhir
+contact verifier" — LSP first in §77, the contract
+verifier last; this is that last item). The problem
+it answers: a contract call drafted by an agent or
+copied from a post is opaque bytes by the time it
+reaches a wallet — wrong chain, one mistyped address
+character, a selector that is not the function named,
+calldata that does not encode the arguments shown, a
+value with three extra zeros. `grass verify-contract
+<preview.json> [--yes]` checks the call byte-for-byte
+offline and shows exactly what would be signed
+elsewhere, before a human takes it to a wallet.
+
+Design (Go shell only; grassc untouched except the
+version bump — no language surface changes):
+
+- Preview-only, safety first. The command NEVER
+  signs and NEVER sends. There is no wallet, no
+  private-key/seed/password handling, no RPC and no
+  network code path at all; a test scans the source
+  for net/exec/write surface and asserts a run
+  leaves no files behind, so preview-only is a
+  property of the code, not a promise in the output.
+  Input carrying secret-looking fields (private_key,
+  seed_phrase, mnemonic, password, api_key, and kin,
+  at any nesting level) is refused loudly with the
+  reason, not a bare unknown-field error: their
+  presence means the file was not meant for a preview
+  tool. What cannot be known offline is said, not
+  smoothed over: an expected_codehash without
+  deployed_code is printed NOT checked, an unlisted
+  chain_id's name is "not verified offline", a
+  calldata-only selector is "unverified".
+- Input: one strict JSON object in a bounded regular
+  file (256 KiB, the existing bounded reader).
+  Unknown fields, duplicate keys (a token pre-scan;
+  the decoder alone would silently keep the last),
+  trailing data, nesting past 32 and non-object top
+  values are errors. Fields: chain_id (plain integer
+  > 0; float/exponent forms refused), to (0x + 40
+  hex; mixed-case must carry a valid EIP-55
+  checksum, all-lower/all-upper accepted with a
+  not-checksummed warning, the zero address refused
+  fail-closed), value_wei (canonical decimal string
+  below 2^256 — no sign, fraction, exponent, hex or
+  leading zeros; rendered also as exact ether, no
+  float ever touches it), function + args and/or
+  calldata (0x hex; 1-3 byte calldata refused),
+  gas_limit (optional), expected_codehash and
+  deployed_code (optional).
+- Agreement checks, the point of the tool: the
+  selector is keccak256(signature)[0:4] over the
+  exact signature text (spaces and non-canonical
+  aliases like uint for uint256 refused, because
+  they hash to a different function). function+args
+  encodes canonically; if calldata is also supplied
+  it must equal selector+encoding byte-for-byte.
+  function+calldata without args decodes the
+  arguments canonical-only — offsets exactly where
+  the encoder puts them, tails contiguous, lengths
+  bounded, address/bool/uint/int/bytesN padding and
+  sign extension exact, no trailing bytes — then
+  re-encodes and compares, so the previewed call is
+  the supplied call. calldata alone previews with an
+  unverified-selector warning; neither is a plain
+  transfer, warned as such. gas_limit must clear the
+  intrinsic minimum (21000 + 4/zero byte + 16/nonzero
+  byte of calldata) and a 30,000,000 sanity cap.
+  expected_codehash vs supplied deployed_code (cap
+  24,576 bytes, the EIP-170 limit) compares locally;
+  empty supplied code warns the target holds no
+  contract. Warnings also cover non-zero value,
+  zero-address arguments and missing gas_limit.
+- ABI subset, stated: address, bool, uintN/intN
+  (N = 8..256 step 8), bytesN (1..32), bytes,
+  string, and one-dimensional arrays (dynamic or
+  fixed) of static element types. Tuples, nested
+  arrays and arrays of dynamic types are refused,
+  never guessed. Arguments are JSON values with
+  precision-safe shapes: uint/int as decimal strings
+  (a JSON number is refused), address/bytes as 0x
+  hex strings (address arguments checksum-validated
+  too), bool as a JSON boolean, string as a string.
+  Bounds: 64 parameters, 256 array elements, 4096
+  string bytes, 8192 bytes-arg bytes, 32 KiB
+  calldata, 512 signature characters.
+- Keccak-256 is implemented in pure Go in the CLI
+  (cmd/grass/contract.go): the CLI is standard-
+  library only and golang.org/x/crypto is not
+  vendored, so legacy-Keccak padding (0x01, not NIST
+  SHA3's 0x06) is hand-rolled and pinned by known
+  vectors (empty, "abc", the 135/136-byte padding
+  edge, a 200-byte multi-block input cross-checked
+  against an independent implementation, and the
+  ERC-20 transfer/approve/balanceOf selectors).
+- Acknowledgement gate: the preview always prints
+  in full, plain and deterministic, piped or not —
+  --pretty/--quiet are accepted for CLI consistency
+  but never restyle or suppress a safety surface.
+  The verdict ("PREVIEW ONLY — not signed, not
+  sent") prints only after acknowledgement: typing
+  the last 6 hex characters of the calldata hash on
+  a terminal (stdin and stdout both TTYs), or an
+  explicit --yes for scripts. A non-terminal without
+  --yes is refused even if the token is piped in;
+  a wrong token or EOF is refused; the preview is
+  shown either way, the verdict is not. Exit codes:
+  0 acknowledged, 1 verification failed or refused,
+  2 usage. `examples/contract-preview.json` is the
+  worked example, gated by a test that verifies it
+  end to end.
+
+Threat model, stated: the preview file is untrusted
+(agent-drafted or copied), so parsing is strict and
+bounded and every ambiguity fails closed. The tool
+defends against drafting/copying errors and against
+a described call differing from the encoded call. It
+does not defend against a malicious contract (what
+the call does on-chain is out of scope), a wrong
+chain_id the user believes is right, code at the
+target differing from supplied deployed_code (only
+an RPC could check, and there is none), or a human
+acknowledging without reading — the typed hash
+fragment forces eyes onto the hash, it cannot force
+comprehension. Rejected scope: signing, sending,
+wallet/key handling of any kind, RPC or any network
+check, source verification, simulation/eth_call,
+gas estimation, ABI-file input, tuples and the
+wider ABI, EIP-712 typed data, and non-EVM chains.
+Each would either move the tool toward custody or
+toward trusting a network answer; both are the
+opposite of its job.
+
+Tests: +6 Go (keccak vectors incl. selectors;
+valid preview over every supported type family with
+value/codehash/warnings, calldata-only and plain-
+transfer shapes, shipped example gated; calldata
+decode path plus encode/decode round-trip;
+30-case rejection table — bad checksum, zero
+address, value float/hex/leading-zero/overflow,
+selector and calldata/args mismatch, non-canonical
+padding, trailing calldata, secret fields top-level
+and nested, unknown/duplicate/trailing, tuple/alias/
+nested-array, uint-as-number, width overflows, gas
+below intrinsic and absurd, codehash mismatch — and
+oversize file; yes-gate terminal accept/wrong/EOF,
+non-terminal refusal, --yes, usage exit 2; never-
+signs source scan, no files left, --quiet cannot
+suppress). Counts: 354 tests (303 Rust + 51 Go),
+harness 618/618 VA + forced RSS, leak-allowed 0.
+Phone v3.18.0 NOT VERIFIED: expect banner v3.18.0,
+Rust 303, Go 51, harness 618/618 rss.

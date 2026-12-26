@@ -3,6 +3,8 @@
 //! Usage:
 //!   grassc compile <input.grass> -o <output> [--diagnostics-json]
 //!   grassc deps <input.grass>  (JSON list of merged files, CP8)
+//!   grassc diagnose <input.grass>  (source on stdin, JSON
+//!     diagnostics on stdout; read-only check, v3.17 LSP-lite)
 //!   grassc --version
 //!   grassc --help
 //!
@@ -26,15 +28,16 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.16.0";
+const VERSION: &str = "3.18.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.16.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + clone/json_del + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.18.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
          \x20 grassc deps <input.grass>  (JSON list of merged files)\n\
+         \x20 grassc diagnose <input.grass>  (source on stdin, JSON diagnostics; read-only)\n\
          \x20 grassc --version\n\
          \x20 grassc --help\n\
          \n\
@@ -445,6 +448,27 @@ fn load_program_with_files(
     input: &Path,
     display: &str,
 ) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
+    load_program_source_with_files(input, display, None)
+}
+
+/// load_program_with_files with an entry-source override
+/// (v3.17, LSP-lite): the entry text comes from the
+/// caller (an editor's unsaved buffer, via `grassc
+/// diagnose` stdin) instead of the file on disk, while
+/// `input` still names the document, so imports resolve
+/// relative to the document's directory and diagnostics
+/// name the document path. The override counts against
+/// the same file/byte bounds as a file read. If the
+/// document exists on disk its canonical path still
+/// seeds cycle detection, so an import cycle back to
+/// the entry is caught; a not-yet-saved document has no
+/// canonical path, and an import naming it fails as an
+/// unreadable import (stated limit, BUILD-REPORT §77).
+fn load_program_source_with_files(
+    input: &Path,
+    display: &str,
+    entry_source: Option<String>,
+) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut loader = Loader {
         visited: std::collections::HashSet::new(),
         stack: Vec::new(),
@@ -459,7 +483,48 @@ fn load_program_with_files(
         loader.files.push(canonical.clone());
         loader.stack.push((canonical, display.to_string()));
     }
-    let source = loader.read_source(input, display)?;
+    let source = match entry_source {
+        Some(source) => {
+            loader.file_count += 1;
+            if loader.file_count > MAX_MODULE_FILES {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    0,
+                    0,
+                    format!(
+                        "too many imported files (limit {} files per program)",
+                        MAX_MODULE_FILES
+                    ),
+                )]);
+            }
+            if source.len() as u64 > MAX_MODULE_BYTES {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    0,
+                    0,
+                    format!(
+                        "file too large: {} bytes (limit {} bytes)",
+                        source.len(),
+                        MAX_MODULE_BYTES
+                    ),
+                )]);
+            }
+            loader.total_bytes += source.len() as u64;
+            if loader.total_bytes > MAX_TOTAL_BYTES {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    0,
+                    0,
+                    format!(
+                        "imported sources too large in total (limit {} bytes)",
+                        MAX_TOTAL_BYTES
+                    ),
+                )]);
+            }
+            source
+        }
+        None => loader.read_source(input, display)?,
+    };
     let tokens = lexer::lex(display, &source).map_err(|d| vec![d])?;
     let mut program = ast::parse(display, &tokens).map_err(|d| vec![d])?;
     let dir = input
@@ -536,6 +601,98 @@ fn compile_file_inner(
     Ok(decisions)
 }
 
+/// Read-only diagnostics (v3.17, LSP-lite): lex, parse,
+/// merge imports and typecheck the entry source the
+/// caller supplied — no codegen, no link, no execution,
+/// no file written. This is the check-only mode whose
+/// absence made §69 reject an LSP (every keystroke
+/// would have linked a binary); it is exactly the front
+/// half of `compile_file_inner`, so the diagnostics are
+/// the compiler's own, never a second parser's. Errors
+/// only codegen/link could find (a missing `cc`, an
+/// OpenSSL link failure) are out of scope by design:
+/// diagnose answers "does this source check", not "does
+/// it link on this machine". Runs on the same
+/// large-stack thread shape as compile: the parser caps
+/// nesting at 256, and debug frames at that depth need
+/// more than a default stack.
+fn diagnose_source(input: &Path, source: String) -> Vec<Diagnostic> {
+    let input = input.to_path_buf();
+    let work = move || {
+        let display = input.display().to_string();
+        let program = match load_program_source_with_files(&input, &display, Some(source)) {
+            Ok((program, _)) => program,
+            Err(diags) => return diags,
+        };
+        match types::typecheck(&display, &program) {
+            Ok(_) => Vec::new(),
+            Err(diags) => diags,
+        }
+    };
+    match std::thread::Builder::new()
+        .name("grassc-diagnose".to_string())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(work)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(diags) => diags,
+            Err(_) => vec![Diagnostic::new(
+                "",
+                0,
+                0,
+                "internal error: compiler thread panicked",
+            )],
+        },
+        Err(_) => vec![Diagnostic::new(
+            "",
+            0,
+            0,
+            "internal error: could not start compiler thread",
+        )],
+    }
+}
+
+/// Read the diagnose entry source from stdin, bounded
+/// (v3.17): at most MAX_MODULE_BYTES, the same cap a
+/// module file gets, read as cap+1 so an oversize
+/// stream is a clean diagnostic, never an unbounded
+/// allocation. Invalid UTF-8 is a diagnostic too —
+/// source is text, and the lexer works on chars.
+fn read_diagnose_stdin(display: &str) -> Result<String, Vec<Diagnostic>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .take(MAX_MODULE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            vec![Diagnostic::new(
+                display,
+                0,
+                0,
+                format!("could not read source from stdin: {}", e),
+            )]
+        })?;
+    if buf.len() as u64 > MAX_MODULE_BYTES {
+        return Err(vec![Diagnostic::new(
+            display,
+            0,
+            0,
+            format!(
+                "source too large: over {} bytes (limit {} bytes)",
+                MAX_MODULE_BYTES, MAX_MODULE_BYTES
+            ),
+        )]);
+    }
+    String::from_utf8(buf).map_err(|_| {
+        vec![Diagnostic::new(
+            display,
+            0,
+            0,
+            "source is not valid UTF-8 (Grass source is UTF-8 text)",
+        )]
+    })
+}
+
 /// `{"diagnostics":[],"decisions":[]}` — decisions are always
 /// empty under reference counting; the shape is kept for the Go CLI.
 fn success_json(decisions: &[rc::Decision]) -> String {
@@ -581,6 +738,13 @@ enum Action {
     /// writes nothing. The Go CLI hashes these files
     /// for `grass lock` / `grass verify`.
     Deps { input: PathBuf },
+    /// Read-only diagnostics for an editor buffer
+    /// (v3.17, LSP-lite): entry source on stdin, the
+    /// input path names the document (imports resolve
+    /// relative to it), JSON diagnostics on stdout,
+    /// exit 0 when clean and 1 with diagnostics.
+    /// Writes nothing, links nothing, runs nothing.
+    Diagnose { input: PathBuf },
 }
 
 /// Parse the command line (excluding argv[0]). The error string is
@@ -620,6 +784,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     let mut i = 0usize;
     let mut as_json = false;
     let mut mode = rc::Mode::Auto;
+    let mut mode_set = false;
     let mut policy_path: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -629,6 +794,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         match args[i].as_str() {
             "--diagnostics-json" => as_json = true,
             "--mode" => {
+                mode_set = true;
                 i += 1;
                 if i >= args.len() {
                     return Err(
@@ -656,6 +822,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             }
             "compile" if command.is_none() => command = Some("compile".to_string()),
             "deps" if command.is_none() => command = Some("deps".to_string()),
+            "diagnose" if command.is_none() => command = Some("diagnose".to_string()),
             "-o" => {
                 i += 1;
                 if i >= args.len() {
@@ -671,8 +838,10 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                 ));
             }
             other
-                if matches!(command.as_deref(), Some("compile") | Some("deps"))
-                    && input.is_none() =>
+                if matches!(
+                    command.as_deref(),
+                    Some("compile") | Some("deps") | Some("diagnose")
+                ) && input.is_none() =>
             {
                 input = Some(PathBuf::from(other));
             }
@@ -687,7 +856,10 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         i += 1;
     }
 
-    if !matches!(command.as_deref(), Some("compile") | Some("deps")) {
+    if !matches!(
+        command.as_deref(),
+        Some("compile") | Some("deps") | Some("diagnose")
+    ) {
         return Err(usage());
     }
     let input = match input {
@@ -701,13 +873,22 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         }
     };
     if command.as_deref() == Some("deps") {
-        if output.is_some() || as_json || policy_path.is_some() {
+        if output.is_some() || as_json || policy_path.is_some() || mode_set {
             return Err(format!(
                 "grassc: error: 'deps' takes only an input file\n{}\n",
                 usage()
             ));
         }
         return Ok(Action::Deps { input });
+    }
+    if command.as_deref() == Some("diagnose") {
+        if output.is_some() || as_json || policy_path.is_some() || mode_set {
+            return Err(format!(
+                "grassc: error: 'diagnose' takes only an input file (source on stdin)\n{}\n",
+                usage()
+            ));
+        }
+        return Ok(Action::Diagnose { input });
     }
     let output = match output {
         Some(p) => p,
@@ -802,6 +983,22 @@ fn main() -> ExitCode {
                     emit(&diags, true);
                     ExitCode::from(1)
                 }
+            }
+        }
+        Ok(Action::Diagnose { input }) => {
+            // Always JSON, clean or not: the LSP shell
+            // parses one shape. Exit 1 exactly when the
+            // diagnostics list is non-empty.
+            let display = input.display().to_string();
+            let diags = match read_diagnose_stdin(&display) {
+                Ok(source) => diagnose_source(&input, source),
+                Err(diags) => diags,
+            };
+            emit(&diags, true);
+            if diags.is_empty() {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
             }
         }
         Err(msg) => {
@@ -9063,5 +9260,84 @@ fn main() {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn diagnose_checks_unsaved_buffer_and_relative_imports() {
+        // v3.17 LSP-lite: the entry text is the caller's
+        // buffer, not the file on disk — a clean buffer
+        // over a broken saved file diagnoses clean, a
+        // broken buffer over a clean saved file reports
+        // the buffer's error at the document path, and
+        // imports still resolve relative to the document.
+        // Nothing is written: no output binary appears.
+        let dir = test_dir("diagnose-buffer");
+        write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
+        let input = write_source(&dir, "main.grass", "fn main() { print(nope) }\n");
+        let clean = "import \"lib.grass\"\nfn main() { print(double(21)) }\n";
+        let diags = diagnose_source(&input, clean.to_string());
+        assert!(
+            diags.is_empty(),
+            "clean buffer must diagnose clean: {diags:?}"
+        );
+        // The saved file is untouched and still broken:
+        // diagnose read the buffer, never the disk entry.
+        let saved = std::fs::read_to_string(&input).unwrap();
+        assert!(saved.contains("nope"), "saved file changed: {saved:?}");
+        let broken = "import \"lib.grass\"\nfn main() { print(double(\"x\")) }\n";
+        let diags = diagnose_source(&input, broken.to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].file, input.display().to_string());
+        assert_eq!(diags[0].line, 2);
+        // A document that does not exist yet (unsaved new
+        // file) still diagnoses, imports relative to its
+        // would-be directory.
+        let fresh = dir.join("fresh.grass");
+        let diags = diagnose_source(&fresh, clean.to_string());
+        assert!(diags.is_empty(), "unsaved new doc: {diags:?}");
+        // An error inside an imported file names that file.
+        write_source(&dir, "lib.grass", "fn double(x) => x + \"s\"\n");
+        let diags = diagnose_source(&input, clean.to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(
+            diags[0].file.ends_with("lib.grass"),
+            "import error must name the import: {diags:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnose_args_and_column_semantics() {
+        // diagnose takes only the document path; output,
+        // policy, mode and --diagnostics-json (the output
+        // is always JSON) are usage errors, like deps.
+        assert!(matches!(
+            parse_args(&["diagnose".into(), "main.grass".into()]),
+            Ok(Action::Diagnose { .. })
+        ));
+        for bad in [
+            vec!["diagnose"],
+            vec!["diagnose", "main.grass", "-o", "x"],
+            vec!["diagnose", "main.grass", "--diagnostics-json"],
+            vec!["diagnose", "main.grass", "--mode", "auto"],
+            vec!["diagnose", "main.grass", "--policy", "grass.policy"],
+            vec!["deps", "main.grass", "--mode", "auto"],
+        ] {
+            let args: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&args).is_err(), "{bad:?} must be rejected");
+        }
+        // Column semantics the LSP shell converts from:
+        // 1-based Unicode scalar (char) columns, not
+        // bytes and not UTF-16 units. The emoji before
+        // the error is one scalar (two UTF-16 units,
+        // four bytes): the unknown name starts at
+        // scalar column 25 on its line.
+        let dir = test_dir("diagnose-column");
+        let input = dir.join("main.grass");
+        let src = "fn main() { print(\"\u{1f331}\" + nope) }\n";
+        let diags = diagnose_source(&input, src.to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!((diags[0].line, diags[0].column), (1, 25), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
