@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.18.0**. Repo:
+Current version: **v3.18.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -742,17 +742,21 @@ there.
   or rerun while the test file, every transitive
   import, the grass version, the `grass` and `grassc`
   binaries, the compile environment (`CC` as named
-  and resolved, `GRASS_GRASSC`, the `grass.policy`
-  beside the test), the platform, and the working
-  directory are unchanged.
+  and resolved — present-empty `CC=''` is not absent
+  `CC`, v3.18.1 — `GRASS_GRASSC`, the driver/linker/
+  loader variables the C toolchain consults, and the
+  `grass.policy` beside the test), the platform, and
+  the working directory are unchanged.
   Passes are recorded by sha256 closure hash in
   `.grass-test-cache.json` in the tested directory (or
   the single test file's directory); only passes are
   recorded, any failure (including a deps/closure
   failure) evicts the entry, concurrent runs merge
-  their deltas under a lock, and a missing
-  or corrupt cache reruns everything. `--no-cache`
-  neither reads nor writes it. The hash covers source,
+  their deltas under a lock (bounded wait: a stuck
+  holder costs a warning, never a hung run), and a
+  missing or corrupt cache reruns everything.
+  `--no-cache` neither reads nor writes it. The hash
+  covers source,
   not the world: a test that reads files, env, the
   network, the clock, or `exec` output belongs under
   `--no-cache`, and anyone who can write the cache can
@@ -1071,7 +1075,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.18.0
+ -- 🌱 --  grass 3.18.1
   / | \   growing something reliable
 
 grass test
@@ -1121,7 +1125,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **348 automated tests** (303 Rust + 45 Go) plus a
+- **356 automated tests** (303 Rust + 53 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1273,8 +1277,16 @@ is bounded by the evidence:
   EIP-55/selector/ABI/calldata/codehash checks,
   typed-hash acknowledgement, never signs or sends;
   BUILD-REPORT §78) — the last item in the queue.
-  Phone v3.18.0 NOT VERIFIED (expect banner v3.18.0,
-  Rust 303, Go 51, harness 618/618 `rss`).
+  Phone v3.18.0 GREEN scoped (2026-12-27: banner
+  v3.18.0, Rust 303, Go 51, harness 618/618 `rss`).
+  v3.18.1 fixes the v3.18 audit MEDIUM + LOWs:
+  present-empty `CC=''` no longer hashes as absent
+  (it masked a linker failure behind CACHED), the
+  driver/linker/loader environment is hashed, the
+  cache lock wait is bounded, and the stale 348
+  test count is corrected (BUILD-REPORT §79).
+  Phone v3.18.1 NOT VERIFIED (expect banner
+  v3.18.1, Rust 303, Go 53, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1440,7 +1452,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-348 automated tests (303 Rust + 45 Go) plus the 618-program proof
+356 automated tests (303 Rust + 53 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

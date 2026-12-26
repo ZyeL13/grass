@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.18.0"
+const version = "3.18.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -1210,6 +1210,12 @@ func cmdVerify(args []string) int {
 // directory the test ran in (v3.15.1: the first cut
 // hashed only source+grassc, so an invalid policy or
 // CC=/bin/false after a pass still reported CACHED).
+// Environment state is hashed exactly — present-empty
+// is not absent (v3.18.1: CC='' used to normalize to
+// the unset default cc here while grassc ran "" and
+// failed, so CACHED masked a linker failure), and
+// the variables the C driver, linker, and loader
+// consult are hashed too (see driverEnvNames).
 // The record is .grass-test-cache.json in the tested
 // directory (or the single test file's directory):
 // {"version":1,"grass":"<version>","tests":{<path
@@ -1240,8 +1246,18 @@ func cmdVerify(args []string) int {
 // deps/closure failures evict) and, under an advisory
 // lock on .grass-test-cache.json.lock, re-reads the
 // cache and applies the deltas to the fresh state.
+// The lock wait is bounded (v3.18.1): a holder that
+// never releases costs a warning and no cache update,
+// never a hung test run — the cache is an
+// optimization, so giving up on it is always safe.
 
 const testCacheName = ".grass-test-cache.json"
+
+// cacheLockTimeout bounds the advisory-lock wait in
+// saveTestCache. A legitimate holder only re-reads,
+// merges, and rewrites a small JSON file, so seconds
+// of contention mean a stuck or hostile holder.
+const cacheLockTimeout = 5 * time.Second
 
 type testCache struct {
 	Version int               `json:"version"`
@@ -1299,7 +1315,7 @@ func saveTestCache(path string, sets map[string]string, evicts map[string]bool, 
 	if isSymlink(path) {
 		return fmt.Errorf("%s is a symlink; refusing to rewrite its target", path)
 	}
-	unlock, err := lockCacheFile(path + ".lock")
+	unlock, err := lockCacheFile(path+".lock", cacheLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -1362,11 +1378,64 @@ func hashFileContents(path string) (string, bool) {
 // picks the compiler). CC is hashed as named and as
 // resolved — CC=/bin/false must not hit a pass
 // recorded under cc, and a swapped cc binary under
-// the same name must not either.
+// the same name must not either. Environment state
+// is exact: present-empty is not absent (v3.18.1).
+// grassc runs CC as given and only defaults to cc
+// when CC is absent, so CC=” is a linker failure
+// the cache must not mask; the same present/absent
+// distinction is kept for every hashed variable,
+// even where the consumer treats empty as unset —
+// a needless rerun is safe, a masked failure is not.
 type cacheInputs struct {
 	grassHash  string
 	grasscHash string
 	cc         string
+	grasscEnv  string
+	driverEnv  string
+}
+
+// driverEnvNames are the environment variables the
+// compile/link/run machinery consults beyond CC and
+// GRASS_GRASSC (v3.18.1 LOW: they were unhashed, so
+// a pass could be reported CACHED under a driver
+// environment that would not reproduce it). PATH
+// finds the driver's subtools (as/ld/collect2);
+// TMPDIR and HOME place temp files and the clang
+// user config; the include/library search variables
+// steer gcc/clang header and -l resolution;
+// COMPILER_PATH/GCC_EXEC_PREFIX steer subtool and
+// specs lookup; CCC_OVERRIDE_OPTIONS and the clang
+// config dirs steer clang itself; LDEMULATION and
+// GNUTARGET steer ld; the loader variables steer
+// how cc, grassc, and the test binary load shared
+// libraries; SOURCE_DATE_EPOCH steers embedded
+// timestamps; GRASS_NO_DEDICATED_STACK is read by
+// every compiled Grass program. Make variables
+// (CFLAGS and kin) are deliberately absent: the cc
+// driver does not read them, so they cannot change
+// the outcome. Arbitrary env a test reads itself
+// stays the stated --no-cache limit.
+var driverEnvNames = []string{
+	"PATH", "TMPDIR", "HOME",
+	"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
+	"OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+	"LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+	"CCC_OVERRIDE_OPTIONS",
+	"CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR",
+	"LDEMULATION", "GNUTARGET",
+	"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT",
+	"DYLD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"SOURCE_DATE_EPOCH", "GRASS_NO_DEDICATED_STACK",
+}
+
+// envState encodes one variable's exact state:
+// absent, or present with its value (empty included).
+func envState(name string) string {
+	if value, present := os.LookupEnv(name); present {
+		return fmt.Sprintf("%s\x00present\x00%d\x00%s\x00", name, len(value), value)
+	}
+	return name + "\x00absent\x00"
 }
 
 func collectCacheInputs() (cacheInputs, bool) {
@@ -1386,18 +1455,27 @@ func collectCacheInputs() (cacheInputs, bool) {
 	if in.grasscHash, ok = hashFileContents(grassc); !ok {
 		return in, false
 	}
-	cc := os.Getenv("CC")
-	if cc == "" {
-		cc = "cc"
+	// CC exactly as grassc sees it: absent defaults to
+	// cc, present (even empty) is run as given.
+	cc, ccPresent := os.LookupEnv("CC")
+	effective := cc
+	if !ccPresent {
+		effective = "cc"
 	}
-	in.cc = cc + "\x00unresolved"
-	if resolved, err := exec.LookPath(cc); err == nil {
+	in.cc = envState("CC") + "unresolved"
+	if resolved, err := exec.LookPath(effective); err == nil {
 		sum, ok := hashFileContents(resolved)
 		if !ok {
 			return in, false
 		}
-		in.cc = cc + "\x00" + resolved + "\x00" + sum
+		in.cc = envState("CC") + resolved + "\x00" + sum
 	}
+	in.grasscEnv = envState("GRASS_GRASSC")
+	var driver strings.Builder
+	for _, name := range driverEnvNames {
+		driver.WriteString(envState(name))
+	}
+	in.driverEnv = driver.String()
 	return in, true
 }
 
@@ -1416,9 +1494,9 @@ func testClosureHash(file, cacheDir string, in cacheInputs, cwd string) (string,
 	}
 	sort.Strings(files)
 	h := sha256.New()
-	fmt.Fprintf(h, "grass-test-cache-v2\x00%s\x00%s/%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+	fmt.Fprintf(h, "grass-test-cache-v3\x00%s\x00%s/%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
 		version, runtime.GOOS, runtime.GOARCH, in.grassHash, in.grasscHash,
-		in.cc, os.Getenv("GRASS_GRASSC"), cwd)
+		in.cc, in.grasscEnv, in.driverEnv, cwd)
 	// The grass.policy beside the test file is a compile
 	// input (compile() passes it to grassc when present):
 	// absent, present-with-content, and present-but-

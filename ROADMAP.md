@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.18.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.18.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -693,11 +693,31 @@ eksplisit buat script; non-terminal tanpa `--yes`
 ditolak. Exit 0/1/2. Nggak pernah sign, nggak pernah
 kirim: nggak ada wallet, RPC, atau jalur network.
 354 tes (303 Rust + 51 Go), harness 618/618. HP
-v3.18.0 belum terverifikasi (expect banner v3.18.0,
+v3.18.0 GREEN scoped (2026-12-27: banner v3.18.0,
 Rust 303, Go 51, harness 618/618 rss). Detail: §78.
 
-**Yang belum:** verifikasi HP v3.18.0 (v3.8.x–v3.17.0 juga belum,
-superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
+**v3.18.1 — fix audit v3.18:** MEDIUM
+`CACHE-CC-EMPTY-NORMALIZATION` ditutup: `CC=''`
+(present-empty) nggak lagi ke-hash sebagai CC absent
+— grassc menjalankan `""` dan link gagal, tapi cache
+menormalisasi keduanya ke `cc` jadi CACHED nutupin
+kegagalan linker. State env sekarang eksak
+(absent vs present+value) buat semua variabel yang
+ke-hash, dan environment driver/linker/loader
+(PATH, TMPDIR, HOME, variabel search include/library
+gcc/clang, config clang, LDEMULATION/GNUTARGET,
+variabel loader, SOURCE_DATE_EPOCH,
+GRASS_NO_DEDICATED_STACK) ikut ke-hash; variabel
+make (CFLAGS dkk) sengaja nggak, driver cc nggak
+membacanya. Tunggu lock cache dibatasi 5 detik:
+holder macet = warning + cache nggak di-update,
+nggak pernah nge-hang run. Klaim tes basi 348 di
+README dikoreksi. 356 tes (303 Rust + 53 Go),
+harness 618/618. HP v3.18.1 belum terverifikasi
+(expect banner v3.18.1, Rust 303, Go 53, harness
+618/618 rss). Detail: §79.
+
+**Yang belum:** verifikasi HP v3.18.1; optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh

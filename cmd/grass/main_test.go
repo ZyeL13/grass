@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.18.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.18.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.18.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.18.1", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.18.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.18.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.18.0" ||
-			lines[1] != "grassc 3.18.0" ||
+		if len(lines) != 4 || lines[0] != "grass 3.18.1" ||
+			lines[1] != "grassc 3.18.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -945,6 +945,72 @@ func TestCmdTestCacheCompileInputsAndMerge(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), `"a_test.grass"`) ||
 		!strings.Contains(string(raw), `"b_test.grass"`) {
 		t.Fatalf("concurrent merge lost an entry err=%v cache:\n%s", err, raw)
+	}
+}
+
+// TestCmdTestCacheEmptyCCAndDriverEnv — v3.18.1:
+// present-empty CC is not absent CC (grassc runs ""
+// and the link fails; the cache used to normalize
+// both to cc and report CACHED), and the driver
+// environment (LIBRARY_PATH, PATH) is hashed, so a
+// changed driver env reruns instead of hitting.
+func TestCmdTestCacheEmptyCCAndDriverEnv(t *testing.T) {
+	dir := t.TempDir()
+	bin := buildGrass(t, dir)
+	env := []string{"GRASS_GRASSC=" + findGrasscForTest(t)}
+	writeFile(t, dir, "a_test.grass",
+		"fn main() { print(assert(1 == 1, \"one\")) }\n")
+
+	code, stdout, _ := runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("first code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("second code=%d stdout:\n%s", code, stdout)
+	}
+
+	// CC='' must rerun and fail, never hit the pass
+	// recorded under the absent-CC default.
+	code, stdout, _ = runGrass(t, bin,
+		append(env, "CC="), "test", dir)
+	if code != 1 || strings.Contains(stdout, "CACHED ") ||
+		!strings.Contains(stdout, "FAIL ") {
+		t.Fatalf("empty CC code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, env, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") {
+		t.Fatalf("repass code=%d stdout:\n%s", code, stdout)
+	}
+
+	// A driver-env change reruns (and passes: a bogus
+	// LIBRARY_PATH entry does not break the link);
+	// the same value again hits; a different value
+	// reruns again.
+	libA := append(env, "LIBRARY_PATH=/nonexistent-grass-a")
+	code, stdout, _ = runGrass(t, bin, libA, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("LIBRARY_PATH A code=%d stdout:\n%s", code, stdout)
+	}
+	code, stdout, _ = runGrass(t, bin, libA, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("LIBRARY_PATH A again code=%d stdout:\n%s", code, stdout)
+	}
+	libB := append(env, "LIBRARY_PATH=/nonexistent-grass-b")
+	code, stdout, _ = runGrass(t, bin, libB, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("LIBRARY_PATH B code=%d stdout:\n%s", code, stdout)
+	}
+
+	// PATH is hashed too (driver subtool lookup), even
+	// when the resolved cc is unchanged.
+	pathEnv := append(libB, "PATH="+os.Getenv("PATH")+":/nonexistent-grass")
+	code, stdout, _ = runGrass(t, bin, pathEnv, "test", dir)
+	if code != 0 || !strings.Contains(stdout, "PASS ") ||
+		strings.Contains(stdout, "CACHED ") {
+		t.Fatalf("PATH change code=%d stdout:\n%s", code, stdout)
 	}
 }
 

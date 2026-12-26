@@ -5054,3 +5054,77 @@ suppress). Counts: 354 tests (303 Rust + 51 Go),
 harness 618/618 VA + forced RSS, leak-allowed 0.
 Phone v3.18.0 NOT VERIFIED: expect banner v3.18.0,
 Rust 303, Go 51, harness 618/618 rss.
+
+## 79. v3.18.1 — v3.18 audit fix (empty CC, driver env, lock bound)
+
+The v3.18.0 audit (XU-20261226-005) was PASS WITH
+WARNINGS, phone GREEN scoped (2026-12-27: banner
+v3.18.0, Rust 303, Go 51, harness 618/618 `rss`),
+with one MEDIUM and three LOWs, all in or around
+the test cache. This release fixes them by class:
+
+- MEDIUM `CACHE-CC-EMPTY-NORMALIZATION`:
+  `collectCacheInputs` read CC with `os.Getenv` and
+  normalized "" to the default `cc`, while grassc
+  defaults only when CC is absent and runs a
+  present-empty CC as "" — a linker failure. A pass
+  recorded with CC absent therefore reported CACHED
+  under `CC=''`, masking the failure (the audit's
+  control run failed). Fix by class, not by special
+  case: every hashed environment variable is now
+  encoded by exact state — absent, or present with
+  its value, empty included (`envState`) — and CC
+  resolution mirrors grassc exactly (absent → `cc`,
+  present → as given). Where a consumer treats
+  empty as unset (GRASS_GRASSC), distinguishing
+  them costs at most a needless rerun; the reverse
+  direction is the one that masked failures. The
+  closure-hash domain rises to `grass-test-cache-v3`.
+- LOW driver-env unhashed: the variables the
+  compile/link/run machinery consults beyond CC and
+  GRASS_GRASSC are now hashed (`driverEnvNames`):
+  PATH (driver subtool lookup: as/ld/collect2),
+  TMPDIR and HOME (temp placement, clang user
+  config), the gcc/clang include/library search
+  variables (CPATH, C_INCLUDE_PATH,
+  CPLUS_INCLUDE_PATH, OBJC_INCLUDE_PATH,
+  OBJCPLUS_INCLUDE_PATH, LIBRARY_PATH),
+  COMPILER_PATH and GCC_EXEC_PREFIX (subtool/specs
+  lookup), CCC_OVERRIDE_OPTIONS and the clang
+  config-directory variables, LDEMULATION and
+  GNUTARGET (ld), the loader variables
+  (LD_LIBRARY_PATH, LD_PRELOAD, LD_AUDIT, and the
+  DYLD_ kin), SOURCE_DATE_EPOCH, and
+  GRASS_NO_DEDICATED_STACK (read by every compiled
+  Grass program). Make variables (CFLAGS and kin)
+  are deliberately not hashed: the cc driver does
+  not read them, so they cannot change the outcome.
+  Arbitrary env a test reads itself remains the
+  stated --no-cache limit; config files beside the
+  driver binary (clang.cfg and kin) remain
+  unhashed, bounded by the resolved-driver hash
+  plus HOME/config-dir state.
+- LOW cache lock no timeout: the advisory flock
+  blocked forever behind a stuck or hostile
+  holder, hanging a run whose tests had finished.
+  The wait is now bounded (5s, LOCK_NB polling);
+  on timeout the save warns and skips the cache
+  update — always safe, since the cache is an
+  optimization and the exit code never depended on
+  it. Off Linux/Android the lock stays a no-op and
+  the timeout has nothing to bound.
+- LOW README stale 348: the two current-count
+  claims still said 348 tests (303 Rust + 45 Go),
+  the v3.17 numbers; corrected to the exact
+  current counts. Historical per-version counts
+  (including §77's 348) are unchanged.
+
+Tests: +2 Go (empty-CC rerun-and-fail plus
+LIBRARY_PATH/PATH driver-env rerun/hit/rerun
+against the real binary and grassc; cache-lock
+timeout unit test — named error after ~100ms
+against a held lock, acquirable after release).
+Counts: 356 tests (303 Rust + 53 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. Phone
+v3.18.1 NOT VERIFIED: expect banner v3.18.1,
+Rust 303, Go 53, harness 618/618 rss.

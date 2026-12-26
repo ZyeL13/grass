@@ -301,9 +301,14 @@ BUILD-REPORT §77). Phone v3.17.0 NOT VERIFIED.
 v3.18.0 adds the contract verifier (`grass
 verify-contract`: offline read-only EVM call preview,
 never signs or sends; BUILD-REPORT §78). Phone
-v3.18.0 NOT VERIFIED
-(354 tests + 618-program harness; expect banner v3.18.0,
-Rust 303, Go 51, harness 618/618;
+v3.18.0 GREEN scoped (2026-12-27: Rust 303, Go 51,
+harness 618/618 `rss`). v3.18.1 fixes the v3.18
+audit MEDIUM + LOWs (empty-CC cache normalization,
+driver environment hashed, bounded cache lock,
+stale README count; BUILD-REPORT §79). Phone
+v3.18.1 NOT VERIFIED
+(356 tests + 618-program harness; expect banner v3.18.1,
+Rust 303, Go 53, harness 618/618;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
