@@ -1,0 +1,60 @@
+# v3.16 clone/json_del: deep copy of arrays/maps/JSON with
+# sharing inside the value preserved and no aliasing of the
+# original; functional json_del (missing key still a copy).
+# Scalar clone errors and wrong-kind fatals are Rust tests;
+# this shape is the deterministic success surface.
+fn idclone(x) => clone(x)
+
+fn main() {
+    a := [[1, 2], [3]]
+    b := clone(a)
+    inner := b[0]
+    inner[0] = 9
+    print(a[0][0])
+    print(b[0][0])
+    shared := [7]
+    pair := [shared, shared]
+    c := clone(pair)
+    cinner := c[0]
+    cinner[0] = 8
+    print(c[1][0])
+    print(shared[0])
+    m := {"x": [1], "y": [2]}
+    n := clone(m)
+    nx := n["x"]
+    nx[0] = 5
+    print(m["x"][0])
+    print(n["x"][0])
+    print(clone([1.5, 2.5]))
+    print(clone(["a", "b"]))
+    j := json_parse("{\"a\": [1, {\"b\": \"s\"}], \"c\": 2}")
+    print(clone(j))
+    print(json_del(j, "c"))
+    print(j)
+    print(json_del(j, "missing"))
+    print(idclone([4, 5]))
+    print(idclone(42))
+    s := json_set(json_obj(), "v", json_from_int(7))
+    s = json_set(s, "self", s)
+    s = json_set(s, "self2", s)
+    print(clone(s))
+    big := json_obj()
+    i := 0
+    while i < 20 {
+        big = json_set(big, concat("k", to_string(i)), json_from_int(i))
+        i = i + 1
+    }
+    d := json_del(big, "k0")
+    print(json_len(d))
+    print(json_as_int(json_get(d, "k19")))
+    print(json_has(d, "k0"))
+    print(json_len(clone(big)))
+    total := 0
+    i = 0
+    while i < 100 {
+        r := clone([[i], [i + 1]])
+        total = total + r[0][0] + r[1][0]
+        i = i + 1
+    }
+    print(total)
+}

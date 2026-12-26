@@ -293,6 +293,12 @@ pub enum HirExpr {
         ty: IrType,
         is_map: bool,
     },
+    /// `clone(x)` (v3.16): deep copy; `ty` is the argument's
+    /// type (array, map, JSON, or unproven polymorphic).
+    Clone {
+        value: Box<HirExpr>,
+        ty: IrType,
+    },
     /// The builtin `len(x)` (v0.5): array length (a load) or string
     /// length (`strlen`). Always a number.
     Len {
@@ -361,6 +367,7 @@ impl HirExpr {
             | HirExpr::Call { ty, .. }
             | HirExpr::ArrayLit { ty, .. }
             | HirExpr::Index { ty, .. }
+            | HirExpr::Clone { ty, .. }
             | HirExpr::Push { ty, .. }
             | HirExpr::MapLit { ty, .. }
             | HirExpr::JsonBuiltin { ty, .. }
@@ -392,6 +399,7 @@ impl HirExpr {
             HirExpr::ArrayLit { ty, .. } => ty.clone(),
             HirExpr::Index { ty, .. } => ty.clone(),
             HirExpr::Len { .. } => IrType::Int,
+            HirExpr::Clone { ty, .. } => ty.clone(),
             HirExpr::Push { ty, .. } => ty.clone(),
             HirExpr::MapLit { ty, .. } => ty.clone(),
             HirExpr::Has { .. } | HirExpr::Del { .. } => IrType::Bool,
@@ -1763,6 +1771,36 @@ impl Checker {
                     result_ty,
                 ))
             }
+            Expr::Clone { value, line, column } => {
+                let (hir_value, ty) = self.check_expr(value)?;
+                match self.head(&ty) {
+                    Ty::Array(_) | Ty::Map(_) | Ty::Json | Ty::Var(_) => {}
+                    Ty::Unknown => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            "clone(...) needs an array, a map or a JSON value (found a value of unknown type)",
+                        ));
+                    }
+                    other => {
+                        return Err(self.err(
+                            *line,
+                            *column,
+                            format!(
+                                "clone(...) needs an array, a map or a JSON value (found {}; numbers, strings and bools already copy freely)",
+                                self.describe(&other)
+                            ),
+                        ));
+                    }
+                }
+                Ok((
+                    HirExpr::Clone {
+                        value: Box::new(hir_value),
+                        ty: self.ir_ty(&self.head(&ty)),
+                    },
+                    ty,
+                ))
+            }
             Expr::Len { value, line, column } => {
                 let (hir_value, ty) = self.check_expr(value)?;
                 let is_string = match self.head(&ty) {
@@ -1934,6 +1972,7 @@ impl Checker {
                     JsonOp::FromFloat => (&[Ty::Float], Ty::Json),
                     JsonOp::FromBool => (&[Ty::Bool], Ty::Json),
                     JsonOp::Push => (&[Ty::Json, Ty::Json], Ty::Json),
+                    JsonOp::Del => (&[Ty::Json, Ty::Str], Ty::Json),
                     JsonOp::Set => (&[Ty::Json, Ty::Str, Ty::Json], Ty::Json),
                 };
                 let mut hir_args = Vec::new();
@@ -1976,6 +2015,14 @@ impl Checker {
                         ),
                         (JsonOp::Push, _) => format!(
                             "json_push(...) second argument (value) must be a JSON value (found {}; wrap a string/integer/float/bool with json_from_string(...)/json_from_int(...)/json_from_float(...)/json_from_bool(...), or use json_null()/json_obj()/json_arr())",
+                            ad
+                        ),
+                        (JsonOp::Del, 0) => format!(
+                            "json_del(...) first argument (object) must be a JSON value (found {}; build one with json_obj() or json_parse(...))",
+                            ad
+                        ),
+                        (JsonOp::Del, _) => format!(
+                            "json_del(...) second argument (key) must be a string (found {})",
                             ad
                         ),
                         (JsonOp::FromString, _) => format!(
@@ -2809,6 +2856,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Call { line, column, .. } => (*line, *column),
         Expr::ArrayLit { line, column, .. } => (*line, *column),
         Expr::Index { line, column, .. } => (*line, *column),
+        Expr::Clone { line, column, .. } => (*line, *column),
         Expr::Len { line, column, .. } => (*line, *column),
         Expr::Push { line, column, .. } => (*line, *column),
         Expr::MapLit { line, column, .. } => (*line, *column),
@@ -2874,6 +2922,7 @@ fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_calls(array, out);
             collect_calls(index, out);
         }
+        Expr::Clone { value, .. } => collect_calls(value, out),
         Expr::Len { value, .. } => collect_calls(value, out),
         Expr::Push { array, value, .. } => {
             collect_calls(array, out);

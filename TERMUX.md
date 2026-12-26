@@ -292,9 +292,11 @@ cached by sha256 closure hash in
 --no-cache bypasses (BUILD-REPORT §74). v3.15.1 fixes
 the cache audit MEDIUMs (compile inputs hashed, deps
 failure evicts, concurrent merge under lock;
-BUILD-REPORT §75). Phone v3.15.1 NOT VERIFIED (338
-tests + 615-program harness; expect banner v3.15.1,
-Rust 298, Go 40, harness 615/615;
+BUILD-REPORT §75). v3.16.0 adds clone(x) deep copy
+(arrays/maps/JSON, sharing preserved) and functional
+json_del (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED
+(341 tests + 618-program harness; expect banner v3.16.0,
+Rust 301, Go 40, harness 618/618;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under

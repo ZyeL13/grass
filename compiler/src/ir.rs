@@ -124,6 +124,17 @@ pub enum IrExpr {
         value: Box<IrExpr>,
         is_string: bool,
     },
+    /// `clone(x)` (v3.16): deep copy via the embedded clone
+    /// runtime on materialised slots. `tag_slot` carries the
+    /// argument's shape tag (negative = scalar/string, which
+    /// the runtime returns as-is for polymorphic values;
+    /// proven containers materialise with their header shape).
+    /// The result is an owned (+1) reference when counted.
+    Clone {
+        slot: usize,
+        tag_slot: usize,
+        ty: IrType,
+    },
     /// Shape tag of a container's child: shape >= 2 ? shape - 2
     /// : -1. The slot holds the container block pointer.
     TagFromShape {
@@ -181,6 +192,7 @@ impl IrExpr {
             IrExpr::MapGet { ty, .. } => ty.clone(),
             IrExpr::MapHas { .. } | IrExpr::MapDel { .. } => IrType::Bool,
             IrExpr::Len { .. } => IrType::Int,
+            IrExpr::Clone { ty, .. } => ty.clone(),
             IrExpr::TagFromShape { .. } | IrExpr::ShapeOf { .. } => IrType::Int,
             IrExpr::JsonCall { ty, .. } => ty.clone(),
             IrExpr::HttpCall { ty, .. } => ty.clone(),

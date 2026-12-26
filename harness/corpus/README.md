@@ -1,4 +1,4 @@
-# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit + JSON + usable pack)
+# Trigger regression corpus (audit rounds 4–11 + maps + v2.1 audit + JSON + usable pack + clone)
 
 Each `.grass` file is a self-contained trigger program from an audit
 round, named `r<round>_<id>.grass`. Expected stdout/exit is **not**

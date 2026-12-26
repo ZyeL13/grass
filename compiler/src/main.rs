@@ -26,11 +26,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.15.1";
+const VERSION: &str = "3.16.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.15.1, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.16.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + clone/json_del + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -6822,6 +6822,254 @@ fn main() {
         let (stdout, code) =
             compile_and_run_capped_mode("json-construct-leak", src, 32768, Some(CapMode::Rss));
         assert_eq!((stdout.as_str(), code), ("120000\n", 0));
+    }
+
+    #[test]
+    fn clone_and_json_del_run() {
+        // v3.16: clone(x) deep-copies arrays, maps and JSON
+        // values — no part of the copy aliases the original,
+        // but sharing inside the value is preserved (a shared
+        // child stays shared in the copy). json_del is
+        // functional like json_set: a shallow copy without
+        // the entry, missing key still a copy, order kept.
+        let (stdout, code) = compile_and_run(
+            "clone-json-del",
+            r#"fn idclone(x) => clone(x)
+fn main() {
+    a := [[1, 2], [3]]
+    b := clone(a)
+    inner := b[0]
+    inner[0] = 9
+    print(a[0][0])
+    print(b[0][0])
+    shared := [7]
+    pair := [shared, shared]
+    c := clone(pair)
+    cinner := c[0]
+    cinner[0] = 8
+    print(c[1][0])
+    print(shared[0])
+    m := {"x": [1], "y": [2]}
+    n := clone(m)
+    nx := n["x"]
+    nx[0] = 5
+    print(m["x"][0])
+    print(n["x"][0])
+    print(clone([1.5, 2.5]))
+    print(clone(["a", "b"]))
+    print(clone([true, false]))
+    empty := []
+    print(len(clone(empty)))
+    em := {}
+    print(len(clone(em)))
+    j := json_parse("{\"a\": [1, {\"b\": \"s\"}], \"c\": 2}")
+    print(clone(j))
+    print(json_del(j, "c"))
+    print(j)
+    print(json_del(j, "missing"))
+    print(json_del(json_obj(), "x"))
+    arr := [json_parse("{\"x\": 1}"), json_parse("[2]")]
+    print(clone(arr))
+    mj := {"j": json_parse("{\"y\": 3}")}
+    print(clone(mj))
+    print(idclone([4, 5]))
+    print(idclone(42))
+    print(idclone("hi"))
+    print(idclone(1.5))
+    big := {}
+    i := 0
+    while i < 20 {
+        big[concat("k", to_string(i))] = [i]
+        i = i + 1
+    }
+    cm := clone(big)
+    print(cm["k19"][0])
+    cinner2 := cm["k19"]
+    cinner2[0] = 99
+    print(big["k19"][0])
+    print(len(cm))
+    removed := del(cm, "k0")
+    print(removed)
+    print(len(cm))
+    print(len(big))
+    bigj := json_obj()
+    i = 0
+    while i < 20 {
+        bigj = json_set(bigj, concat("k", to_string(i)), json_from_int(i))
+        i = i + 1
+    }
+    d := json_del(bigj, "k0")
+    print(json_len(d))
+    print(json_as_int(json_get(d, "k19")))
+    print(json_has(d, "k0"))
+    print(json_len(bigj))
+    i = 1
+    while i < 6 {
+        d = json_del(d, concat("k", to_string(i)))
+        i = i + 1
+    }
+    print(json_len(d))
+    print(json_as_int(json_get(d, "k19")))
+    print(json_len(clone(bigj)))
+    s := json_set(json_obj(), "v", json_from_int(7))
+    s = json_set(s, "self", s)
+    s = json_set(s, "self2", s)
+    print(clone(s))
+    deep := json_from_int(1)
+    i = 0
+    while i < 128 {
+        deep = json_set(json_obj(), "a", deep)
+        i = i + 1
+    }
+    print(len(json_stringify(clone(deep))))
+    shallow := json_del(deep, "a")
+    print(shallow)
+    i = 0
+    while i < 128 {
+        shallow = json_push(json_arr(), shallow)
+        i = i + 1
+    }
+    print(len(json_stringify(shallow)))
+}
+"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            stdout,
+            "1\n9\n8\n7\n1\n5\n[1.5, 2.5]\n[a, b]\n[true, false]\n0\n0\n\
+             {\"a\":[1,{\"b\":\"s\"}],\"c\":2}\n{\"a\":[1,{\"b\":\"s\"}]}\n\
+             {\"a\":[1,{\"b\":\"s\"}],\"c\":2}\n{\"a\":[1,{\"b\":\"s\"}],\"c\":2}\n{}\n\
+             [{\"x\":1}, [2]]\n{\"j\": {\"y\":3}}\n[4, 5]\n42\nhi\n1.5\n\
+             19\n19\n20\ntrue\n19\n20\n19\n19\nfalse\n20\n14\n19\n20\n\
+             {\"v\":7,\"self\":{\"v\":7},\"self2\":{\"v\":7,\"self\":{\"v\":7}}}\n\
+             769\n{}\n258\n"
+        );
+    }
+
+    #[test]
+    fn clone_and_json_del_errors_are_clean() {
+        // v3.16: a statically known scalar/string clone is a
+        // compile error naming the fix; json_del argument
+        // errors name the argument; wrong-kind json_del is a
+        // clean runtime fatal like json_set's. Both names are
+        // keywords and cannot be shadowed.
+        for (name, src, needle) in [
+            (
+                "clone-int",
+                "fn main() { print(clone(1)) }\n",
+                "clone(...) needs an array, a map or a JSON value (found an integer",
+            ),
+            (
+                "clone-string",
+                "fn main() { print(clone(\"x\")) }\n",
+                "clone(...) needs an array, a map or a JSON value (found a string",
+            ),
+            (
+                "clone-bool",
+                "fn main() { print(clone(true)) }\n",
+                "clone(...) needs an array, a map or a JSON value (found true/false",
+            ),
+            (
+                "clone-float",
+                "fn main() { print(clone(1.5)) }\n",
+                "clone(...) needs an array, a map or a JSON value (found a float",
+            ),
+            (
+                "clone-two",
+                "fn main() { print(clone([1], [2])) }\n",
+                "expected ')' after the value in clone(...)",
+            ),
+            (
+                "clone-none",
+                "fn main() { print(clone()) }\n",
+                "expected a value but found ')'",
+            ),
+            (
+                "json-del-first",
+                "fn main() { print(json_del(1, \"k\")) }\n",
+                "json_del(...) first argument (object) must be a JSON value (found an integer",
+            ),
+            (
+                "json-del-second",
+                "fn main() { print(json_del(json_obj(), 1)) }\n",
+                "json_del(...) second argument (key) must be a string (found an integer",
+            ),
+            (
+                "json-del-one",
+                "fn main() { print(json_del(json_obj())) }\n",
+                "expected ',' between the two arguments in json_del(...)",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(
+                diags.iter().any(|d| d.message.contains(needle)),
+                "{name}: {diags:?}"
+            );
+        }
+        for (name, src) in [
+            ("clone-shadow", "fn main() { clone := 1 print(clone) }\n"),
+            (
+                "json-del-shadow",
+                "fn main() { json_del := 1 print(json_del) }\n",
+            ),
+        ] {
+            let diags = compile_error(name, src);
+            assert!(!diags.is_empty(), "{name}");
+        }
+        for (name, src, want) in [
+            (
+                "json-del-array",
+                "fn main() { print(\"before\") print(json_del(json_arr(), \"k\")) }\n",
+                "grass: json_del needs an object (found array)\n",
+            ),
+            (
+                "json-del-string",
+                "fn main() { print(json_del(json_from_string(\"x\"), \"k\")) }\n",
+                "grass: json_del needs an object (found string)\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = compile_and_run_capture(name, src);
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(stderr, want, "{name}");
+            assert!(
+                stdout.is_empty() || stdout == "before\n",
+                "{name} stdout: {stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_rc_loop_does_not_leak() {
+        // v3.16 RC: deep copies of nested arrays, maps with
+        // counted values, JSON trees and a shared-child DAG,
+        // plus json_del copies, looped under an RSS cap. A
+        // missing retain in the memo/copy double-frees; an
+        // extra retain leaks; expanding the DAG instead of
+        // memoising it would blow the cap on size alone.
+        let src = r#"fn main() {
+    i := 0
+    s := 0
+    while i < 20000 {
+        shared := [i]
+        pair := [shared, shared]
+        c := clone(pair)
+        m := {"a": [1, 2], "b": [3]}
+        cm := clone(m)
+        j := json_parse("{\"a\": [1, {\"b\": \"s\"}], \"c\": 2}")
+        cj := clone(j)
+        d := json_del(cj, "c")
+        keep := c
+        c = [[0]]
+        s = s + keep[0][0] + keep[1][0] + cm["a"][1] + json_len(d) + len(cm)
+        i = i + 1
+    }
+    print(s)
+}
+"#;
+        let (stdout, code) =
+            compile_and_run_capped_mode("clone-leak", src, 32768, Some(CapMode::Rss));
+        // Per iteration: i + i + 2 + 1 + 2 = 2i + 5.
+        assert_eq!((stdout.as_str(), code), ("400080000\n", 0));
     }
 
     #[test]

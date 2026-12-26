@@ -78,8 +78,8 @@ LEAK_REPEAT = 4
 DEFAULT_LEAK_CAP_KB = 16_384
 # Full-gate (--corpus --leak, no --limit) program counts by kind.
 # Asserted exactly in main(): the gate cannot shrink silently.
-EXPECTED_COUNTS = {"enum": 476, "negative": 18, "corpus": 73,
-                   "leak": 48}
+EXPECTED_COUNTS = {"enum": 476, "negative": 18, "corpus": 74,
+                   "leak": 50}
 OUTPUT_CAP = 65_536
 COMPILE_TIMEOUT = 20
 RUN_TIMEOUT = 10
@@ -965,6 +965,29 @@ LEAK_BODIES = [
     ("leak_push_reuse", "",
      "r := []\n" + "r = push(r, [7])\n" * 10
      + " s = s + r[9][0] + len(r)\n"),
+    # v3.16 clone: deep copies of a shared-child array DAG,
+    # a map with counted values and a JSON tree per
+    # iteration; the memo table must free, each copied
+    # block exactly once, and the shared child once (not
+    # once per reference) or the cap trips.
+    ("leak_clone", "",
+     "r := [7]\n c := clone([r, r])\n"
+     ' m := clone({"a": [1]})\n'
+     ' b := clone(json_parse("{\\"a\\": [1, {\\"b\\": \\"s\\"}],'
+     ' \\"c\\": 2}"))\n'
+     ' s = s + c[0][0] + c[1][0] + m["a"][0] + json_len(b)\n'),
+    # v3.16 json_del: functional copies of a >=16-key
+    # object (index rebuilt on the copy) plus a missing-key
+    # copy per iteration; retained children and the rebuilt
+    # index must free exactly once. Deep iterations like
+    # the other big-object shapes.
+    ("leak_json_del", "",
+     'r := json_parse("{'
+     + ",".join(f'\\"k{i}\\"' + f': {i}' for i in range(20))
+     + '}")\n d := json_del(r, "k0")\n'
+     ' e := json_del(d, "missing")\n'
+     ' s = s + json_len(e) + json_as_int(json_get(e, "k19"))\n',
+     LEAK_DEEP_ITERS),
 ]
 
 

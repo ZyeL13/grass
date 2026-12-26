@@ -1,0 +1,37 @@
+# clone(x) (v3.16): a deep copy of an array, a map or a
+# JSON value. No part of the copy aliases the original, so
+# mutating the copy never touches the original — but
+# sharing inside the value is preserved: a child shared
+# twice stays shared in the copy. json_del(obj, key) is
+# functional like json_set: a shallow copy without the
+# entry, the original unchanged, a missing key still a
+# copy. Numbers, strings and bools already copy freely,
+# so cloning one is a compile error.
+fn main() {
+    a := [[1, 2], [3]]
+    b := clone(a)
+    inner := b[0]
+    inner[0] = 9
+    print(a[0][0])
+    print(b[0][0])
+
+    shared := [7]
+    pair := [shared, shared]
+    c := clone(pair)
+    cinner := c[0]
+    cinner[0] = 8
+    print(c[1][0])
+    print(shared[0])
+
+    config := {"retries": [3], "timeout": [30]}
+    draft := clone(config)
+    retries := draft["retries"]
+    retries[0] = 5
+    print(config["retries"][0])
+    print(draft["retries"][0])
+
+    state := json_parse("{\"checked_ms\": 123, \"token\": \"secret\"}")
+    print(json_del(state, "token"))
+    print(state)
+    print(clone(state))
+}

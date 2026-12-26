@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.15.1**. Repo:
+Current version: **v3.16.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -253,6 +253,21 @@ mutate a shared array or map, and the write is visible through the
 immutable name. Sharing is the semantics, stated plainly. See
 `examples/ownership.grass` and `examples/dialog.grass`.
 
+When independence is what you want, `clone(x)` (v3.16) deep-copies
+an array, a map, or a JSON value: no part of the copy aliases the
+original, so mutating the copy never touches the original. Sharing
+*inside* the value is preserved — a child shared twice in the
+original is one shared child in the copy, not two — so a value
+built by repeated self-store (a DAG, never a cycle) clones in time
+linear in its distinct blocks, never expanded into a tree. The
+copy keeps the original's capacity, so its `push`/insert cost
+profile matches. Numbers, strings, and bools already copy freely,
+so cloning one is a compile error naming why; a polymorphic helper
+(`fn dup(x) => clone(x)`) clones containers and passes scalars
+through. The cost is stated: one fresh block per distinct block in
+the value, plus a temporary memo table freed when the clone
+returns. See `examples/clone.grass`.
+
 ### Floats, explicitly (v3.10, CP5)
 
 ```grass
@@ -361,15 +376,16 @@ key, and an out-of-range index are clean runtime errors with exit
 impossible — and a child taken with `json_get`/`json_at` stays
 valid after its parent is reassigned. See `examples/json.grass`.
 
-Construction (v3.7, CP2; `json_from_float` v3.10, CP5) is
-nine keyword builtins:
+Construction (v3.7, CP2; `json_from_float` v3.10, CP5;
+`json_del` v3.16) is ten keyword builtins:
 `json_obj()` / `json_arr()` / `json_null()` for the empty and
 null values, `json_from_string(s)` / `json_from_int(n)` /
 `json_from_float(x)` / `json_from_bool(b)` for leaves
 (`json_from_float` refuses a non-finite float — JSON has no
 inf/nan — with a clean error; the explicit inverse of
-`json_as_*`), and `json_set(obj, "key", val)` /
-`json_push(arr, val)` to build up objects and arrays:
+`json_as_*`), `json_set(obj, "key", val)` /
+`json_push(arr, val)` to build up objects and arrays, and
+`json_del(obj, "key")` to remove an object entry:
 
 ```grass
 fn main() {
@@ -379,23 +395,27 @@ fn main() {
 }
 ```
 
-`json_set`/`json_push` are **functional, like `push`**: each
-returns a shallow copy of the base, so the base and every alias
-of it are unchanged — reassign the result to keep it
-(`o = json_set(o, ...)`). Setting an existing key replaces its
-value and keeps its position; a new key is appended. There is
-no in-place mutation and no key/element deletion builtin:
-alias-visible writes would let a value store itself and form
-exactly the cycle reference counting cannot reclaim, while the
-copy makes that a DAG (the old value as a child of the copy).
+`json_set`/`json_push`/`json_del` are **functional, like
+`push`**: each returns a shallow copy of the base, so the base
+and every alias of it are unchanged — reassign the result to
+keep it (`o = json_set(o, ...)`). Setting an existing key
+replaces its value and keeps its position; a new key is
+appended. `json_del` removes the entry and keeps the order of
+the rest; deleting a missing key is still a copy, never an
+error. There is no in-place mutation and no array-element
+deletion builtin: alias-visible writes would let a value store
+itself and form exactly the cycle reference counting cannot
+reclaim, while the copy makes that a DAG (the old value as a
+child of the copy).
 Nested updates rebuild the path explicitly:
 `json_set(o, "inner", json_set(json_get(o, "inner"), "n", v))`.
 Bounds match the existing JSON limits: the result depth (edges
 to the deepest leaf; a leaf or empty branch is 0) is capped at
 128, the same limit `json_parse` enforces, and a constructed
-string leaf or `json_set` key is capped at 16 MiB like other
-string results (exactly the cap succeeds). Over either bound,
-or `json_set` on a non-object / `json_push` on a non-array, is
+string leaf or `json_set`/`json_del` key is capped at 16 MiB
+like other string results (exactly the cap succeeds). Over
+either bound, or `json_set`/`json_del` on a non-object /
+`json_push` on a non-array, is
 a clean runtime error with exit 1 naming the builtin, never a
 crash. There is no element/entry count cap, matching
 `json_parse`, array `push`, and map insert; each copy is
@@ -776,7 +796,7 @@ there.
   that exist in Termux) lives in `editors/` with
   install steps. Keyword lists mirror the lexer, and
   a Go test fails if either file's keyword list
-  differs from the 79 lexer keywords in either
+  differs from the 81 lexer keywords in either
   direction (missing or stale).
 - No LSP (rejected in BUILD-REPORT §69): `grassc` has
   no check-only mode, so diagnostics per keystroke
@@ -907,13 +927,15 @@ miscompile:
   program produces). JSON object hash indexes are freed with
   their node; file content and HTTP bodies live in their JSON
   tree and are freed with it, never interned.
-- Not in v3.0.0: in-place JSON mutation or key/element
-  deletion (`json_set`/`json_push` copy, v3.7; there is no
-  `json_del`), package manager, shell exec/subprocess,
-  HTTP methods beyond GET and POST-JSON, gzip bodies,
-  LSP, `grass test`, `main:` as an entry point (`fn main()`
-  stays), a user-facing `clone()` (sharing is the semantics; copy
-  explicitly if you need independence), codegen optimisations
+- Not in v3.0.0: in-place JSON mutation or array-element
+  deletion (`json_set`/`json_push` copy, v3.7; functional
+  `json_del` for object keys landed in v3.16), package
+  manager, shell exec/subprocess (argv-only `exec` landed
+  in v3.14), HTTP methods beyond GET and POST-JSON, gzip
+  bodies, LSP, `grass test` (landed v3.11), `main:` as an
+  entry point (`fn main()` stays), a user-facing `clone()`
+  (landed v3.16; sharing stays the default semantics),
+  codegen optimisations
   (Cranelift `opt_level = none` on purpose; the compiler's own
   Cargo release profile is `opt-level = 2`).
 
@@ -983,7 +1005,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.15.1
+ -- 🌱 --  grass 3.16.0
   / | \   growing something reliable
 
 grass test
@@ -1033,22 +1055,23 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **338 automated tests** (298 Rust + 40 Go) plus a
-  **615-program proof harness** (`harness/`): an independent
+- **341 automated tests** (301 Rust + 40 Go) plus a
+  **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
   including JSON and float shapes), 18 compile-error-expected
   negatives, a
-  73-program corpus (audit triggers plus deterministic
+  74-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
-  JSON-construction/data-structure/float/assert shapes; args/env/file/
+  JSON-construction/data-structure/float/assert/clone shapes;
+  args/env/file/
   stdin/HTTP/exec depend on the host and stay outside the harness
-  bound), and 48 leak
+  bound), and 50 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
   silently. The harness was built first and proven against
   v1.0.6, where it caught all round-11 HIGHs (272/334 pass on the
-  then-334 programs); under reference counting it passes 615/615
+  then-334 programs); under reference counting it passes 618/618
   with no leak allowances. That is exhaustive-to-the-bound
   evidence, not a formal proof — ASan/Valgrind/enumeration are
   dynamic detection, and the claim is exactly as strong as the
@@ -1169,6 +1192,11 @@ is bounded by the evidence:
   of writing back a stale snapshot (BUILD-REPORT
   §75). Phone v3.15.1 NOT VERIFIED (expect banner
   v3.15.1, Rust 298, Go 40, harness 615/615 `rss`).
+  v3.16.0 adds `clone(x)` (deep copy of arrays/maps/JSON,
+  sharing inside the value preserved, no aliasing of the
+  original) and functional `json_del(obj, key)`
+  (BUILD-REPORT §76). Phone v3.16.0 NOT VERIFIED (expect
+  banner v3.16.0, Rust 301, Go 40, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1248,6 +1276,7 @@ unary       := "-" unary | postfix
 postfix     := primary ("[" expr "]")*
 primary     := integer | float | string | "true" | "false" | ident | call
              | array_literal | map_literal | "len" "(" expr ")"
+             | "clone" "(" expr ")"
              | "push" "(" expr "," expr ")"
              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
              | json_builtin "(" [expr ["," expr ["," expr]]] ")"   # json_parse, json_obj(), json_set(o, k, v), is_error, ...
@@ -1329,7 +1358,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-338 automated tests (298 Rust + 40 Go) plus the 615-program proof
+341 automated tests (301 Rust + 40 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

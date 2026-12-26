@@ -1,5 +1,5 @@
-/* Grass JSON runtime (v2.2; construction v3.7): parser,
- * stringifier, accessors, constructors.
+/* Grass JSON runtime (v2.2; construction v3.7, json_del and
+ * clone v3.16): parser, stringifier, accessors, constructors.
  *
  * Linked into a Grass program only when it uses a json_* builtin
  * (codegen writes this file next to the object and the system cc
@@ -1489,4 +1489,157 @@ word *grass_expect_ok(word *node, const char *ctx) {
     else
         fprintf(stderr, "grass: %s\n", message);
     exit(1);
+}
+
+/* ---- json_del + clone (v3.16) ----
+ * json_del(obj, key) is functional like json_set: a shallow
+ * copy without the entry, children retained, order of the
+ * rest preserved, depth recomputed from the remaining
+ * children. A missing key is still a copy, never an error
+ * (deleting what is not there changes nothing, and the
+ * result must not alias the base's top level). The key cap
+ * matches json_set's. The hash index is rebuilt at the
+ * usual threshold, so deleting down across it drops the
+ * index like the map runtime's rebuild does.
+ *
+ * grass_json_clone is the JSON leg of clone(x) (see
+ * clone_runtime.c): a deep copy with sharing preserved by
+ * memo, so a DAG from repeated json_set self-store clones
+ * in time linear in distinct nodes. String leaves and
+ * object keys are fresh copies; shape (hence depth) is
+ * preserved exactly. */
+word *grass_json_del(word *node, const char *key) {
+    if (node[3] != KIND_OBJECT)
+        wrong_kind("json_del", "an object", node);
+    if (strlen(key) > JSON_STRING_CAP)
+        construct_fatal("grass: json_del key too large (limit 16 MiB)\n");
+    size_t entry = obj_find(node, key);
+    word result_len = node[1] - (entry == SIZE_MAX ? 0 : 1);
+    word deepest = -1;
+    for (word i = 0; i < node[1]; i++) {
+        if ((size_t)i == entry) continue;
+        word d = node_depth((const word *)(intptr_t)node[6 + 2 * i]);
+        if (d > deepest) deepest = d;
+    }
+    word *result = new_node(KIND_OBJECT, result_len, 0,
+                            (size_t)(2 * result_len), deepest + 1);
+    word out = 0;
+    for (word i = 0; i < node[1]; i++) {
+        if ((size_t)i == entry) continue;
+        const char *old_key = (const char *)(intptr_t)node[5 + 2 * i];
+        result[5 + 2 * out] =
+            (word)(intptr_t)dup_bytes(old_key, strlen(old_key));
+        word *child = (word *)(intptr_t)node[6 + 2 * i];
+        child[0]++; /* the copy owns a reference */
+        result[6 + 2 * out] = (word)(intptr_t)child;
+        out++;
+    }
+    if (result_len >= OBJ_INDEX_THRESHOLD) {
+        result[4] = (word)(intptr_t)obj_index_build(
+            &result[5], (size_t)result_len);
+    }
+    return result;
+}
+
+struct clone_memo_entry {
+    word *from; /* NULL = empty slot */
+    word *to;
+};
+struct clone_memo {
+    struct clone_memo_entry *entries;
+    size_t cap;
+    size_t count;
+};
+
+static word *clone_memo_find(const struct clone_memo *memo,
+                             const word *from) {
+    size_t i = (size_t)mix64((uint64_t)(uintptr_t)from) & (memo->cap - 1);
+    while (memo->entries[i].from) {
+        if (memo->entries[i].from == from) return memo->entries[i].to;
+        i = (i + 1) & (memo->cap - 1);
+    }
+    return NULL;
+}
+
+static void clone_memo_insert(struct clone_memo *memo, word *from,
+                              word *to) {
+    if ((memo->count + 1) * 10 > memo->cap * 7) {
+        size_t cap = memo->cap * 2;
+        struct clone_memo_entry *entries =
+            xmalloc(cap * sizeof(*entries));
+        memset(entries, 0, cap * sizeof(*entries));
+        for (size_t i = 0; i < memo->cap; i++) {
+            if (!memo->entries[i].from) continue;
+            size_t j =
+                (size_t)mix64((uint64_t)(uintptr_t)memo->entries[i].from) &
+                (cap - 1);
+            while (entries[j].from) j = (j + 1) & (cap - 1);
+            entries[j] = memo->entries[i];
+        }
+        free(memo->entries);
+        memo->entries = entries;
+        memo->cap = cap;
+    }
+    size_t i = (size_t)mix64((uint64_t)(uintptr_t)from) & (memo->cap - 1);
+    while (memo->entries[i].from) i = (i + 1) & (memo->cap - 1);
+    memo->entries[i].from = from;
+    memo->entries[i].to = to;
+    memo->count++;
+}
+
+static word *clone_node(struct clone_memo *memo, word *node) {
+    word *seen = clone_memo_find(memo, node);
+    if (seen) {
+        seen[0]++; /* this reference owns a count */
+        return seen;
+    }
+    word len = node[1], kind = node[3];
+    if (kind == KIND_STRING) {
+        word *copy = new_node(
+            KIND_STRING, len,
+            (word)(intptr_t)dup_bytes(
+                (const char *)(intptr_t)node[4], (size_t)len),
+            0, 0);
+        clone_memo_insert(memo, node, copy);
+        return copy;
+    }
+    if (kind != KIND_ARRAY && kind != KIND_OBJECT) {
+        /* Leaf int/float/bool/null: payload is a plain value. */
+        word *copy = new_node(kind, len, node[4], 0, 0);
+        clone_memo_insert(memo, node, copy);
+        return copy;
+    }
+    int is_object = kind == KIND_OBJECT;
+    word *copy = new_node(kind, len, 0,
+                          (size_t)(is_object ? 2 * len : len),
+                          node_depth(node));
+    /* Memoise before cloning children (see clone_runtime.c). */
+    clone_memo_insert(memo, node, copy);
+    for (word i = 0; i < len; i++) {
+        if (is_object) {
+            const char *old_key = (const char *)(intptr_t)node[5 + 2 * i];
+            copy[5 + 2 * i] =
+                (word)(intptr_t)dup_bytes(old_key, strlen(old_key));
+            copy[6 + 2 * i] = (word)(intptr_t)clone_node(
+                memo, (word *)(intptr_t)node[6 + 2 * i]);
+        } else {
+            copy[5 + i] = (word)(intptr_t)clone_node(
+                memo, (word *)(intptr_t)node[5 + i]);
+        }
+    }
+    if (is_object && len >= OBJ_INDEX_THRESHOLD) {
+        copy[4] = (word)(intptr_t)obj_index_build(&copy[5], (size_t)len);
+    }
+    return copy;
+}
+
+word *grass_json_clone(word *node) {
+    struct clone_memo memo;
+    memo.cap = 64;
+    memo.count = 0;
+    memo.entries = xmalloc(memo.cap * sizeof(*memo.entries));
+    memset(memo.entries, 0, memo.cap * sizeof(*memo.entries));
+    word *copy = clone_node(&memo, node);
+    free(memo.entries);
+    return copy;
 }

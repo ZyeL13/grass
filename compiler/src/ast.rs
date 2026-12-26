@@ -31,6 +31,7 @@
 //!              | array_literal | map_literal | "len" "(" expr ")"
 //!              | "push" "(" expr "," expr ")"
 //!              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
+//!              | "clone" "(" expr ")"  (v3.16: deep copy)
 //!              | json_builtin "(" expr ["," expr] ")"
 //!              | "(" expr ")"
 //! array_literal := "[" [expr ("," expr)*] "]"
@@ -189,6 +190,10 @@ pub enum JsonOp {
     FromBool,
     Set,
     Push,
+    /// json_del(obj, key) (v3.16): functional removal —
+    /// a shallow copy without the entry (missing key is
+    /// still a copy, never an error), like json_set.
+    Del,
 }
 
 impl JsonOp {
@@ -219,6 +224,7 @@ impl JsonOp {
             JsonOp::FromBool => "json_from_bool",
             JsonOp::Set => "json_set",
             JsonOp::Push => "json_push",
+            JsonOp::Del => "json_del",
         }
     }
     pub fn arity(&self) -> usize {
@@ -230,7 +236,8 @@ impl JsonOp {
             | JsonOp::Has
             | JsonOp::WithContext
             | JsonOp::ExpectOk
-            | JsonOp::Push => 2,
+            | JsonOp::Push
+            | JsonOp::Del => 2,
             _ => 1,
         }
     }
@@ -490,6 +497,16 @@ pub enum Expr {
         line: usize,
         column: usize,
     },
+    /// The builtin `clone(x)` (v3.16): a deep copy of an
+    /// array, map or JSON value. Sharing inside the value
+    /// is preserved (a shared child stays shared in the
+    /// copy); no part of the copy aliases the original.
+    /// A keyword, so it can never be shadowed.
+    Clone {
+        value: Box<Expr>,
+        line: usize,
+        column: usize,
+    },
     /// The builtin `len(x)` (v0.5): the length of an array or a
     /// string. `len` is a keyword, so this can never be shadowed.
     Len {
@@ -728,12 +745,14 @@ fn describe_token(t: &Token) -> String {
         TokenKind::JsonFromBool => "'json_from_bool'".to_string(),
         TokenKind::JsonSet => "'json_set'".to_string(),
         TokenKind::JsonPush => "'json_push'".to_string(),
+        TokenKind::JsonDel => "'json_del'".to_string(),
         TokenKind::Import => "'import'".to_string(),
         TokenKind::ToFloat => "'to_float'".to_string(),
         TokenKind::FloatToInt => "'float_to_int'".to_string(),
         TokenKind::FloatToString => "'float_to_string'".to_string(),
         TokenKind::Assert => "'assert'".to_string(),
         TokenKind::Exec => "'exec'".to_string(),
+        TokenKind::Clone => "'clone'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Float(s) => format!("float '{}'", s),
@@ -1811,7 +1830,8 @@ impl<'a> Parser<'a> {
             | TokenKind::JsonFromFloat
             | TokenKind::JsonFromBool
             | TokenKind::JsonSet
-            | TokenKind::JsonPush => {
+            | TokenKind::JsonPush
+            | TokenKind::JsonDel => {
                 let op = match tok.kind {
                     TokenKind::JsonParse => JsonOp::Parse,
                     TokenKind::JsonStringify => JsonOp::Stringify,
@@ -1837,7 +1857,8 @@ impl<'a> Parser<'a> {
                     TokenKind::JsonFromFloat => JsonOp::FromFloat,
                     TokenKind::JsonFromBool => JsonOp::FromBool,
                     TokenKind::JsonSet => JsonOp::Set,
-                    _ => JsonOp::Push,
+                    TokenKind::JsonPush => JsonOp::Push,
+                    _ => JsonOp::Del,
                 };
                 let name = op.name();
                 self.expect(&TokenKind::LParen, &format!("'(' after '{}'", name))?;
@@ -1996,6 +2017,15 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen, "')' after the value in push(...)")?;
                 Ok(Expr::Push {
                     array: Box::new(array),
+                    value: Box::new(value),
+                    line: tok.line, column: tok.column,
+                })
+            }
+            TokenKind::Clone => {
+                self.expect(&TokenKind::LParen, "'(' after 'clone'")?;
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')' after the value in clone(...)")?;
+                Ok(Expr::Clone {
                     value: Box::new(value),
                     line: tok.line, column: tok.column,
                 })

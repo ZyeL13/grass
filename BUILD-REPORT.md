@@ -4660,3 +4660,83 @@ both entries). Counts: 338 tests (298 Rust + 40 Go),
 harness 615/615 VA + forced RSS, leak-allowed 0.
 Phone v3.15.1 NOT VERIFIED: expect banner v3.15.1,
 Rust 298, Go 40, harness 615/615 rss.
+
+## 76. v3.16.0 — clone() deep copy + json_del
+
+Post-roadmap function pair on zyel's pick (2026-12-26,
+"clone() + json_del"), closing the two "belum
+diputuskan" items from the v3.13.1 remainder list.
+Sharing stays the default semantics; these are the
+explicit independence/removal tools.
+
+`clone(x)` deep-copies an array, a map, or a JSON
+value. No part of the copy aliases the original:
+fresh blocks, fresh map entries and key copies,
+fresh JSON nodes with duplicated string leaves and
+keys. Sharing *inside* the value is preserved by a
+memo table (original block -> copy, one table per
+clone call, freed on return): a child shared twice
+stays one shared child in the copy, a memo hit
+retains, and a DAG built by repeated `json_set`
+self-store clones in time linear in distinct
+blocks. Tree expansion was rejected: `[x, x]`
+nesting or self-store to depth 128 would clone
+exponentially, a cost the programmer cannot see
+from the call site. Array/map capacity is preserved
+so the copy's push/insert cost profile matches the
+original; a map's seeded hash index copies verbatim
+(entry positions and key hashes stay valid in the
+same process), a JSON object's index is rebuilt
+(its slots pointer points inside its own
+allocation). Statically known scalar/string/bool/
+float arguments are a compile error naming why
+(numbers, strings and bools already copy freely);
+an unproven polymorphic argument dispatches on its
+runtime shape tag, containers deep-copy and scalars
+pass through, so `fn dup(x) => clone(x)` works for
+both. The copy is materialised at the call site,
+before any later subexpression can mutate the
+original. Recursion depth is the value's nesting
+depth, the same bound the release helper already
+recurses to. Implementation is a new embedded C
+runtime (`clone_runtime.c`, array/map layouts plus
+memo) calling `grass_json_clone` in
+`json_runtime.c` (its own memo for JSON-internal
+sharing; the outer memo also records JSON blocks
+so a JSON value shared by two parents stays
+shared); both link only when a program clones.
+Generating the memo walk in Cranelift IR was
+rejected as too error-prone for the same semantics.
+
+`json_del(obj, key)` is functional like `json_set`:
+a shallow copy without the entry, children
+retained, order of the rest preserved, base and
+aliases unchanged. A missing key still returns a
+copy, never an error (deleting what is not there
+changes nothing, and the result must not alias the
+base's top level). Depth is recomputed exactly
+from the remaining children, so deleting the deep
+child makes the result wrappable again. The hash
+index rebuilds at the usual >=16 threshold;
+deleting down across it drops the index. Wrong
+kind is the same clean fatal shape as `json_set`;
+the key cap is 16 MiB, mirroring `json_set` (the
+read-only `json_get`/`json_has` have no cap).
+Array-element deletion was not built; it stays
+undecided.
+
+`clone` and `json_del` are keywords (81 lexer
+keywords; editor lists updated, gated both ways).
+Tests: +3 Rust (clone/json_del semantics incl.
+sharing preservation, >=16-entry map/JSON index
+shapes, polymorphic scalar passthrough, DAG
+self-store, depth-128 clone and delete-then-rewrap;
+compile/runtime errors; RC leak loop under RSS
+cap), harness +1 corpus (`clone_json_del.grass`)
+and +2 leak shapes (`leak_clone`, `leak_json_del`),
+oracle models both (deepcopy with memo, functional
+delete). Counts: 341 tests (301 Rust + 40 Go),
+harness 618/618 (476 enum + 18 negative + 74
+corpus + 50 leak) VA + forced RSS, leak-allowed 0.
+Phone v3.16.0 NOT VERIFIED: expect banner v3.16.0,
+Rust 301, Go 40, harness 618/618 rss.

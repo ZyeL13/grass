@@ -141,6 +141,9 @@ pub enum TokenKind {
     JsonFromBool,
     JsonSet,
     JsonPush,
+    /// json_del(obj, key) (v3.16): functional removal,
+    /// returns a shallow copy without the entry.
+    JsonDel,
     /// The keyword `import` (v3.8, CP3): `import "lib.grass"`
     /// at the top of a file, local files only.
     Import,
@@ -160,6 +163,9 @@ pub enum TokenKind {
     /// argv array, never through a shell. Keyword like
     /// the other builtins, so it can never be shadowed.
     Exec,
+    /// clone(x) (v3.16): deep copy of an array, map or
+    /// JSON value; sharing inside the value is preserved.
+    Clone,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -641,12 +647,14 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "json_from_bool" => TokenKind::JsonFromBool,
                     "json_set" => TokenKind::JsonSet,
                     "json_push" => TokenKind::JsonPush,
+                    "json_del" => TokenKind::JsonDel,
                     "import" => TokenKind::Import,
                     "to_float" => TokenKind::ToFloat,
                     "float_to_int" => TokenKind::FloatToInt,
                     "float_to_string" => TokenKind::FloatToString,
                     "assert" => TokenKind::Assert,
                     "exec" => TokenKind::Exec,
+                    "clone" => TokenKind::Clone,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

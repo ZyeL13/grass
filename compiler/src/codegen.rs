@@ -125,6 +125,9 @@ struct Emitter {
     float_mod_ref: Option<FuncRef>,
     float_str_ref: Option<FuncRef>,
     json_stringify_ref: Option<FuncRef>,
+    /// clone(x) deep copy (v3.16): embedded clone_runtime.c,
+    /// declared only when a program clones.
+    clone_ref: Option<FuncRef>,
     stack_base: Option<DataId>,
     stack_budget: Option<DataId>,
     stack_overflow_ref: Option<FuncRef>,
@@ -363,6 +366,15 @@ impl Emitter {
                 } else {
                     builder.ins().load(types::I64, MemFlagsData::new(), v, 8)
                 }
+            }
+            IrExpr::Clone { slot, tag_slot, .. } => {
+                let value = self.load_slot(builder, *slot);
+                let tag = self.load_slot(builder, *tag_slot);
+                let call = builder.ins().call(
+                    self.clone_ref.expect("clone runtime declared"),
+                    &[value, tag],
+                );
+                builder.inst_results(call)[0]
             }
             IrExpr::TagFromShape { container_slot } => {
                 // Child tag: counted children (shape >= 2) give a
@@ -1266,6 +1278,10 @@ struct Needs {
     /// written out and linked with -lm. Plain float
     /// arithmetic/conversions/comparisons need none of it.
     float: bool,
+    /// Any clone(...): the embedded C clone runtime is
+    /// written out and linked in, with the JSON runtime
+    /// alongside for JSON children (v3.16).
+    clone: bool,
 }
 
 fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, needs: &mut Needs) {
@@ -1297,6 +1313,12 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
                 needs.strlen = true;
             }
             collect_expr(value, strings, needs);
+        }
+        IrExpr::Clone { .. } => {
+            needs.clone = true;
+            needs.json = true;
+            needs.malloc = true;
+            needs.release = true;
         }
         IrExpr::MapGet { .. } | IrExpr::MapHas { .. } | IrExpr::MapDel { .. } => {
             needs.map = true;
@@ -1499,6 +1521,9 @@ fn slot_count(func: &crate::ir::IrFunction) -> usize {
                 for slot in args {
                     *max = (*max).max(slot + 1);
                 }
+            }
+            IrExpr::Clone { slot, tag_slot, .. } => {
+                *max = (*max).max(slot + 1).max(tag_slot + 1);
             }
             IrExpr::TagFromShape { container_slot } => *max = (*max).max(container_slot + 1),
             IrExpr::ShapeOf { slot } => *max = (*max).max(slot + 1),
@@ -2125,6 +2150,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 "grass_json_push",
                 vec![pointer_ty, pointer_ty],
             ),
+            (JsonOp::Del, "grass_json_del", vec![pointer_ty, pointer_ty]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);
@@ -2263,6 +2289,19 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         )
     } else {
         (None, None, None)
+    };
+    // clone(x) deep copy (v3.16): embedded clone_runtime.c,
+    // libc only; needs.json is set alongside so JSON children
+    // clone through grass_json_clone.
+    let clone_id = if needs.clone {
+        Some(declare_libc(
+            &mut module,
+            "grass_clone",
+            &[types::I64, types::I64],
+            &[types::I64],
+        )?)
+    } else {
+        None
     };
     // Program arguments for args() (v2.4): the wrapper stores
     // argc/argv here before grass.main runs; sys_runtime.c
@@ -4110,6 +4149,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),
+                clone_ref: clone_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 stack_base: stack_base_id,
                 stack_budget: stack_budget_id,
                 stack_overflow_ref: stack_overflow_id
@@ -4587,6 +4627,13 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         std::fs::write(&runtime_path, include_str!("json_runtime.c"))
             .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
     }
+    if needs.clone {
+        // Embedded clone runtime source (v3.16), same pattern;
+        // libc only, JSON runtime alongside for JSON children.
+        let runtime_path = obj_path.with_extension("clone_runtime.c");
+        std::fs::write(&runtime_path, include_str!("clone_runtime.c"))
+            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
+    }
     if needs.http {
         // Embedded HTTP runtime source (v2.3), same pattern;
         // link() adds -lssl -lcrypto when this file is present.
@@ -4634,6 +4681,8 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     let http_runtime = obj_path.with_extension("http_runtime.c");
     let sys_runtime = obj_path.with_extension("sys_runtime.c");
     let float_runtime = obj_path.with_extension("float_runtime.c");
+    let clone_runtime = obj_path.with_extension("clone_runtime.c");
+    let has_clone_runtime = clone_runtime.exists();
     let has_json_runtime = json_runtime.exists();
     let has_http_runtime = http_runtime.exists();
     let has_sys_runtime = sys_runtime.exists();
@@ -4651,6 +4700,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     }
     if has_float_runtime {
         cmd.arg(&float_runtime);
+    }
+    if has_clone_runtime {
+        cmd.arg(&clone_runtime);
     }
     cmd.arg("-o").arg(output);
     if has_float_runtime {
@@ -4687,6 +4739,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     if has_float_runtime {
                         let _ = std::fs::remove_file(&float_runtime);
                     }
+                    if has_clone_runtime {
+                        let _ = std::fs::remove_file(&clone_runtime);
+                    }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4707,6 +4762,9 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     }
     if has_float_runtime {
         let _ = std::fs::remove_file(&float_runtime);
+    }
+    if has_clone_runtime {
+        let _ = std::fs::remove_file(&clone_runtime);
     }
     if !status.success() {
         let hint = if has_http_runtime {

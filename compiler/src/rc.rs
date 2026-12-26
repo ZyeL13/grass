@@ -328,6 +328,10 @@ impl<'a> Infer<'a> {
                     p.join(fk.ret);
                 }
             }
+            HirExpr::Clone { value, .. } => {
+                // The copy has exactly the argument's kind.
+                p.join(self.expr_proof(func, value));
+            }
             _ => {}
         }
         p
@@ -394,6 +398,11 @@ impl<'a> Infer<'a> {
                     _ => Proof::default(),
                 };
                 changed |= self.scan_expr(func, value, vctx);
+            }
+            HirExpr::Clone { value, .. } => {
+                // Result context is argument context: the copy
+                // has the argument's kind either way.
+                changed |= self.scan_expr(func, value, ctx);
             }
             HirExpr::Len { value, is_string } => {
                 let ctx = if *is_string {
@@ -1323,6 +1332,63 @@ impl<'a> Lower<'a> {
                     tag: None,
                     own: Own::Owned,
                     kind: Kind::Container,
+                    temp: Some(slot),
+                }
+            }
+            HirExpr::Clone { value, ty } => {
+                // Materialise with a tag always: proven
+                // containers record their header shape, an
+                // unproven value records its travelling tag
+                // (negative for a scalar/string, which the
+                // runtime returns unchanged — clone of a
+                // polymorphic scalar is the scalar, since
+                // scalars already copy freely; a statically
+                // known scalar is a compile error in types.rs).
+                // Emit NOW so the copy happens at the source
+                // position, before later subexpressions can
+                // mutate the original.
+                let e = self.eval(value, out);
+                let kind = {
+                    let mut p = ty_proof(ty);
+                    p.join(match e.kind {
+                        Kind::Container => Proof::container(),
+                        Kind::Scalar => Proof::scalar(),
+                        Kind::Unknown => Proof::default(),
+                    });
+                    p.kind()
+                };
+                let m = self.materialise(e, Kind::Unknown, out);
+                let arg_slot = m.temp.expect("materialised clone argument");
+                let arg_tag = tag_slot_of(&m).expect("clone argument carries a tag");
+                let slot = self.alloc();
+                let tag_slot = self.alloc();
+                out.push(IrInstr::Store {
+                    slot,
+                    value: IrExpr::Clone {
+                        slot: arg_slot,
+                        tag_slot: arg_tag,
+                        ty: ty.clone(),
+                    },
+                });
+                out.push(IrInstr::Store {
+                    slot: tag_slot,
+                    value: IrExpr::Var {
+                        slot: arg_tag,
+                        ty: IrType::Int,
+                    },
+                });
+                self.pending.push((slot, Some(tag_slot)));
+                Eval {
+                    value: IrExpr::Var {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                    tag: Some(IrExpr::Var {
+                        slot: tag_slot,
+                        ty: IrType::Int,
+                    }),
+                    own: Own::Owned,
+                    kind,
                     temp: Some(slot),
                 }
             }

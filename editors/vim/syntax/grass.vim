@@ -9,12 +9,12 @@ endif
 syntax keyword grassControl fn if else while for in break continue return import
 syntax keyword grassDecl let mut
 syntax keyword grassBool true false
-syntax keyword grassBuiltin print len push has del assert exec
+syntax keyword grassBuiltin print len push has del assert exec clone
 syntax keyword grassBuiltin json_parse json_stringify json_kind json_get json_at
 syntax keyword grassBuiltin json_len json_has json_as_int json_as_float
 syntax keyword grassBuiltin json_as_string json_as_bool json_is_null json_obj
 syntax keyword grassBuiltin json_arr json_null json_from_string json_from_int
-syntax keyword grassBuiltin json_from_float json_from_bool json_set json_push
+syntax keyword grassBuiltin json_from_float json_from_bool json_set json_push json_del
 syntax keyword grassBuiltin http_get http_post_json http_get_h http_post_json_h
 syntax keyword grassBuiltin args env read_file write_file sleep_ms concat
 syntax keyword grassBuiltin contains starts_with trim to_int exit_code eprint

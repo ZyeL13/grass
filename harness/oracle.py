@@ -66,8 +66,9 @@ Semantics defined here (the observable contract RC v2.0.0 must preserve):
     v3.7 construction: json_obj/json_arr/json_null/
     json_from_string/json_from_int/json_from_float/
     json_from_bool and the
-    functional json_set/json_push (each returns a shallow
-    copy; aliases never see the change, no cycles; result
+    functional json_set/json_push/json_del (each returns a
+    shallow copy; aliases never see the change, no cycles;
+    result
     depth capped at 128 edges, string leaf/key at 16 MiB; a
     non-finite json_from_float is a clean fatal). Numbers: no
     fraction/exponent is a 64-bit integer kind, a fraction or
@@ -160,6 +161,9 @@ KEYWORDS = {
     # v3.11 CP6: assert success path + float_to_string;
     # assert failure location is Rust-test covered.
     "assert", "float_to_string",
+    # v3.16 clone/json_del: deterministic deep copy with
+    # sharing preserved; functional object key deletion.
+    "clone", "json_del",
 }
 SYS_BUILTINS = {
     "concat": 2, "contains": 2, "starts_with": 2, "trim": 1,
@@ -180,7 +184,7 @@ JSON_BUILTINS = {
     "json_obj": 0, "json_arr": 0, "json_null": 0,
     "json_from_string": 1, "json_from_int": 1,
     "json_from_float": 1, "json_from_bool": 1,
-    "json_set": 3, "json_push": 2,
+    "json_set": 3, "json_push": 2, "json_del": 2,
 }
 MULTI = (":=", "=>", "==", "!=", "<=", ">=", "&&", "||")
 SINGLE = set("+-*/%<>=!(){}[],;:")
@@ -510,6 +514,11 @@ class Parser:
             e = self.parse_expr()
             self.expect(")")
             return ("len", e)
+        if t.kind == "clone":
+            self.expect("(")
+            e = self.parse_expr()
+            self.expect(")")
+            return ("clone", e)
         if t.kind == "push":
             self.expect("(")
             a = self.parse_expr()
@@ -1187,6 +1196,8 @@ class Oracle:
                 del m[k]
                 return True
             return False
+        if tag == "clone":
+            return self.clone_value(self.eval(e[1], env), {})
         if tag == "push":
             arr = self.eval(e[1], env)
             val = self.eval(e[2], env)
@@ -1377,6 +1388,49 @@ class Oracle:
             return JsonVal({"ok": JsonVal(True), "value": JsonVal(value)})
         raise GrassError(f"unknown sys builtin {op}")
 
+    def clone_value(self, v, memo):
+        # Deep copy with sharing preserved (v3.16): the memo
+        # maps each original container to its one copy, so a
+        # shared child stays shared and a DAG clones in time
+        # linear in distinct containers. Scalars/strings pass
+        # through (the polymorphic clone(x) case).
+        if isinstance(v, JsonVal):
+            if id(v) in memo:
+                return memo[id(v)]
+            data = v.data
+            if isinstance(data, list):
+                copy = JsonVal([])
+                memo[id(v)] = copy
+                copy.data = [self.clone_value(x, memo) for x in data]
+                return copy
+            if isinstance(data, dict):
+                copy = JsonVal({})
+                memo[id(v)] = copy
+                copy.data = {
+                    k: self.clone_value(x, memo)
+                    for k, x in data.items()
+                }
+                return copy
+            copy = JsonVal(data)
+            memo[id(v)] = copy
+            return copy
+        if isinstance(v, list):
+            if id(v) in memo:
+                return memo[id(v)]
+            copy = []
+            memo[id(v)] = copy
+            copy.extend(self.clone_value(x, memo) for x in v)
+            return copy
+        if isinstance(v, dict):
+            if id(v) in memo:
+                return memo[id(v)]
+            copy = {}
+            memo[id(v)] = copy
+            for k, x in v.items():
+                copy[k] = self.clone_value(x, memo)
+            return copy
+        return v
+
     def eval_json(self, op, args):
         if op == "json_parse":
             if not isinstance(args[0], str):
@@ -1449,6 +1503,25 @@ class Oracle:
             if json_depth(result) > 128:
                 self.json_error(
                     f"grass: {op} result too deep (limit 128)")
+            return JsonVal(result)
+        if op == "json_del":
+            # Functional shallow copy without the entry
+            # (v3.16); a missing key is still a copy.
+            base = args[0]
+            if not isinstance(base, JsonVal):
+                raise GrassError("json_del on non-JSON value")
+            if not isinstance(base.data, dict):
+                self.json_error(
+                    "grass: json_del needs an object "
+                    f"(found {json_kind_name(base.data)})")
+            if not isinstance(args[1], str):
+                raise GrassError("json_del key is not a string")
+            if len(args[1].encode("utf-8")) > 16 * 1024 * 1024:
+                self.json_error(
+                    "grass: json_del key too large "
+                    "(limit 16 MiB)")
+            result = dict(base.data)
+            result.pop(args[1], None)
             return JsonVal(result)
         v = args[0]
         if not isinstance(v, JsonVal):
