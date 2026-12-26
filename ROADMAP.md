@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.13.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.14.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -573,11 +573,28 @@ sini; HP v3.13.1 belum terverifikasi (expect banner
 v3.13.1, Rust 296, Go 34, harness 615/615 rss).
 Detail: §71.
 
-**Yang belum:** verifikasi HP v3.13.1 (v3.8.x–v3.12.0 juga belum,
+**v3.14.0 — fix LOW audit final + exec + terminal
+style:** `grass fmt sublink/../real/...` tidak lagi
+nulis tembus symlink (komponen path dinilai apa
+adanya, `..` tidak menghapus nama symlink di
+depannya); trade-off hardlink/xattr dinyatakan di
+seksi fmt. `exec(cmd, args)` masuk sebagai keputusan
+terpisah yang akhirnya diambil: argv array saja,
+tidak ada bentuk shell-string di grammar, deadline
+30 detik (process group di-kill), cap 4 MiB per
+stream, kegagalan sebagai error value. Terminal
+style tree + sprout buat report commands (TTY saja;
+piped byte-identical kecuali `--pretty`; `--quiet`
+menyimpan kegagalan saja; NO_COLOR/TERM=dumb
+dihormati). 334 tes (298 Rust + 36 Go), harness
+615/615. HP v3.14.0 belum terverifikasi (expect
+banner v3.14.0, Rust 298, Go 36, harness 615/615
+rss). Detail: §72.
+
+**Yang belum:** verifikasi HP v3.14.0 (v3.8.x–v3.13.1 juga belum,
 superseded oleh GREEN v3.13.0); optimasi elisi retain/release (belum perlu);
 `clone()` user-facing (belum diputuskan); hapus key/elemen
-JSON (`json_del`, belum diputuskan); shell exec
-(keputusan terpisah); contract verifier (keputusan
+JSON (`json_del`, belum diputuskan); contract verifier (keputusan
 terpisah dari CP8).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh

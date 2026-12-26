@@ -433,12 +433,13 @@ impl<'a> Infer<'a> {
             }
             HirExpr::SysBuiltin { op, args, .. } => {
                 // Usable-pack arguments are scalars (string
-                // or number) except join's array (v3.2);
-                // results are proven by their declared type
+                // or number) except join's array (v3.2) and
+                // exec's argv array (v3.14); results are
+                // proven by their declared type
                 // (args/split array / JSON tree counted,
                 // interned strings scalar).
                 for (i, arg) in args.iter().enumerate() {
-                    let ctx = if *op == SysOp::Join && i == 0 {
+                    let ctx = if (*op == SysOp::Join && i == 0) || (*op == SysOp::Exec && i == 1) {
                         Proof::container()
                     } else {
                         Proof::scalar()

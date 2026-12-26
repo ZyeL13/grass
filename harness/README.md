@@ -101,7 +101,9 @@ compiler code is touched by this directory.
   shapes (v3.9.0 CP4), 2 float shapes (v3.10.0 CP5:
   `float_ops.grass`, `json_float.grass`), and 1
   assert/float_to_string shape (v3.11.0 CP6:
-  `assert_float_string.grass`);
+  `assert_float_string.grass`); `exec` (v3.14) is
+  host-dependent like file/HTTP and stays out —
+  Rust tests cover argv/no-shell, caps and errors;
   expected output from the oracle, never hand-written.
   See `corpus/README.md` for sources and the
   compile-error-by-design shapes deliberately skipped.

@@ -9,7 +9,7 @@ endif
 syntax keyword grassControl fn if else while for in break continue return import
 syntax keyword grassDecl let mut
 syntax keyword grassBool true false
-syntax keyword grassBuiltin print len push has del assert
+syntax keyword grassBuiltin print len push has del assert exec
 syntax keyword grassBuiltin json_parse json_stringify json_kind json_get json_at
 syntax keyword grassBuiltin json_len json_has json_as_int json_as_float
 syntax keyword grassBuiltin json_as_string json_as_bool json_is_null json_obj

@@ -45,7 +45,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.13.1**. Repo:
+Current version: **v3.14.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -613,6 +613,44 @@ fn main() {
   (year 0000 exists); a year outside 0000–9999 is a clean
   exit naming `format_ms`, never a clamp.
 
+### Running other programs (v3.14)
+
+- `exec(cmd, args)` — run a program by **argv array**, never
+  through a shell: `exec("git", ["status", "--short"])`.
+  There is no shell-string form — `exec("git status")` is a
+  parse error and `exec("git", "status")` is a type error
+  naming the array — so metacharacters in `cmd`/`args`
+  (`;`, `|`, `$(...)`, globs, quotes) are literal bytes
+  handed to the program, not syntax. `cmd` with a slash is
+  a path; without one, `execvp` searches `PATH` (stated,
+  not hidden). The child inherits the environment and
+  working directory (Grass cannot set either), reads stdin
+  from `/dev/null`, and starts with the usual termination
+  signals reset to default. The result is a JSON value:
+  `{"ok": true, "code": n, "stdout": s, "stderr": s}` when
+  the program ran — a nonzero code is data, not an error,
+  and death by signal reports `128 + signal` — or
+  `{"error": ...}` when it could not run or be captured:
+  empty command, spawn failure (errno named, the command
+  never echoed), timeout, output over cap, non-UTF-8
+  output. Failure is a value, never an exit, and
+  `is_error`/`expect_ok` work on it like every other
+  error value. Bounds, stated: a 30-second wall deadline
+  for the whole capture, after which the child's process
+  group is killed and reaped (a grandchild that calls
+  `setsid` escapes the group, as with every process-group
+  timeout); stdout and stderr each capped at 4 MiB, past
+  which the group is killed and the result is an error,
+  never a truncation; at most 1024 arguments and 1 MiB
+  of argv bytes; output must be valid UTF-8 without NUL
+  bytes (binary output is an error value). Captured
+  strings live in the JSON tree, not interned. There is
+  no sandbox — the child runs with your own permissions,
+  the same stated rule as `write_file` — but the power is
+  explicit in the source, one argv array at a time, where
+  a reader can see exactly what will run. See
+  `examples/exec.grass`.
+
 ### Error values get context (v3.6, CP1)
 
 Failure is already a value — `{"error": "msg"}` from HTTP,
@@ -691,9 +729,13 @@ there.
   and `grass fmt -` formats stdin to stdout — the
   editor format-on-save hook. Unchanged files are not
   rewritten; a rewrite never follows a symlink —
-  leaf, directory (trailing slash included), or any
-  parent component of the named path (format the real
-  path); `--check` reads through all of them and its
+  leaf, directory (trailing slash included), any
+  parent component of the named path, or a symlink
+  named before a `..` (`fmt sublink/../real/x.grass`
+  is refused: components are judged as written, a
+  following `..` does not un-name the link — format
+  the real path); `--check` reads through all of
+  them and its
   advice names the real file. A file the process
   cannot write under its applicable permission class
   (owner/group/other, not just the owner bit) is
@@ -704,11 +746,16 @@ there.
   batch (v3.13); a SIGKILL/power loss mid-write may
   leave a `.grass-tmp-*` temp file behind (the
   original is untouched until the rename lands).
+  Atomic rename breaks hardlinks (other links keep
+  the old content) and drops xattrs/ownership (the
+  mode, setuid bits included, is preserved) — the
+  same trade-off `write_file` states, here in the
+  fmt section where it also applies.
 - Syntax highlighting for vim and nano (the editors
   that exist in Termux) lives in `editors/` with
   install steps. Keyword lists mirror the lexer, and
   a Go test fails if either file's keyword list
-  differs from the 78 lexer keywords in either
+  differs from the 79 lexer keywords in either
   direction (missing or stale).
 - No LSP (rejected in BUILD-REPORT §69): `grassc` has
   no check-only mode, so diagnostics per keystroke
@@ -732,9 +779,10 @@ A language's character shows in what it will not do:
   integers and floats never convert implicitly, in Grass or
   in JSON accessors. An oversized
   response or file is an error, not a partial body. A too-deep
-  program is a diagnostic, not a compiler crash. There is no
-  shell exec / subprocess builtin: running other programs is a
-  separate decision, not a convenience to slip in.
+  program is a diagnostic, not a compiler crash. Running
+  other programs exists only as `exec(cmd, args)` (v3.14):
+  an argv array, never a shell string — there is no form
+  in which Grass parses a command line for you.
 - **No hidden cost.** Repeated `a = push(a, v)` is amortized
   O(1) per append and the README says when it is not (aliased
   base: O(n) copy). Repeated `concat` in a loop is O(n²) and
@@ -908,6 +956,35 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass lock <file>` | Pin the entry file + every transitive import by sha256 in `grass.lock` next to the entry (paths relative to it). |
 | `grass verify <file>` | Read-only: recompute the pins and report changed/added/removed drift vs `grass.lock` (exactly one JSON value; trailing garbage is malformed); writes, compiles and runs nothing. |
 
+**Terminal style: tree + sprout (v3.14).** Report commands
+(`test`, `fmt`, `lock`, `verify`, `build`, `check`) render a
+tree on a terminal under a one-per-invocation sprout header:
+
+```text
+  \ | /
+ -- 🌱 --  grass 3.14.0
+  / | \   growing something reliable
+
+grass test
+├─ a_test.grass ✓ 0.12s
+└─ b_test.grass ✗
+   └─ assertion failed at b_test.grass:2
+
+1/2 passed · 1 failed
+```
+
+Piped output is byte-identical to the plain form (no sprout,
+no ANSI, no tree glyphs) unless `--pretty` forces the styled
+form — and even then ANSI color never enters a pipe.
+`--quiet` suppresses header and summary and keeps failures.
+`NO_COLOR` keeps the sprout and tree, drops color;
+`TERM=dumb` drops the header. Styling writes only to stdout:
+errors keep their current channel, byte-identical, and exit
+codes never change. `grass run` renders nothing of its own —
+program output is never decorated. ✓/✗ carry the meaning
+without color; the sprout is double-width and the header
+layout accounts for it literally.
+
 **Terminal identity (v3.1.0).** One visual language across the
 CLI, `build-termux.sh`, and `test.sh`: the `grass.` wordmark, a
 plain rule, `[0x/04]` stage headers, and a calm palette (grass
@@ -935,7 +1012,7 @@ ignored). `grassc` lookup order: `$GRASS_GRASSC` → next to the
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **330 automated tests** (296 Rust + 34 Go) plus a
+- **334 automated tests** (298 Rust + 36 Go) plus a
   **615-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -944,7 +1021,7 @@ is bounded by the evidence:
   73-program corpus (audit triggers plus deterministic
   usable-pack/usability/string-path/format/error-ergonomics/
   JSON-construction/data-structure/float/assert shapes; args/env/file/
-  stdin/HTTP depend on the host and stay outside the harness
+  stdin/HTTP/exec depend on the host and stay outside the harness
   bound), and 48 leak
   shapes flat under a memory cap. The gate asserts its exact
   program counts and every program's stderr, so it cannot shrink
@@ -1037,8 +1114,18 @@ is bounded by the evidence:
   read-only check, SIGKILL temp-litter disclosure,
   lockfile trailing garbage, stale test count) and
   closes the roadmap (BUILD-REPORT §71). Phone
-  v3.13.1 NOT VERIFIED (expect banner v3.13.1, Rust
-  296, Go 34, harness 615/615 `rss`).
+  v3.13.1 NOT VERIFIED. v3.14.0 fixes the final-audit
+  LOW (`fmt sublink/../real/...` no longer writes
+  through the symlink; hardlink/xattr trade-off stated
+  in the fmt section) and adds `exec(cmd, args)`, the
+  argv-array subprocess with no shell form (30s
+  deadline, 4 MiB per stream, failure as a value),
+  and the tree + sprout terminal style for report
+  commands (TTY only; piped output byte-identical
+  plain unless `--pretty`; `--quiet` keeps failures;
+  BUILD-REPORT §72). Phone v3.14.0 NOT VERIFIED
+  (expect banner v3.14.0, Rust 298, Go 36, harness
+  615/615 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1138,7 +1225,7 @@ Comments start with `#`. Keywords include `len`, `push`, `has`,
 `substring`, `replace`, `path_join`, `file_exists`, `mkdir`,
 `remove_file`, `append_file`, `read_stdin`, `format_ms`,
 `is_error`, `error_message`, `with_context`, `expect_ok`,
-`to_float`, `float_to_int`) —
+`to_float`, `float_to_int`, `assert`, `exec`) —
 variables cannot take those names.
 
 ## How it's built
@@ -1199,7 +1286,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-330 automated tests (296 Rust + 34 Go) plus the 615-program proof
+334 automated tests (298 Rust + 36 Go) plus the 615-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

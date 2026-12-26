@@ -334,6 +334,12 @@ pub enum SysOp {
     /// The typechecker appends the location as a hidden
     /// third argument, so user arity stays 2.
     Assert,
+    /// exec(cmd, args) (v3.14): argv-array subprocess,
+    /// no shell string form exists to reject at runtime —
+    /// the grammar only has this shape. Returns a JSON
+    /// value: {"ok": true, "code": n, "stdout": s,
+    /// "stderr": s} or {"error": ...}; never exits.
+    Exec,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -372,6 +378,7 @@ impl SysOp {
             SysOp::FloatToInt => "float_to_int",
             SysOp::FloatToString => "float_to_string",
             SysOp::Assert => "assert",
+            SysOp::Exec => "exec",
             SysOp::StrEq => "str_eq",
         }
     }
@@ -380,6 +387,7 @@ impl SysOp {
             SysOp::Args | SysOp::NowMs | SysOp::ReadStdin => 0,
             SysOp::Substring | SysOp::Replace => 3,
             SysOp::Assert
+            | SysOp::Exec
             | SysOp::WriteFile
             | SysOp::AppendFile
             | SysOp::Concat
@@ -725,6 +733,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::FloatToInt => "'float_to_int'".to_string(),
         TokenKind::FloatToString => "'float_to_string'".to_string(),
         TokenKind::Assert => "'assert'".to_string(),
+        TokenKind::Exec => "'exec'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Float(s) => format!("float '{}'", s),
@@ -1925,7 +1934,8 @@ impl<'a> Parser<'a> {
             | TokenKind::ToFloat
             | TokenKind::FloatToInt
             | TokenKind::FloatToString
-            | TokenKind::Assert => {
+            | TokenKind::Assert
+            | TokenKind::Exec => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -1956,6 +1966,7 @@ impl<'a> Parser<'a> {
                     TokenKind::FloatToInt => SysOp::FloatToInt,
                     TokenKind::FloatToString => SysOp::FloatToString,
                     TokenKind::Assert => SysOp::Assert,
+                    TokenKind::Exec => SysOp::Exec,
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

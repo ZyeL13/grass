@@ -26,11 +26,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.13.1";
+const VERSION: &str = "3.14.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.13.1, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.14.0, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
@@ -8712,6 +8712,105 @@ fn main() {
             assert!(
                 diags[0].message.len() < 300,
                 "{name}: diagnostic floods: {:?}",
+                diags[0].message
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn exec_argv_no_shell_and_errors() {
+        // v3.14 exec(cmd, args): argv array only, never a
+        // shell — metacharacters arrive as literal bytes
+        // (the $(touch pwned) argument creates nothing),
+        // nonzero code is data, spawn failure / empty cmd
+        // / over-cap output / non-UTF-8 output are error
+        // values, and error text never echoes the command.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("exec-argv");
+        for (name, body) in [
+            (
+                "helper.sh",
+                "#!/bin/sh\nprintf 'arg1=[%s] arg2=[%s]\\n' \"$1\" \"$2\"\nprintf 'oops\\n' >&2\nexit 3\n",
+            ),
+            (
+                "big.sh",
+                "#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' 'a'\n",
+            ),
+            ("bin.sh", "#!/bin/sh\nprintf 'a\\377b\\n'\n"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+            std::fs::set_permissions(
+                dir.join(name),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let d = dir.display();
+        let src = format!(
+            "fn main() {{\n \
+             print(exec(\"{d}/helper.sh\", [\"a;b\", \"$(touch pwned)\"]))\n \
+             print(exec(\"echo\", [\"hi; there\"]))\n \
+             print(exec(\"\", []))\n \
+             print(exec(\"/nonexistent-grass-xyz\", []))\n \
+             print(exec(\"{d}/big.sh\", []))\n \
+             print(exec(\"{d}/bin.sh\", []))\n}}\n"
+        );
+        let input = write_source(&dir, "prog.grass", &src);
+        let out = dir.join("prog");
+        compile_file(&input, &out, false).expect("program must compile");
+        let mut cmd = Command::new(&out);
+        cmd.current_dir(&dir);
+        let (stdout, _stderr, code) = run_capture(cmd, &dir, 60);
+        let pwned = dir.join("pwned").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0, "stdout: {stdout}");
+        assert!(!pwned, "shell metacharacters must stay literal");
+        assert_eq!(
+            stdout,
+            "{\"ok\":true,\"code\":3,\"stdout\":\"arg1=[a;b] arg2=[$(touch pwned)]\\n\",\"stderr\":\"oops\\n\"}\n\
+             {\"ok\":true,\"code\":0,\"stdout\":\"hi; there\\n\",\"stderr\":\"\"}\n\
+             {\"error\":\"exec failed: empty command\"}\n\
+             {\"error\":\"exec failed: No such file or directory\"}\n\
+             {\"error\":\"exec failed: stdout too large (limit 4 MiB)\"}\n\
+             {\"error\":\"exec failed: output is not valid UTF-8 text\"}\n"
+        );
+    }
+
+    #[test]
+    fn exec_type_rejects_shell_string() {
+        // v3.14: there is no shell-string form to fall
+        // back to — one argument is a parse error, a
+        // string second argument is a type error naming
+        // the argv array, and non-string elements fail.
+        for (name, src, needle) in [
+            (
+                "exec-one-arg",
+                "fn main() { print(exec(\"ls -la\")) }\n",
+                "between the arguments in exec(...)",
+            ),
+            (
+                "exec-string-args",
+                "fn main() { print(exec(\"ls\", \"-la\")) }\n",
+                "exec(...) needs an array of strings",
+            ),
+            (
+                "exec-int-elem",
+                "fn main() { print(exec(\"ls\", [1])) }\n",
+                "exec(...) needs an array of strings",
+            ),
+            (
+                "exec-int-cmd",
+                "fn main() { print(exec(1, [])) }\n",
+                "exec(...) needs a string",
+            ),
+        ] {
+            let dir = test_dir(name);
+            let input = write_source(&dir, "bad.grass", src);
+            let diags = compile_file(&input, &dir.join("out"), false).expect_err("must fail");
+            assert!(
+                diags[0].message.contains(needle),
+                "{name}: {:?} lacks {needle:?}",
                 diags[0].message
             );
             let _ = std::fs::remove_dir_all(&dir);

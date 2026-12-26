@@ -2,8 +2,8 @@
  * write_file / sleep_ms / concat / contains / starts_with /
  * trim / to_int. v3.4 adds substring / replace / path_join /
  * file_exists / mkdir / remove_file; v3.5 adds append_file /
- * read_stdin / format_ms (bounds at their definitions
- * below).
+ * read_stdin / format_ms; v3.14 adds exec (argv array, no
+ * shell; bounds at their definitions below).
  *
  * Linked into a Grass program only when it uses one of these
  * builtins (codegen writes this file next to the object and
@@ -73,11 +73,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1126,4 +1130,320 @@ const char *grass_format_ms(word ms) {
         (long long)(rem % 1000));
     if (len < 0) oom();
     return intern(buf, (size_t)len);
+}
+
+/* ---- exec (v3.14) ---- */
+
+#define EXEC_TIMEOUT_MS 30000
+#define EXEC_OUTPUT_CAP (4u * 1024u * 1024u)
+#define EXEC_ARGS_CAP 1024
+#define EXEC_ARGV_BYTES_CAP (1024u * 1024u)
+
+struct exec_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+/* Append, growing geometrically; -1 when the result
+ * would pass EXEC_OUTPUT_CAP (the caller kills the
+ * child and returns an error value — output is never
+ * silently truncated). Capacity always leaves room
+ * for the terminating NUL. */
+static int exec_buf_append(struct exec_buf *buf,
+                           const char *chunk, size_t n) {
+    if (n > EXEC_OUTPUT_CAP - buf->len) return -1;
+    if (buf->len + n + 1 > buf->cap) {
+        size_t cap = buf->cap ? buf->cap : 8192;
+        while (cap < buf->len + n + 1) cap *= 2;
+        char *grown = realloc(buf->data, cap);
+        if (!grown) oom();
+        buf->data = grown;
+        buf->cap = cap;
+    }
+    memcpy(buf->data + buf->len, chunk, n);
+    buf->len += n;
+    buf->data[buf->len] = '\0';
+    return 0;
+}
+
+static int64_t exec_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* exec(cmd, args): run another program by argv array —
+ * fork + execvp, NEVER a shell. There is no shell-string
+ * form in the language, so metacharacters in cmd/args
+ * (`;`, `|`, `$(...)`, globs, quotes) are literal bytes
+ * handed to the program, not syntax. cmd with a slash is
+ * a path; without one, execvp searches PATH (the one
+ * lookup the caller cannot spell out in argv form, and
+ * it is stated here rather than hidden). argv[0] is cmd
+ * as written. The child inherits the environment and
+ * working directory (Grass cannot set either), gets
+ * /dev/null for stdin (no interactive input, no stealing
+ * the script's stdin), and starts with SIGPIPE/SIGINT/
+ * SIGQUIT/SIGTERM/SIGCHLD reset to default.
+ *
+ * Result: {"ok": true, "code": n, "stdout": s,
+ * "stderr": s} when the program ran — a nonzero code is
+ * data, not an error value, and death by signal reports
+ * 128 + signal (the shell convention). {"error": ...}
+ * when it could not run or could not be captured:
+ * empty cmd, spawn failure (errno named, cmd never
+ * echoed), timeout, output over cap, non-UTF-8 output.
+ * Failure is a value, never an exit, like read_file.
+ *
+ * Bounds, stated: 30s wall deadline (monotonic) for the
+ * whole capture, then the child's process GROUP is
+ * SIGKILLed and reaped — a grandchild that calls setsid
+ * escapes the group and is outside this bound, as with
+ * every process-group timeout. stdout and stderr are
+ * each capped at 4 MiB (the read_file cap); past it the
+ * group is killed and the result is an error, not a
+ * truncation. At most 1024 arguments, 1 MiB of argv
+ * bytes total. Output must be valid UTF-8 without NUL
+ * (the string invariant); binary output is an error
+ * value. Captured strings live in the JSON tree, not
+ * interned, so an exec loop does not grow the table.
+ * There is no sandbox: the child runs with the user's
+ * own permissions, exactly like write_file's stated
+ * rule — exec makes that power explicit in the source,
+ * one argv array at a time, where an auditor can read
+ * exactly what will run. */
+word *grass_exec(const char *cmd, const word *args) {
+    if (!cmd[0])
+        return result_error("exec failed: empty command");
+    word count = args[1];
+    if (count > EXEC_ARGS_CAP)
+        return result_error(
+            "exec failed: too many arguments (limit 1024)");
+    size_t argv_bytes = strlen(cmd) + 1;
+    char **argv = xmalloc(((size_t)count + 2) * sizeof(char *));
+    argv[0] = (char *)cmd;
+    for (word i = 0; i < count; i++) {
+        argv[i + 1] = (char *)(intptr_t)args[4 + i];
+        argv_bytes += strlen(argv[i + 1]) + 1;
+        if (argv_bytes > EXEC_ARGV_BYTES_CAP) {
+            free(argv);
+            return result_error(
+                "exec failed: arguments too large (limit 1 MiB)");
+        }
+    }
+    argv[count + 1] = NULL;
+
+    int out_pipe[2], err_pipe[2], xerr_pipe[2];
+    if (pipe2(out_pipe, O_CLOEXEC) != 0 ||
+        pipe2(err_pipe, O_CLOEXEC) != 0 ||
+        pipe2(xerr_pipe, O_CLOEXEC) != 0) {
+        int err = errno;
+        free(argv);
+        return result_errno("exec failed", err);
+    }
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull < 0) {
+        int err = errno;
+        free(argv);
+        return result_errno("exec failed", err);
+    }
+    fflush(stdout); /* no duplicated buffered print */
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        free(argv);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(xerr_pipe[0]); close(xerr_pipe[1]);
+        close(devnull);
+        return result_errno("exec failed", err);
+    }
+    if (pid == 0) {
+        /* Child: own process group so the timeout can
+         * kill the whole tree the program spawns. Any
+         * failure here reports errno through xerr_pipe
+         * (CLOEXEC: a successful exec closes it, which
+         * is how the parent tells spawn failure from a
+         * program that merely exits 127). */
+        int failed = 0;
+        if (setpgid(0, 0) != 0) failed = errno;
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        if (!failed && dup2(devnull, STDIN_FILENO) < 0)
+            failed = errno;
+        if (!failed && dup2(out_pipe[1], STDOUT_FILENO) < 0)
+            failed = errno;
+        if (!failed && dup2(err_pipe[1], STDERR_FILENO) < 0)
+            failed = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(xerr_pipe[0]);
+        if (devnull > STDERR_FILENO) close(devnull);
+        if (!failed) {
+            execvp(cmd, argv);
+            failed = errno;
+        }
+        ssize_t ignored = write(xerr_pipe[1], &failed,
+                                sizeof(failed));
+        (void)ignored;
+        _exit(127);
+    }
+    /* Parent. setpgid again to close the race where the
+     * timeout fires before the child sets its own group;
+     * EACCES/EINVAL just mean the child already did. */
+    (void)setpgid(pid, pid);
+    free(argv);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(xerr_pipe[1]);
+    close(devnull);
+
+    /* Spawn verdict first: EOF with no bytes means exec
+     * succeeded (CLOEXEC closed the write end); an int
+     * means it failed with that errno. This cannot block
+     * on program output — the pipe closes at exec,
+     * before the program writes anything. */
+    int spawn_errno = 0;
+    size_t got = 0;
+    while (got < sizeof(spawn_errno)) {
+        ssize_t n = read(xerr_pipe[0],
+                         (char *)&spawn_errno + got,
+                         sizeof(spawn_errno) - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(xerr_pipe[0]);
+    if (got == sizeof(spawn_errno) && spawn_errno != 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int status;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        return result_errno("exec failed", spawn_errno);
+    }
+
+    int out_fd = out_pipe[0], err_fd = err_pipe[0];
+    (void)fcntl(out_fd, F_SETFL, O_NONBLOCK);
+    (void)fcntl(err_fd, F_SETFL, O_NONBLOCK);
+    struct exec_buf out_buf = {NULL, 0, 0};
+    struct exec_buf err_buf = {NULL, 0, 0};
+    int64_t deadline = exec_now_ms() + EXEC_TIMEOUT_MS;
+    int status = 0, reaped = 0;
+    const char *failure = NULL;
+    while (!reaped || out_fd >= 0 || err_fd >= 0) {
+        if (!reaped) {
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid) reaped = 1;
+        }
+        if (reaped && out_fd < 0 && err_fd < 0) break;
+        int64_t remaining = deadline - exec_now_ms();
+        if (remaining <= 0) {
+            failure = "exec failed: timed out after 30000 ms";
+            break;
+        }
+        struct pollfd fds[2];
+        fds[0].fd = out_fd;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = err_fd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        /* With no pipe left open (child closed its
+         * output but still runs) poll is just the sleep
+         * until the next reap check or the deadline. */
+        int wait_ms = remaining > 50 ? 50 : (int)remaining;
+        int ready = poll(fds, 2, wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            failure = "exec failed: capture failed";
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            int fd = i == 0 ? out_fd : err_fd;
+            if (fd < 0 || fds[i].revents == 0) continue;
+            char chunk[16384];
+            ssize_t n = read(fd, chunk, sizeof(chunk));
+            if (n > 0) {
+                struct exec_buf *buf =
+                    i == 0 ? &out_buf : &err_buf;
+                if (exec_buf_append(buf, chunk, (size_t)n) != 0) {
+                    failure = i == 0
+                        ? "exec failed: stdout too large (limit 4 MiB)"
+                        : "exec failed: stderr too large (limit 4 MiB)";
+                }
+            } else if (n == 0 ||
+                       (errno != EAGAIN && errno != EINTR)) {
+                close(fd);
+                if (i == 0) out_fd = -1; else err_fd = -1;
+            }
+        }
+        if (failure) break;
+    }
+    if (failure) {
+        /* Kill the whole group, then reap the child so
+         * no zombie (or runaway) outlives the call. */
+        if (kill(-pid, SIGKILL) != 0) (void)kill(pid, SIGKILL);
+        if (!reaped) {
+            while (waitpid(pid, &status, 0) < 0 &&
+                   errno == EINTR)
+                ;
+        }
+        if (out_fd >= 0) close(out_fd);
+        if (err_fd >= 0) close(err_fd);
+        free(out_buf.data);
+        free(err_buf.data);
+        return result_error(failure);
+    }
+    if (!out_buf.data) out_buf.data = xstrdup("");
+    if (!err_buf.data) err_buf.data = xstrdup("");
+    if (!valid_utf8_text((const unsigned char *)out_buf.data,
+                         out_buf.len) ||
+        !valid_utf8_text((const unsigned char *)err_buf.data,
+                         err_buf.len)) {
+        free(out_buf.data);
+        free(err_buf.data);
+        return result_error(
+            "exec failed: output is not valid UTF-8 text");
+    }
+    word code;
+    if (WIFEXITED(status)) {
+        code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        code = 128 + WTERMSIG(status);
+    } else {
+        free(out_buf.data);
+        free(err_buf.data);
+        return result_error("exec failed: unknown child status");
+    }
+    /* {"ok": true, "code": n, "stdout": s, "stderr": s}
+     * — result_ok takes one leaf; four entries are built
+     * here with the same layout as list_dir. The buffers
+     * transfer into the tree. */
+    word *node = xmalloc((5 + 8) * sizeof(word));
+    node[0] = 1;
+    node[1] = 4;
+    node[2] = SHAPE_BRANCH_DEPTH(1);
+    node[3] = 5; /* object */
+    node[4] = 0;
+    node[5] = (word)(intptr_t)xstrdup("ok");
+    node[6] = (word)(intptr_t)new_leaf(KIND_BOOL, 1, 0);
+    node[7] = (word)(intptr_t)xstrdup("code");
+    node[8] = (word)(intptr_t)new_leaf(KIND_INT, code, 0);
+    node[9] = (word)(intptr_t)xstrdup("stdout");
+    node[10] = (word)(intptr_t)new_leaf(
+        KIND_STRING, (word)(intptr_t)out_buf.data,
+        (word)out_buf.len);
+    node[11] = (word)(intptr_t)xstrdup("stderr");
+    node[12] = (word)(intptr_t)new_leaf(
+        KIND_STRING, (word)(intptr_t)err_buf.data,
+        (word)err_buf.len);
+    return node;
 }

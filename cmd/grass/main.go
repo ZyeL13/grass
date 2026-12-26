@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.13.1"
+const version = "3.14.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -59,7 +59,21 @@ type decision struct {
 func usage() string { return usageFor(theme{}) }
 
 func usageFor(t theme) string {
-	return t.identity() + `
+	return t.identity() + usageBody(t)
+}
+
+// usageStyled is the stdout help surface in styled mode:
+// the sprout header replaces the identity frame (one
+// header per invocation). Quiet suppresses the header.
+func usageStyled() string {
+	if style.styled() && !style.quiet {
+		return sproutHeader(style.color()) + usageBody(stdoutTheme())
+	}
+	return usageFor(stdoutTheme())
+}
+
+func usageBody(t theme) string {
+	return `
 ` + t.sage("Usage:") + `
   grass run <file.grass>
       compile and run the program
@@ -78,6 +92,12 @@ func usageFor(t theme) string {
       read-only check against grass.lock
   grass version
       versions and environment
+
+Report commands render a tree on a
+terminal; piped output is plain.
+--pretty forces the tree, --quiet
+keeps only failures (global flags,
+or after the command).
 
 Ownership is reference counting
 (v2.0.0): arrays and maps are shared,
@@ -530,11 +550,19 @@ func expandGrassTargets(targets []string, check bool) ([]string, []error) {
 }
 
 func isSymlink(path string) bool {
-	// Clean first: Lstat("link/") follows the link on
-	// Linux (the trailing slash forces directory
-	// resolution), which let `grass fmt link/` rewrite
-	// through a symlinked directory (v3.13.1 CP8 LOW).
-	info, err := os.Lstat(filepath.Clean(path))
+	// Trim trailing separators only: Lstat("link/")
+	// follows the link on Linux (the trailing slash
+	// forces directory resolution), which let
+	// `grass fmt link/` rewrite through a symlinked
+	// directory (v3.13.1 CP8 LOW). Never Clean here:
+	// Clean lexically cancels `link/..` to nothing, so
+	// the symlink component vanished before it was
+	// judged (v3.14 FMT-DOTDOT-SYMLINK).
+	trimmed := strings.TrimRight(path, string(filepath.Separator))
+	if trimmed == "" {
+		trimmed = string(filepath.Separator)
+	}
+	info, err := os.Lstat(trimmed)
 	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
@@ -544,20 +572,28 @@ func isSymlink(path string) bool {
 // `link/subdir/` as firmly as `link.grass` itself
 // (v3.13.1 CP8 LOW: only the leaf was checked, so a
 // symlinked parent was silently followed). Components
-// are checked as named: "." and ".." are not symlinks,
-// and ancestors above a relative path are the caller's
-// cwd, not part of the named path.
+// are judged exactly as named, WITHOUT lexical
+// cleaning: `sublink/../real/inner.grass` names the
+// symlink sublink, and a following `..` does not
+// un-name it — the kernel resolves `..` after
+// following the link, into the target's parent, which
+// is not where lexical cancellation pretends it lands
+// (v3.14 FMT-DOTDOT-SYMLINK). "." and ".." themselves
+// are not symlinks, and ancestors above a relative
+// path are the caller's cwd, not part of the named
+// path. The prefix handed to Lstat keeps every named
+// component, `..` included, so each judgement is about
+// the path the user actually wrote.
 func symlinkComponent(path string) (string, bool) {
-	clean := filepath.Clean(path)
-	vol := filepath.VolumeName(clean)
-	rest := clean[len(vol):]
+	vol := filepath.VolumeName(path)
+	rest := path[len(vol):]
 	prefix := vol
-	if filepath.IsAbs(clean) {
+	if filepath.IsAbs(path) {
 		prefix += string(filepath.Separator)
 		rest = strings.TrimPrefix(rest, string(filepath.Separator))
 	}
 	for _, part := range strings.Split(rest, string(filepath.Separator)) {
-		if part == "" || part == "." {
+		if part == "" {
 			continue
 		}
 		if prefix == "" || strings.HasSuffix(prefix, string(filepath.Separator)) {
@@ -565,7 +601,7 @@ func symlinkComponent(path string) (string, bool) {
 		} else {
 			prefix += string(filepath.Separator) + part
 		}
-		if part == ".." {
+		if part == "." || part == ".." {
 			continue
 		}
 		if isSymlink(prefix) {
@@ -591,6 +627,7 @@ func symlinkComponent(path string) (string, bool) {
 // 2 on usage. Unchanged files are not rewritten (mtime
 // stays put, so watchers do not loop).
 func cmdFmt(args []string) int {
+	args = parseStyleFlags(args)
 	check := false
 	var targets []string
 	for _, a := range args {
@@ -633,21 +670,59 @@ func cmdFmt(args []string) int {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
 		failed = true
 	}
+	// Styled report rows (v3.14): collected alongside the
+	// exact plain/stderr output, rendered only when
+	// styled. Plain mode prints nothing extra.
+	var entries []treeEntry
+	formattedCount, unchangedCount := 0, 0
+	title := "grass fmt"
+	if check {
+		title = "grass fmt --check"
+	}
+	summary := func() string {
+		if check {
+			good := 0
+			for _, e := range entries {
+				if e.ok {
+					good++
+				}
+			}
+			s := fmt.Sprintf("%d/%d formatted", good, len(entries))
+			if bad := len(entries) - good; bad > 0 {
+				s += fmt.Sprintf(" · %d needs formatting", bad)
+			}
+			return s
+		}
+		var parts []string
+		if formattedCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d formatted", formattedCount))
+		}
+		if unchangedCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d unchanged", unchangedCount))
+		}
+		if len(parts) == 0 {
+			parts = append(parts, "0 formatted")
+		}
+		return strings.Join(parts, " · ")
+	}
 	for i, file := range files {
 		if comp, bad := symlinkComponent(file); bad && !check {
 			fmt.Fprintf(os.Stderr, "grass: %s passes through the symlink %s; refusing to rewrite its target (format the real file)\n", file, comp)
+			entries = append(entries, treeEntry{label: file, suffix: "refused (symlink)", details: []string{"passes through the symlink " + comp}})
 			failed = true
 			continue
 		}
 		before, err := os.Stat(file)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			entries = append(entries, treeEntry{label: file, suffix: "error", details: []string{err.Error()}})
 			failed = true
 			continue
 		}
 		src, err := readBoundedRegular(file, 32*1024*1024)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			entries = append(entries, treeEntry{label: file, suffix: "error", details: []string{err.Error()}})
 			failed = true
 			continue
 		}
@@ -659,11 +734,16 @@ func cmdFmt(args []string) int {
 					advice = real
 				}
 				fmt.Fprintf(os.Stderr, "grass: %s is not formatted (run: grass fmt %s)\n", file, advice)
+				entries = append(entries, treeEntry{label: file, suffix: "needs formatting", details: []string{"run: grass fmt " + advice}})
 				failed = true
+			} else {
+				entries = append(entries, treeEntry{label: file, ok: true, suffix: "formatted"})
 			}
 			continue
 		}
 		if formatted == string(src) {
+			unchangedCount++
+			entries = append(entries, treeEntry{label: file, ok: true, suffix: "unchanged"})
 			continue
 		}
 		// A file this process cannot write stays
@@ -677,17 +757,23 @@ func cmdFmt(args []string) int {
 		// (v3.13.1 CP8 LOW).
 		if !fileWritable(file) {
 			fmt.Fprintf(os.Stderr, "grass: %s is read-only; refusing to rewrite it\n", file)
+			entries = append(entries, treeEntry{label: file, suffix: "read-only"})
 			failed = true
 			continue
 		}
 		if err := writeFileAtomic(file, []byte(formatted), before.Mode(), before); err != nil {
 			fmt.Fprintf(os.Stderr, "grass: %v\n", err)
+			entries = append(entries, treeEntry{label: file, suffix: "error", details: []string{err.Error()}})
 			if remaining := len(files) - i - 1; remaining > 0 {
 				fmt.Fprintf(os.Stderr, "grass: stopping after the write failure; %d file(s) not processed\n", remaining)
 			}
+			printTree(title, entries, summary())
 			return 1
 		}
+		formattedCount++
+		entries = append(entries, treeEntry{label: file, ok: true, suffix: "formatted"})
 	}
+	printTree(title, entries, summary())
 	if failed {
 		return 1
 	}
@@ -731,6 +817,7 @@ func defaultOutput(input string) string {
 // calls os.Exit, so every `defer` in this function runs first —
 // including the temp-dir cleanup below (audit F1).
 func cmdRun(args []string) int {
+	args = parseStyleFlags(args)
 	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass run <file.grass> [--interactive|--strict]\n")
@@ -778,6 +865,7 @@ func cmdRun(args []string) int {
 }
 
 func cmdBuild(args []string) int {
+	args = parseStyleFlags(args)
 	args, mode, _ := parseModeFlags(args)
 	if len(args) == 0 || len(args) > 3 {
 		fmt.Fprint(os.Stderr, "usage: grass build <file.grass> [-o out] [--interactive|--strict]\n")
@@ -797,11 +885,16 @@ func cmdBuild(args []string) int {
 	if !compile(input, output, mode) {
 		return 1
 	}
-	fmt.Printf("%s %s\n", stdoutTheme().pass("Built"), output)
+	if style.styled() {
+		printTree("grass build", []treeEntry{{label: output, ok: true, suffix: "built"}}, "")
+	} else if !style.quiet {
+		fmt.Printf("%s %s\n", stdoutTheme().pass("Built"), output)
+	}
 	return 0
 }
 
 func cmdCheck(args []string) int {
+	args = parseStyleFlags(args)
 	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass check <file.grass> [--interactive|--strict]\n")
@@ -819,7 +912,11 @@ func cmdCheck(args []string) int {
 	if !compile(input, filepath.Join(dir, "program"), mode) {
 		return 1
 	}
-	fmt.Printf("%s %s compiles\n", stdoutTheme().pass("OK:"), input)
+	if style.styled() {
+		printTree("grass check", []treeEntry{{label: input, ok: true, suffix: "compiles"}}, "")
+	} else if !style.quiet {
+		fmt.Printf("%s %s compiles\n", stdoutTheme().pass("OK:"), input)
+	}
 	return 0
 }
 
@@ -931,6 +1028,7 @@ func currentLock(input string) (*lockFile, string, bool) {
 }
 
 func cmdLock(args []string) int {
+	args = parseStyleFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass lock <file.grass>\n")
 		return 2
@@ -960,11 +1058,25 @@ func cmdLock(args []string) int {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
 		return 1
 	}
-	fmt.Printf("%s %s (%d files pinned)\n", stdoutTheme().pass("Locked"), lockPath, len(lock.Files))
+	if style.styled() {
+		var entries []treeEntry
+		for _, f := range lock.Files {
+			entries = append(entries, treeEntry{label: f.Path, ok: true, suffix: "pinned"})
+		}
+		noun := "files"
+		if len(lock.Files) == 1 {
+			noun = "file"
+		}
+		printTree("grass lock "+args[0], entries,
+			fmt.Sprintf("grass.lock written · %d %s", len(lock.Files), noun))
+	} else if !style.quiet {
+		fmt.Printf("%s %s (%d files pinned)\n", stdoutTheme().pass("Locked"), lockPath, len(lock.Files))
+	}
 	return 0
 }
 
 func cmdVerify(args []string) int {
+	args = parseStyleFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass verify <file.grass>\n")
 		return 2
@@ -1020,6 +1132,7 @@ func cmdVerify(args []string) int {
 		want[f.Path] = f
 	}
 	var drift []string
+	var entries []treeEntry
 	seen := map[string]bool{}
 	for _, f := range current.Files {
 		seen[f.Path] = true
@@ -1027,24 +1140,36 @@ func cmdVerify(args []string) int {
 		switch {
 		case !pinnedFile:
 			drift = append(drift, fmt.Sprintf("added   %s (not in grass.lock)", f.Path))
+			entries = append(entries, treeEntry{label: f.Path, suffix: "added (not in grass.lock)"})
 		case w.SHA256 != f.SHA256 || w.Bytes != f.Bytes:
 			drift = append(drift, fmt.Sprintf("changed %s", f.Path))
+			entries = append(entries, treeEntry{label: f.Path, suffix: "changed"})
+		default:
+			entries = append(entries, treeEntry{label: f.Path, ok: true})
 		}
 	}
 	for path := range want {
 		if !seen[path] {
 			drift = append(drift, fmt.Sprintf("removed %s (in grass.lock, no longer imported)", path))
+			entries = append(entries, treeEntry{label: path, suffix: "removed (no longer imported)"})
 		}
 	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].label < entries[j].label })
 	if len(drift) > 0 {
 		sort.Strings(drift)
 		for _, d := range drift {
 			fmt.Fprintf(os.Stderr, "grass: %s\n", d)
 		}
 		fmt.Fprintf(os.Stderr, "grass: %s does not match grass.lock; review the change, then re-run: grass lock %s\n", args[0], args[0])
+		printTree("grass verify", entries, "verify failed · run: grass lock "+args[0])
 		return 1
 	}
-	fmt.Printf("%s %s matches grass.lock (%d files)\n", stdoutTheme().pass("OK:"), args[0], len(current.Files))
+	if style.styled() {
+		printTree("grass verify", entries,
+			fmt.Sprintf("verify passed · %d files", len(current.Files)))
+	} else if !style.quiet {
+		fmt.Printf("%s %s matches grass.lock (%d files)\n", stdoutTheme().pass("OK:"), args[0], len(current.Files))
+	}
 	return 0
 }
 
@@ -1059,6 +1184,7 @@ func cmdVerify(args []string) int {
 // non-regular *_test.grass entry is a loud SKIP on stderr
 // (and fails the run), never silently ignored.
 func cmdTest(args []string) int {
+	args = parseStyleFlags(args)
 	if len(args) > 1 {
 		fmt.Fprint(os.Stderr, "usage: grass test [file-or-dir]\n")
 		return 2
@@ -1073,6 +1199,7 @@ func cmdTest(args []string) int {
 		return 2
 	}
 	var files []string
+	var rows []treeEntry
 	skipped := 0
 	if info.IsDir() {
 		entries, err := os.ReadDir(target)
@@ -1091,6 +1218,7 @@ func cmdTest(args []string) int {
 				files = append(files, path)
 			} else {
 				skipped++
+				rows = append(rows, treeEntry{label: path, warn: true, suffix: "skipped (not a regular file)"})
 				fmt.Fprintf(os.Stderr, "SKIP %s (not a regular file: broken symlink, device, pipe or directory)\n", path)
 			}
 		}
@@ -1119,8 +1247,12 @@ func cmdTest(args []string) int {
 	passed := 0
 	for i, file := range files {
 		out := filepath.Join(dir, fmt.Sprintf("test-%d", i))
+		start := time.Now()
 		if !compile(file, out, "auto") {
-			fmt.Printf("FAIL %s (compile)\n", file)
+			rows = append(rows, treeEntry{label: file, suffix: "compile failed"})
+			if !style.styled() {
+				fmt.Printf("FAIL %s (compile)\n", file)
+			}
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1130,19 +1262,42 @@ func cmdTest(args []string) int {
 		cmd.Stderr = cmd.Stdout
 		runErr := cmd.Run()
 		cancel()
+		elapsed := fmt.Sprintf("%.2fs", time.Since(start).Seconds())
 		if runErr == nil {
 			passed++
-			fmt.Printf("PASS %s\n", file)
+			rows = append(rows, treeEntry{label: file, ok: true, suffix: elapsed})
+			if !style.styled() && !style.quiet {
+				fmt.Printf("PASS %s\n", file)
+			}
 			continue
 		}
-		fmt.Printf("FAIL %s (%v)\n", file, runErr)
+		var details []string
 		for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
 			if line != "" {
+				details = append(details, line)
+			}
+		}
+		rows = append(rows, treeEntry{label: file, details: details})
+		if !style.styled() {
+			fmt.Printf("FAIL %s (%v)\n", file, runErr)
+			for _, line := range details {
 				fmt.Printf("  %s\n", line)
 			}
 		}
 	}
-	fmt.Printf("%d/%d tests passed\n", passed, len(files))
+	if style.styled() {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].label < rows[j].label })
+		summary := fmt.Sprintf("%d/%d passed", passed, len(files))
+		if failed := len(files) - passed; failed > 0 {
+			summary += fmt.Sprintf(" · %d failed", failed)
+		}
+		if skipped > 0 {
+			summary += fmt.Sprintf(" · %d skipped", skipped)
+		}
+		printTree("grass test", rows, summary)
+	} else if !style.quiet {
+		fmt.Printf("%d/%d tests passed\n", passed, len(files))
+	}
 	if passed != len(files) || skipped > 0 {
 		return 1
 	}
@@ -1169,6 +1324,7 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 }
 
 func cmdVersion(extra []string) int {
+	extra = parseStyleFlags(extra)
 	// `version` takes no arguments. It used to silently ignore them,
 	// so `grass version --typo` printed versions and exited 0 as if
 	// everything were fine (audit I1). run/build/check already reject
@@ -1182,6 +1338,9 @@ func cmdVersion(extra []string) int {
 	// so they keep their exact plain shape (color only on tty,
 	// and its capture is a pipe, hence plain).
 	t := stdoutTheme()
+	if style.styled() && !style.quiet {
+		fmt.Print(sproutHeader(style.color()))
+	}
 	fmt.Printf("%s %s\n", t.wordmark("grass"), version)
 	grassc, err := findGrassc()
 	if err != nil {
@@ -1207,6 +1366,12 @@ func main() {
 }
 
 func run(args []string) int {
+	// Global style flags before the command; report
+	// commands also accept them in their own arguments.
+	for len(args) > 0 && (args[0] == "--pretty" || args[0] == "--quiet") {
+		parseStyleFlags(args[:1])
+		args = args[1:]
+	}
 	if len(args) < 1 {
 		fmt.Fprint(os.Stderr, usageFor(stderrTheme()))
 		return 2
@@ -1233,7 +1398,7 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "grass: '%s' takes no arguments (got %q)\n\n%s", args[0], args[1], usageFor(stderrTheme()))
 			return 2
 		}
-		fmt.Print(usageFor(stdoutTheme()))
+		fmt.Print(usageStyled())
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "grass: unknown command %q\n\n%s", args[0], usageFor(stderrTheme()))

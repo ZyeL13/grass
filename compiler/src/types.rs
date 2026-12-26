@@ -2099,6 +2099,14 @@ impl Checker {
                     SysOp::FloatToInt => (&[Ty::Float], Ty::Int),
                     SysOp::FloatToString => (&[Ty::Float], Ty::Str),
                     SysOp::Assert => (&[Ty::Bool, Ty::Str], Ty::Bool),
+                    // exec(cmd, args) (v3.14): argv array of
+                    // strings only — there is no shell-string
+                    // overload, so exec("ls -la") and
+                    // exec("ls", "-la") are compile errors
+                    // naming the array shape.
+                    SysOp::Exec => {
+                        (&[Ty::Str, Ty::Array(Rc::new(Ty::Str))], Ty::Json)
+                    }
                 };
                 let mut hir_args = Vec::new();
                 for (arg, want) in args.iter().zip(expected.iter()) {

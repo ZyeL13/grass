@@ -2227,6 +2227,7 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
                 "grass_assert",
                 vec![types::I64, pointer_ty, pointer_ty],
             ),
+            (SysOp::Exec, "grass_exec", vec![pointer_ty, pointer_ty]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);

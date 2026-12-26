@@ -156,6 +156,10 @@ pub enum TokenKind {
     /// assert(cond, msg) (v3.11, CP6): testing assertion
     /// with source location in the failure diagnostic.
     Assert,
+    /// exec(cmd, args) (v3.14): run another program by
+    /// argv array, never through a shell. Keyword like
+    /// the other builtins, so it can never be shadowed.
+    Exec,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -642,6 +646,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "float_to_int" => TokenKind::FloatToInt,
                     "float_to_string" => TokenKind::FloatToString,
                     "assert" => TokenKind::Assert,
+                    "exec" => TokenKind::Exec,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

@@ -9,7 +9,7 @@ hover/completion would need compiler internals that are
 not exposed).
 
 Keyword lists in both files mirror
-`compiler/src/lexer.rs` (78 keywords). The Go test
+`compiler/src/lexer.rs` (79 keywords). The Go test
 `TestEditorHighlightingCoversLexerKeywords` parses the
 lexer and fails if any keyword is missing from either
 file, so highlighting cannot silently drift behind the

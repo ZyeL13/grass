@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.13.1") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.13.1", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.14.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.14.0", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.13.1\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.14.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.13.1" ||
-			lines[1] != "grassc 3.13.1" ||
+		if len(lines) != 4 || lines[0] != "grass 3.14.0" ||
+			lines[1] != "grassc 3.14.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -989,6 +989,39 @@ func TestFmtExpansionSymlinkDedup(t *testing.T) {
 	got, _ = os.ReadFile(inner)
 	if code != 1 || string(got) != "fn main() {\nprint(3)\n}\n" || !strings.Contains(stderr, "passes through the symlink") {
 		t.Fatalf("symlink parent code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	// A `..` after a symlink does not un-name it
+	// (v3.14 FMT-DOTDOT-SYMLINK): lexical Clean used to
+	// cancel sublink/.. before the component check, so
+	// both the file form and the directory form wrote
+	// through the link. Named components are judged as
+	// written; --check still reads through.
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	realInner := writeFile(t, realDir, "inner.grass", "fn main() {\nprint(5)\n}\n")
+	dotdotFile := dirLink + "/../real/inner.grass"
+	code, _, stderr = runGrass(t, bin, nil, "fmt", dotdotFile)
+	got, _ = os.ReadFile(realInner)
+	if code != 1 || string(got) != "fn main() {\nprint(5)\n}\n" || !strings.Contains(stderr, "passes through the symlink") {
+		t.Fatalf("dotdot symlink file code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", dirLink+"/../real")
+	got, _ = os.ReadFile(realInner)
+	if code != 1 || string(got) != "fn main() {\nprint(5)\n}\n" || !strings.Contains(stderr, "symlinked directory") {
+		t.Fatalf("dotdot symlink dir code=%d inner=%q stderr:\n%s", code, got, stderr)
+	}
+	code, _, stderr = runGrass(t, bin, nil, "fmt", "--check", dotdotFile)
+	if code != 1 || !strings.Contains(stderr, "is not formatted") {
+		t.Fatalf("dotdot symlink check code=%d stderr:\n%s", code, stderr)
+	}
+	// `..` with no symlink component is not banned:
+	// the same shape through a real directory formats.
+	code, _, stderr = runGrass(t, bin, nil, "fmt", sub+"/../real/inner.grass")
+	got, _ = os.ReadFile(realInner)
+	if code != 0 || string(got) != "fn main() {\n    print(5)\n}\n" {
+		t.Fatalf("dotdot real code=%d inner=%q stderr:\n%s", code, got, stderr)
 	}
 	// Dedup prefers the spelling with no symlink
 	// component, so parent-link + real formats once.

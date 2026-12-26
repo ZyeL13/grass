@@ -4414,3 +4414,112 @@ closed; what remains is listed in ROADMAP (shell
 exec and contract verifier as separate decisions,
 `clone()`/`json_del` undecided, retain/release
 elision not yet needed).
+
+## 72. v3.14.0 — final-audit LOW fix, exec, terminal style
+
+Final audit of v3.13.1 PASS WITH WARNINGS, no
+HIGH/MEDIUM, one LOW sibling of the CP8 symlink
+class: `grass fmt sublink/../real/inner.grass`
+formatted through the symlink (rc0), and the
+directory form wrote outside the listed directory.
+Root cause: `symlinkComponent` judged components of
+the lexically Cleaned path, and Clean cancels
+`sublink/..` before the check ever sees the link —
+while the kernel resolves `..` AFTER following the
+link, into the target's parent. Fix at the mechanism:
+named components are judged exactly as written, no
+lexical cleaning anywhere in the check (`isSymlink`
+trims trailing separators only, never Cleans); the
+prefix handed to Lstat keeps every named component,
+`..` included. A `..` with no symlink component
+(`sub/../real/inner.grass`) still formats — the
+policy refuses named symlinks, not dotdot. Dedup
+preference, `--check` read-through and advice, and
+the uniform leaf/parent/dir policy are unchanged.
+The hardlink/xattr trade-off of atomic rename, stated
+in the write_file section, is now also stated in the
+fmt section where it applies. Cases folded into the
+existing fmt symlink test (file form, dir form,
+--check, real-dotdot allowed).
+
+`exec(cmd, args)` — the separate decision, taken:
+argv array only, and the shell-string form is
+rejected by the grammar itself, not at runtime.
+`exec("ls -la")` is a parse error; `exec("ls",
+"-la")` and non-string elements are compile errors
+naming `an array of strings`. Runtime is fork +
+execvp in sys_runtime.c, never a shell:
+metacharacters are literal argv bytes (test:
+`$(touch pwned)` creates nothing). cmd with a slash
+is a path, without one execvp searches PATH — stated,
+not hidden. Child inherits env/cwd (Grass cannot set
+either), stdin is /dev/null, termination signals
+reset to default, own process group. Spawn failure
+is distinguished from exit 127 by a CLOEXEC errno
+pipe. Result `{"ok": true, "code": n, "stdout": s,
+"stderr": s}` (nonzero code is data; signal death is
+128 + signal) or `{"error": ...}` — empty command,
+spawn errno (command never echoed), timeout, output
+over cap, non-UTF-8 output; failure is a value,
+never an exit, and is_error/expect_ok apply. Bounds:
+30s monotonic deadline for the whole capture, then
+the process group is SIGKILLed and reaped (setsid
+grandchildren escape the group — stated limit of
+every process-group timeout; timeout verified by
+hand: sleep 31 returned the error at 30.003s, no
+survivor); stdout/stderr each capped at 4 MiB via a
+poll loop draining both pipes (no deadlock, no
+truncation — over cap kills and errors); at most
+1024 arguments, 1 MiB argv bytes; output must be
+valid UTF-8 without NUL. Captured strings live in
+the JSON tree, not interned. No sandbox — child runs
+with the user's permissions, the write_file rule —
+but the power is explicit in source, one argv array
+at a time. Rejected: shell string (injection by
+construction), stdin feeding / env / cwd options
+(not the smallest coherent slice), streaming output
+(capture-then-value matches every other builtin),
+timeout as a parameter (fixed bound, stated; a
+parameter can come when a caller needs it).
+`exec` is a keyword (79 lexer keywords; editor lists
+updated, gate bidirectional). Host-dependent like
+file/HTTP: outside the harness bound, stated in
+harness/README; Rust tests cover argv literalness,
+code/stderr capture, PATH lookup, empty/spawn/cap/
+UTF-8 errors, and the shell-string rejections.
+`examples/exec.grass` added.
+
+Terminal style, tree + sprout (user-chosen spec
+2026-12-26): report commands (test, fmt, lock,
+verify, build, check) render a tree under a
+one-per-invocation sprout header on a TTY;
+help/version take the sprout header in styled mode;
+`grass run` renders nothing of its own. Invariants
+implemented and tested: piped output byte-identical
+plain unless `--pretty` forces tree + sprout (ANSI
+color still never enters a pipe); exit codes
+unchanged; `--quiet` suppresses header and summary
+and keeps failures (passing entries dropped);
+styling writes only to stdout — every stderr line is
+byte-identical in styled mode (fmt --check and
+verify drift errors keep their channel, the tree is
+the stdout report); 🌱 double-width handled by a
+fixed literal header layout, tree glyphs
+single-width. NO_COLOR keeps sprout/tree, drops
+color; TERM=dumb drops header and color on a TTY.
+Color is ANSI basics per spec (✓ 32, ✗ 31, warning
+33, dim paths/glyphs, bold command). Flags are
+global (before the command) or per report command.
+Test durations render in styled mode only; summary
+shapes follow the spec (`1/2 passed · 1 failed`,
+omitted zero parts).
+
+Tests: +2 Rust (exec argv/errors, exec shell-string
+rejection), +2 Go (style render invariants, pretty/
+quiet integration across test/fmt/lock/verify with
+stderr byte-identity), dotdot cases folded into the
+fmt symlink test. Counts: 334 tests (298 Rust + 36
+Go), harness 615/615 (476 enum + 18 negative + 73
+corpus + 48 leak) VA + forced RSS, leak-allowed 0.
+Phone v3.14.0 NOT VERIFIED: expect banner v3.14.0,
+Rust 298, Go 36, harness 615/615 rss.

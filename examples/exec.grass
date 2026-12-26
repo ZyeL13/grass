@@ -1,0 +1,15 @@
+# exec (v3.14): run another program by argv array,
+# never through a shell. Metacharacters in arguments
+# are literal bytes: the second argument below prints
+# as-is, it does not run anything. Failure to spawn,
+# a 30s timeout, or output over 4 MiB comes back as
+# {"error": ...}; a nonzero exit code is data.
+fn main() {
+    r := exec("echo", ["hello; $(not a shell)"])
+    if is_error(r) {
+        eprint(error_message(r))
+        print(exit_code(1))
+    }
+    print(json_as_string(json_get(r, "stdout")))
+    print(json_as_int(json_get(r, "code")))
+}
