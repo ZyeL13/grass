@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.18.2"
+const version = "3.25.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -77,8 +77,19 @@ func usageBody(t theme) string {
 ` + t.sage("Usage:") + `
   grass run <file.grass>
       compile and run the program
+  grass repl
+      interactive session: statements,
+      bare expressions echo, :help inside
+      (replays the session; see :help)
+  grass watch [--interval ms] <file.grass>
+      compile and run; rerun on change
+      to the file or its imports
+      (poll + hash; Ctrl-C stops)
   grass build <file.grass> [-o out]
       compile to a native executable
+  grass build --target wasm32 <file.grass>
+      compile the core subset to .wasm
+      (int/bool/float/string; see README)
   grass check <file.grass>
       check only; leave no binary behind
   grass fmt [--check] <file-or-dir>...
@@ -91,12 +102,20 @@ func usageBody(t theme) string {
       pin entry + imports in grass.lock
   grass verify <file.grass>
       read-only check against grass.lock
+  grass add [--registry dir] name@ver [entry]
+      pin a local-registry package
+      in grass.lock (no network)
+  grass list [--registry dir]
+      list local registry packages
   grass verify-contract [--yes] <preview.json>
       offline preview of a contract call;
       never signs, never sends
   grass lsp
       language server (stdio):
       diagnostics, hover, completion
+  grass doc <file.grass> [-o out.md]
+      Markdown API docs for the file
+      and its imports (read-only)
   grass version
       versions and environment
 
@@ -200,19 +219,41 @@ func findGrassc() (string, error) {
 // runGrassc runs grassc and returns diagnostics on failure (nil on
 // success) plus any ownership decisions it met (always empty since
 // v2.0.0; kept for the JSON shape).
-func runGrassc(input, output, mode, policyPath string) ([]diagnostic, []decision) {
+func runGrassc(input, output, mode, policyPath, target string) ([]diagnostic, []decision) {
+	return runGrasscContext(context.Background(), input, output, mode, policyPath, target)
+}
+
+// runGrasscContext is runGrassc with cancellation (v3.22 watch):
+// cancelling ctx kills grassc's whole process group, so the cc
+// link step grassc spawned does not outlive a Ctrl-C. Only the
+// cancellable form sets a process group; plain run/build/check
+// keep their exact previous process shape.
+func runGrasscContext(ctx context.Context, input, output, mode, policyPath, target string) ([]diagnostic, []decision) {
 	grassc, err := findGrassc()
 	if err != nil {
 		return []diagnostic{{File: input, Message: err.Error()}}, nil
 	}
 	args := []string{"compile", input, "-o", output, "--diagnostics-json", "--mode", mode}
+	if target != "" && target != "native" {
+		args = append(args, "--target", target)
+	}
 	// Lstat, not Stat: a dangling grass.policy symlink must reach
 	// grassc and error there, not silently mean "no policy"
 	// (audit SA7-8).
 	if _, err := os.Lstat(policyPath); err == nil {
 		args = append(args, "--policy", policyPath)
 	}
-	cmd := exec.Command(grassc, args...)
+	cmd := exec.CommandContext(ctx, grassc, args...)
+	if ctx != context.Background() {
+		setProcessGroup(cmd)
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return os.ErrProcessDone
+			}
+			return killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = 5 * time.Second
+	}
 	// JSON diagnostics come on stdout; anything else (linker chatter,
 	// crashes) comes on stderr. Keep them apart so JSON stays parseable.
 	var stdout, stderr strings.Builder
@@ -799,6 +840,10 @@ func cmdFmt(args []string) int {
 // temp dir on every compile failure (audit F1). Callers decide the exit
 // code after their defers have run.
 func compile(input, output, mode string) bool {
+	return compileTarget(input, output, mode, "native")
+}
+
+func compileTarget(input, output, mode, target string) bool {
 	policyPath := filepath.Join(filepath.Dir(input), "grass.policy")
 	if mode != "auto" {
 		fmt.Fprintf(os.Stderr, "grass: --%s is inert since v2.0.0 (reference counting; no ownership trade-off to decide)\n", mode)
@@ -806,7 +851,7 @@ func compile(input, output, mode string) bool {
 	if _, err := os.Lstat(policyPath); err == nil {
 		fmt.Fprintf(os.Stderr, "grass: %s is inert since v2.0.0 (reference counting; validated, then ignored)\n", policyPath)
 	}
-	diags, _ := runGrassc(input, output, mode, policyPath)
+	diags, _ := runGrassc(input, output, mode, policyPath, target)
 	if diags != nil {
 		printDiagnostics(diags)
 		return false
@@ -828,6 +873,10 @@ func defaultOutput(input string) string {
 // including the temp-dir cleanup below (audit F1).
 func cmdRun(args []string) int {
 	args = parseStyleFlags(args)
+	if hasTargetFlag(args) {
+		fmt.Fprint(os.Stderr, "grass: 'run' does not take --target (it compiles and runs native; use 'grass build --target wasm32' for a .wasm module)\n")
+		return 2
+	}
 	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass run <file.grass> [--interactive|--strict]\n")
@@ -874,25 +923,83 @@ func cmdRun(args []string) int {
 	return 0
 }
 
+// hasTargetFlag reports whether args carry --target in either
+// spelling, for commands that do not accept it (run/check):
+// naming the flag beats a bare usage line, and silently running
+// native when wasm32 was asked for would be a lie.
+func hasTargetFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--target" || strings.HasPrefix(arg, "--target=") {
+			return true
+		}
+	}
+	return false
+}
+
 func cmdBuild(args []string) int {
 	args = parseStyleFlags(args)
 	args, mode, _ := parseModeFlags(args)
-	if len(args) == 0 || len(args) > 3 {
-		fmt.Fprint(os.Stderr, "usage: grass build <file.grass> [-o out] [--interactive|--strict]\n")
-		return 2
-	}
-	input := args[0]
-	output := defaultOutput(input)
-	for i := 1; i < len(args); i++ {
-		if args[i] == "-o" && i+1 < len(args) {
+	const buildUsage = "usage: grass build [--target native|wasm32] <file.grass> [-o out] [--interactive|--strict]\n"
+	var input, output, target string
+	inputSet, outputSet, targetSet := false, false, false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-o":
+			if outputSet || i+1 >= len(args) {
+				fmt.Fprint(os.Stderr, buildUsage)
+				return 2
+			}
+			outputSet = true
 			output = args[i+1]
 			i++
-		} else {
-			fmt.Fprintf(os.Stderr, "grass: unknown argument %q\nusage: grass build <file.grass> [-o out]\n", args[i])
+		case arg == "--target" || strings.HasPrefix(arg, "--target="):
+			if targetSet {
+				fmt.Fprint(os.Stderr, "grass: --target given twice (keep one)\n"+buildUsage)
+				return 2
+			}
+			targetSet = true
+			if arg == "--target" {
+				if i+1 >= len(args) {
+					fmt.Fprint(os.Stderr, "grass: --target needs native or wasm32\n"+buildUsage)
+					return 2
+				}
+				target = args[i+1]
+				i++
+			} else {
+				target = strings.TrimPrefix(arg, "--target=")
+			}
+			if target != "native" && target != "wasm32" {
+				fmt.Fprintf(os.Stderr, "grass: --target must be native or wasm32 (got %q)\n%s", target, buildUsage)
+				return 2
+			}
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(os.Stderr, "grass: unknown argument %q\n%s", arg, buildUsage)
+			return 2
+		case !inputSet:
+			inputSet = true
+			input = arg
+		default:
+			fmt.Fprintf(os.Stderr, "grass: unknown argument %q\n%s", arg, buildUsage)
 			return 2
 		}
 	}
-	if !compile(input, output, mode) {
+	if !inputSet {
+		fmt.Fprint(os.Stderr, buildUsage)
+		return 2
+	}
+	if target == "" {
+		target = "native"
+	}
+	if !outputSet {
+		output = defaultOutput(input)
+		if target == "wasm32" {
+			// defaultOutput strips the source extension;
+			// a wasm module says so in its name.
+			output += ".wasm"
+		}
+	}
+	if !compileTarget(input, output, mode, target) {
 		return 1
 	}
 	if style.styled() {
@@ -905,6 +1012,10 @@ func cmdBuild(args []string) int {
 
 func cmdCheck(args []string) int {
 	args = parseStyleFlags(args)
+	if hasTargetFlag(args) {
+		fmt.Fprint(os.Stderr, "grass: 'check' does not take --target (it checks the native compile; use 'grass build --target wasm32' for the wasm subset)\n")
+		return 2
+	}
 	args, mode, _ := parseModeFlags(args)
 	if len(args) != 1 {
 		fmt.Fprint(os.Stderr, "usage: grass check <file.grass> [--interactive|--strict]\n")
@@ -934,7 +1045,11 @@ func cmdCheck(args []string) int {
 // + read-only verifier. The decision (BUILD-REPORT
 // §70): no registry, no network fetch, no semver
 // resolution, no manifest — imports stay local files
-// (CP3). What an agent workflow needs before running
+// (CP3). v3.19 (§81) adds the local-first registry on
+// top: exact name@version pins in grass.lock v2,
+// resolved by grassc only through the pin, still no
+// network fetch (registry.go). What an agent
+// workflow needs before running
 // code it did not write is proof the code is the code
 // that was reviewed: `grass lock` pins the entry file
 // plus every transitive import by sha256 in grass.lock
@@ -954,9 +1069,10 @@ type lockEntry struct {
 }
 
 type lockFile struct {
-	Version int         `json:"version"`
-	Entry   string      `json:"entry"`
-	Files   []lockEntry `json:"files"`
+	Version  int          `json:"version"`
+	Entry    string       `json:"entry"`
+	Files    []lockEntry  `json:"files"`
+	Packages []packagePin `json:"packages,omitempty"`
 }
 
 // depsFiles asks grassc for the canonical entry+imports
@@ -971,42 +1087,54 @@ func depsFiles(input string) ([]string, bool) {
 // that follows reports the real error — printing the
 // deps diagnostics too would say everything twice.
 func depsFilesMode(input string, quiet bool) ([]string, bool) {
+	files, diags, ok := depsFilesDiag(context.Background(), input)
+	if !ok && !quiet {
+		printDiagnostics(diags)
+	}
+	return files, ok
+}
+
+// depsFilesDiag is depsFiles returning the diagnostics instead
+// of printing them (v3.22 watch: it reports them itself and
+// adds the named files to its watch set), with cancellation so
+// Ctrl-C during a deps call does not wait on grassc.
+func depsFilesDiag(ctx context.Context, input string) ([]string, []diagnostic, bool) {
 	grassc, err := findGrassc()
 	if err != nil {
-		if !quiet {
-			printDiagnostics([]diagnostic{{File: input, Message: err.Error()}})
-		}
-		return nil, false
+		return nil, []diagnostic{{File: input, Message: err.Error()}}, false
 	}
-	cmd := exec.Command(grassc, "deps", input)
+	cmd := exec.CommandContext(ctx, grassc, "deps", input)
+	if ctx != context.Background() {
+		setProcessGroup(cmd)
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return os.ErrProcessDone
+			}
+			return killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = 5 * time.Second
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if !quiet {
-			var doc diagnosticsDoc
-			if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
-				printDiagnostics(doc.Diagnostics)
-				return nil, false
-			}
-			msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
-			if msg == "" {
-				msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
-			}
-			printDiagnostics([]diagnostic{{File: input, Message: msg}})
+		var doc diagnosticsDoc
+		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
+			return nil, doc.Diagnostics, false
 		}
-		return nil, false
+		msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+		if msg == "" {
+			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
+		}
+		return nil, []diagnostic{{File: input, Message: msg}}, false
 	}
 	var doc struct {
 		Files []string `json:"files"`
 	}
 	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil || len(doc.Files) == 0 {
-		if !quiet {
-			fmt.Fprintf(os.Stderr, "grass: grassc deps returned no file list\n")
-		}
-		return nil, false
+		return nil, []diagnostic{{File: input, Message: "grassc deps returned no file list"}}, false
 	}
-	return doc.Files, true
+	return doc.Files, nil, true
 }
 
 // currentLock hashes the entry plus transitive imports
@@ -1063,23 +1191,23 @@ func cmdLock(args []string) int {
 		return 1
 	}
 	lockPath := filepath.Join(lockDir, "grass.lock")
-	if isSymlink(lockPath) {
-		fmt.Fprintf(os.Stderr, "grass: %s is a symlink; refusing to rewrite its target (lock the real directory)\n", lockPath)
-		return 1
+	// Package pins survive a re-lock (v3.19): refreshing
+	// file hashes must not silently drop the registry
+	// pins the imports resolve through. A malformed
+	// existing lock is refused, not overwritten, for
+	// the same reason.
+	if _, err := os.Lstat(lockPath); err == nil {
+		existing, err := parseLockFile(lockPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "grass: %v (fix or remove it; refusing to drop its pins)\n", err)
+			return 1
+		}
+		lock.Packages = existing.Packages
+		if len(lock.Packages) > 0 {
+			lock.Version = 2
+		}
 	}
-	mode := os.FileMode(0o644)
-	var before os.FileInfo
-	if info, err := os.Stat(lockPath); err == nil {
-		mode = info.Mode()
-		before = info
-	}
-	data, err := json.MarshalIndent(lock, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
-		return 1
-	}
-	data = append(data, '\n')
-	if err := writeFileAtomic(lockPath, data, mode, before); err != nil {
+	if err := writeLockFile(lockPath, lock); err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %v\n", err)
 		return 1
 	}
@@ -1111,29 +1239,13 @@ func cmdVerify(args []string) int {
 		return 1
 	}
 	lockPath := filepath.Join(lockDir, "grass.lock")
-	raw, err := readBoundedRegular(lockPath, 1024*1024)
+	// Strict parse (registry.go): exactly one JSON
+	// value — trailing garbage is malformed, not a
+	// pass (v3.13.1 CP8 LOW) — versions 1 and 2, every
+	// file and package pin validated.
+	pinned, err := parseLockFile(lockPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "grass: %v (run: grass lock %s)\n", err, args[0])
-		return 1
-	}
-	var pinned lockFile
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&pinned); err != nil {
-		fmt.Fprintf(os.Stderr, "grass: %s is not a valid lockfile: %v\n", lockPath, err)
-		return 1
-	}
-	// The lockfile is exactly one JSON value: trailing
-	// garbage (or a second value) after it is malformed,
-	// not a pass (v3.13.1 CP8 LOW — Decode alone stops
-	// at the end of the first value and never looks).
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		fmt.Fprintf(os.Stderr, "grass: %s is not a valid lockfile: trailing data after the JSON value\n", lockPath)
-		return 1
-	}
-	if pinned.Version != 1 {
-		fmt.Fprintf(os.Stderr, "grass: %s has lockfile version %d, this grass understands version 1\n", lockPath, pinned.Version)
 		return 1
 	}
 	if pinned.Entry != current.Entry {
@@ -1142,18 +1254,6 @@ func cmdVerify(args []string) int {
 	}
 	want := map[string]lockEntry{}
 	for _, f := range pinned.Files {
-		if _, dup := want[f.Path]; dup {
-			fmt.Fprintf(os.Stderr, "grass: %s lists %q twice\n", lockPath, f.Path)
-			return 1
-		}
-		if len(f.SHA256) != 64 {
-			fmt.Fprintf(os.Stderr, "grass: %s has a malformed sha256 for %q\n", lockPath, f.Path)
-			return 1
-		}
-		if _, err := hex.DecodeString(f.SHA256); err != nil {
-			fmt.Fprintf(os.Stderr, "grass: %s has a malformed sha256 for %q\n", lockPath, f.Path)
-			return 1
-		}
 		want[f.Path] = f
 	}
 	var drift []string
@@ -1177,6 +1277,31 @@ func cmdVerify(args []string) int {
 		if !seen[path] {
 			drift = append(drift, fmt.Sprintf("removed %s (in grass.lock, no longer imported)", path))
 			entries = append(entries, treeEntry{label: path, suffix: "removed (no longer imported)"})
+		}
+	}
+	// Package pins are verified even when nothing
+	// imports them yet (v3.19): the pinned file must
+	// still be the reviewed bytes. An imported package
+	// already failed in grassc deps on hash mismatch,
+	// so this also covers the not-yet-imported pin.
+	for _, p := range pinned.Packages {
+		label := p.Name + "@" + p.Version
+		pkgPath := p.Path
+		if !filepath.IsAbs(pkgPath) {
+			pkgPath = filepath.Join(lockDir, pkgPath)
+		}
+		data, err := readBoundedRegular(pkgPath, 32*1024*1024)
+		if err != nil {
+			drift = append(drift, fmt.Sprintf("package %s unreadable (%v)", label, err))
+			entries = append(entries, treeEntry{label: label, suffix: "unreadable"})
+			continue
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != p.SHA256 || int64(len(data)) != p.Bytes {
+			drift = append(drift, fmt.Sprintf("package %s changed %s", label, p.Path))
+			entries = append(entries, treeEntry{label: label, suffix: "changed"})
+		} else {
+			entries = append(entries, treeEntry{label: label, ok: true, suffix: "pinned"})
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].label < entries[j].label })
@@ -1927,6 +2052,10 @@ func run(args []string) int {
 	switch args[0] {
 	case "run":
 		return cmdRun(args[1:])
+	case "repl":
+		return cmdRepl(args[1:])
+	case "watch":
+		return cmdWatch(args[1:])
 	case "build":
 		return cmdBuild(args[1:])
 	case "check":
@@ -1939,10 +2068,16 @@ func run(args []string) int {
 		return cmdLock(args[1:])
 	case "verify":
 		return cmdVerify(args[1:])
+	case "add":
+		return cmdAdd(args[1:])
+	case "list":
+		return cmdList(args[1:])
 	case "verify-contract":
 		return cmdVerifyContract(args[1:])
 	case "lsp":
 		return cmdLSP(args[1:])
+	case "doc":
+		return cmdDoc(args[1:])
 	case "version":
 		return cmdVersion(args[1:])
 	case "-h", "--help", "help":

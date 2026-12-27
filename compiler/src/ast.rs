@@ -5,7 +5,12 @@
 //!
 //! ```text
 //! program     := import* fn_def+
-//! import      := "import" string  (v3.8, CP3: local file, functions merged)
+//! import      := "import" string ["as" ident]  (v3.8, CP3: local file,
+//!                functions merged flat; v3.24: with `as`, a namespace —
+//!                its functions are reached only as `alias.fn(...)` and
+//!                do not enter the flat namespace. `as` is contextual:
+//!                it stays an ordinary identifier everywhere else, so
+//!                the keyword count does not move)
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
 //!              | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
 //! statement   := declaration | assignment | index_assignment
@@ -28,6 +33,7 @@
 //! unary       := "-" unary | postfix
 //! postfix     := primary ("[" expr "]")*
 //! primary     := number | string | "true" | "false" | ident | call
+//!              | qualified_call  (v3.24: `alias.fn(args)`)
 //!              | array_literal | map_literal | "len" "(" expr ")"
 //!              | "push" "(" expr "," expr ")"
 //!              | "has" "(" expr "," expr ")" | "del" "(" expr "," expr ")"
@@ -37,7 +43,15 @@
 //! array_literal := "[" [expr ("," expr)*] "]"
 //! map_literal := "{" [expr ":" expr ("," expr ":" expr)*] "}"
 //! call        := ident "(" [expr ("," expr)*] ")"
+//! qualified_call := ident "." ident "(" [expr ("," expr)*] ")"
 //! ```
+//!
+//! A qualified call (v3.24) is the only use of `.`: an alias is
+//! not a value, `alias.fn` without `()` is rejected, and there
+//! is no member access on values (maps keep `m["k"]`). The
+//! loader (main.rs) resolves aliases per file and rewrites
+//! qualified calls to ordinary calls on mangled names before
+//! typechecking, so later stages see one call shape.
 //!
 //! Values are 64-bit integers, strings, booleans, arrays (v0.5:
 //! `[1, 2, 3]`, indexed with `a[0]`, measured with the builtin
@@ -85,12 +99,20 @@ pub struct Program {
     pub imports: Vec<Import>,
 }
 
-/// One `import "path.grass"` line (v3.8, CP3).
+/// One `import "path.grass"` line (v3.8, CP3), optionally
+/// namespaced (v3.24): `import "lib.grass" as lib` binds the
+/// alias `lib` in this file only; the module's functions are
+/// then reachable only as `lib.fn(...)`.
 #[derive(Debug, Clone)]
 pub struct Import {
     pub path: String,
     pub line: usize,
     pub column: usize,
+    /// The `as <alias>` name, when present (v3.24).
+    pub alias: Option<String>,
+    /// Where the alias name sits, for collision diagnostics.
+    pub alias_line: usize,
+    pub alias_column: usize,
 }
 
 /// (functions, main if entry, imports) from one file.
@@ -118,6 +140,11 @@ pub enum FnBody {
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub name: String,
+    /// The name diagnostics show (v3.24): the source name,
+    /// even when `name` itself is a loader-mangled module
+    /// name (`grass.mod.<n>.<name>`, a shape no user
+    /// identifier can spell, since identifiers have no `.`).
+    pub display_name: String,
     /// Parameter names, in order. Empty for `main`.
     pub params: Vec<String>,
     pub body: FnBody,
@@ -472,9 +499,26 @@ pub enum Expr {
         column: usize,
     },
     /// A function call: `name(arg, ...)`. The typechecker proves the
-    /// function exists and the argument count matches.
+    /// function exists and the argument count matches. After
+    /// loader resolution (v3.24) `name` may be a mangled module
+    /// name; `label` then carries what the source wrote
+    /// (`lib.double`) for diagnostics.
     Call {
         name: String,
+        label: Option<String>,
+        args: Vec<Expr>,
+        line: usize,
+        column: usize,
+    },
+    /// A qualified module call (v3.24): `alias.member(args)`,
+    /// after `import "..." as alias` in the same file. The
+    /// loader resolves it to a `Call` on the member's mangled
+    /// name; an unresolved one reaching the typechecker (a
+    /// program parsed without the loader) is a clean error
+    /// there, never a guess.
+    QualifiedCall {
+        alias: String,
+        member: String,
         args: Vec<Expr>,
         line: usize,
         column: usize,
@@ -782,6 +826,7 @@ fn describe_token(t: &Token) -> String {
         TokenKind::FatArrow => "'=>'".to_string(),
         TokenKind::AndAnd => "'&&'".to_string(),
         TokenKind::OrOr => "'||'".to_string(),
+        TokenKind::Dot => "'.'".to_string(),
     }
 }
 
@@ -975,9 +1020,15 @@ impl<'a> Parser<'a> {
         Ok((functions, main_fn, imports))
     }
 
-    /// `import "path.grass"` — a string literal path, nothing
-    /// else. Resolution, bounds and cycle checks live in the
-    /// loader (main.rs); the parser records the line.
+    /// `import "path.grass"` — a string literal path, plus an
+    /// optional namespace alias (v3.24): `import "lib.grass" as
+    /// lib`, also for packages (`import "math" as m`). `as` is
+    /// contextual — an ordinary identifier token, recognised
+    /// only here — so existing programs using `as` as a variable
+    /// or function name keep working and the keyword count (and
+    /// every editor/LSP keyword list) does not move. Resolution,
+    /// bounds and cycle checks live in the loader (main.rs); the
+    /// parser records the line.
     fn parse_import(&mut self) -> Result<Import, Diagnostic> {
         let tok = self.next().unwrap().clone(); // 'import'
         let path = match self.next().cloned() {
@@ -1001,11 +1052,66 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
+        let mut alias = None;
+        let mut alias_line = 0;
+        let mut alias_column = 0;
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::Ident(word)) if word == "as" => {
+                self.next(); // contextual 'as'
+                let alias_tok = match self.next() {
+                    Some(t) => t.clone(),
+                    None => {
+                        return Err(self.err_here(format!(
+                            "expected an alias name after 'as' (e.g. import \"{}\" as lib) but found end of file",
+                            path
+                        )))
+                    }
+                };
+                match &alias_tok.kind {
+                    TokenKind::Ident(name) if name != "as" => {
+                        alias = Some(name.clone());
+                        alias_line = alias_tok.line;
+                        alias_column = alias_tok.column;
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            self.file,
+                            alias_tok.line,
+                            alias_tok.column,
+                            format!(
+                                "expected an alias name after 'as' (e.g. import \"{}\" as lib) but found {} (an alias is a plain identifier, not a keyword; pick another name)",
+                                path,
+                                describe_token(&alias_tok)
+                            ),
+                        ))
+                    }
+                }
+            }
+            Some(TokenKind::Ident(word)) => {
+                // A bare identifier after the path is always a
+                // mistake at top level; name the namespace form.
+                let word = word.clone();
+                let t = self.peek().unwrap().clone();
+                return Err(Diagnostic::new(
+                    self.file,
+                    t.line,
+                    t.column,
+                    format!(
+                        "expected 'as <alias>' or the next 'import'/'fn' after import \"{}\" but found identifier '{}' (write import \"{}\" as {} for a namespace, or remove '{}')",
+                        path, word, path, word, word
+                    ),
+                ));
+            }
+            _ => {}
+        }
         self.optional_semi();
         Ok(Import {
             path,
             line: tok.line,
             column: tok.column,
+            alias,
+            alias_line,
+            alias_column,
         })
     }
 
@@ -1111,6 +1217,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             Ok(FnDef {
+                display_name: name.clone(),
                 name,
                 params,
                 body: FnBody::Block(body),
@@ -1124,6 +1231,7 @@ impl<'a> Parser<'a> {
             let (body, _) = self.parse_block()?;
             self.optional_semi();
             Ok(FnDef {
+                display_name: name.clone(),
                 name,
                 params,
                 body: FnBody::Block(body),
@@ -1137,6 +1245,7 @@ impl<'a> Parser<'a> {
             // An optional trailing ';' — accepted, never required.
             self.optional_semi();
             Ok(FnDef {
+                display_name: name.clone(),
                 name,
                 params,
                 body: FnBody::Expr(expr),
@@ -1278,6 +1387,15 @@ impl<'a> Parser<'a> {
                     line: name_tok.line, column: name_tok.column,
                 })
             }
+            Some(TokenKind::Dot) => Err(Diagnostic::new(
+                self.file,
+                name_tok.line,
+                name_tok.column,
+                format!(
+                    "'{}.' cannot start a statement: a qualified call is a value, not a statement (write 'x := {}.fn(...)' or 'print({}.fn(...))'; an alias itself cannot be assigned to)",
+                    name, name, name
+                ),
+            )),
             Some(TokenKind::LBracket) => {
                 // `a[i] = <expr>` — assign to an array element. Only a
                 // variable can be index-assigned (not `f()[0] = ...`):
@@ -1695,6 +1813,81 @@ impl<'a> Parser<'a> {
                 line: tok.line, column: tok.column,
             }),
             TokenKind::Ident(name) => {
+                // `alias.member(` is a qualified module call
+                // (v3.24); `alias.member` without the call is
+                // rejected here, since an alias is not a value
+                // and Grass has no member access on values.
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                    self.next(); // '.'
+                    let member_tok = match self.next() {
+                        Some(t) => t.clone(),
+                        None => {
+                            return Err(self.err_here(format!(
+                                "expected a function name after '{}.' (e.g. '{}.double(21)') but found end of file",
+                                name, name
+                            )))
+                        }
+                    };
+                    let member = match &member_tok.kind {
+                        TokenKind::Ident(m) => m.clone(),
+                        _ => {
+                            return Err(Diagnostic::new(
+                                self.file,
+                                member_tok.line,
+                                member_tok.column,
+                                format!(
+                                    "expected a function name after '{}.' (e.g. '{}.double(21)') but found {} (module members are plain identifiers; builtins are called directly, not through an alias)",
+                                    name,
+                                    name,
+                                    describe_token(&member_tok)
+                                ),
+                            ))
+                        }
+                    };
+                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                        return Err(self.err_here(format!(
+                            "only one '.' in a qualified call: '{}.{}' has no nested modules (import the inner module directly with its own alias)",
+                            name, member
+                        )));
+                    }
+                    if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                        return Err(Diagnostic::new(
+                            self.file,
+                            tok.line,
+                            tok.column,
+                            format!(
+                                "'{}.{}' is not a value: a module function must be called (write '{}.{}(...)'); an alias is not a value either, and Grass has no member access on values (maps use m[\"k\"])",
+                                name, member, name, member
+                            ),
+                        ));
+                    }
+                    self.next(); // '('
+                    let mut args = Vec::new();
+                    if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                                self.next();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "')' to close the call arguments")?;
+                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                        return Err(self.err_here(format!(
+                            "only one '.' in a qualified call: '{}.{}' has no nested modules (import the inner module directly with its own alias)",
+                            name, member
+                        )));
+                    }
+                    return Ok(Expr::QualifiedCall {
+                        alias: name.clone(),
+                        member,
+                        args,
+                        line: tok.line,
+                        column: tok.column,
+                    });
+                }
                 // `name(` is a call; a bare `name` is a variable.
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
                     self.next(); // '('
@@ -1712,6 +1905,7 @@ impl<'a> Parser<'a> {
                     self.expect(&TokenKind::RParen, "')' to close the call arguments")?;
                     Ok(Expr::Call {
                         name: name.clone(),
+                        label: None,
                         args,
                         line: tok.line, column: tok.column,
                     })
@@ -2042,6 +2236,12 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
+            TokenKind::Dot => Err(Diagnostic::new(
+                self.file,
+                tok.line,
+                tok.column,
+                "unexpected '.' here: a float literal starts with a digit (write '0.5', not '.5'), and '.' only separates a module alias from a member in a call like 'lib.double(21)'",
+            )),
             _ => Err(Diagnostic::new(
                 self.file,
                 tok.line,
@@ -2085,6 +2285,55 @@ mod tests {
         match &prog.main_fn.body {
             FnBody::Block(body) => body,
             FnBody::Expr(_) => panic!("main must have a block body"),
+        }
+    }
+
+    #[test]
+    fn parses_namespaced_import_and_qualified_call() {
+        // v3.24: `import "..." as lib` records the alias,
+        // `lib.double(21)` is a QualifiedCall, and the
+        // malformed shapes name the fix at parse time.
+        let prog = parse_ok(
+            "import \"lib.grass\" as lib\nimport \"math\" as m\nfn main() { print(lib.double(m.triple(14))) }\n",
+        );
+        assert_eq!(prog.imports.len(), 2);
+        assert_eq!(prog.imports[0].alias.as_deref(), Some("lib"));
+        assert_eq!(prog.imports[1].alias.as_deref(), Some("m"));
+        match &main_block(&prog)[0] {
+            Stmt::Print { expr, .. } => match expr {
+                Expr::QualifiedCall {
+                    alias,
+                    member,
+                    args,
+                    ..
+                } => {
+                    assert_eq!((alias.as_str(), member.as_str()), ("lib", "double"));
+                    assert_eq!(args.len(), 1);
+                }
+                other => panic!("expected qualified call, got {other:?}"),
+            },
+            other => panic!("expected print, got {other:?}"),
+        }
+        for (src, want) in [
+            (
+                "import \"lib.grass\" lib\nfn main() { print(1) }\n",
+                "as lib",
+            ),
+            (
+                "import \"lib.grass\" as fn\nfn main() { print(1) }\n",
+                "alias name after 'as'",
+            ),
+            (
+                "import \"lib.grass\" as as\nfn main() { print(1) }\n",
+                "alias name after 'as'",
+            ),
+            (
+                "import \"lib.grass\" as lib\nfn main() { print(lib.double) }\n",
+                "is not a value",
+            ),
+        ] {
+            let d = parse_err(src);
+            assert!(d.message.contains(want), "{src:?}: {}", d.message);
         }
     }
 

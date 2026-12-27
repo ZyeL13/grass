@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "entry": "main.grass",
+  "files": [
+    {
+      "path": "../registry/math-1.0.0/math.grass",
+      "sha256": "3eb9d45fb2e99b444177449ce1a495b551549dcb28ce50569401528fd7dc4179",
+      "bytes": 121
+    },
+    {
+      "path": "main.grass",
+      "sha256": "5548cb354ec1a357d0ad645e15c0e3b61da8116f92608c8b0939cd54675d2b68",
+      "bytes": 256
+    }
+  ],
+  "packages": [
+    {
+      "name": "math",
+      "version": "1.0.0",
+      "path": "../registry/math-1.0.0/math.grass",
+      "sha256": "3eb9d45fb2e99b444177449ce1a495b551549dcb28ce50569401528fd7dc4179",
+      "bytes": 121
+    }
+  ]
+}

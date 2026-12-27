@@ -557,8 +557,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.18.2") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.18.2", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.25.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.25.0", code, stdout)
 	}
 }
 
@@ -621,7 +621,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.18.2\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.25.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +634,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.18.2" ||
-			lines[1] != "grassc 3.18.2" ||
+		if len(lines) != 4 || lines[0] != "grass 3.25.0" ||
+			lines[1] != "grassc 3.25.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -1516,5 +1516,94 @@ func TestLockVerifyDrift(t *testing.T) {
 	code, _, _ = runGrass(t, bin, env, "lock")
 	if code != 2 {
 		t.Fatalf("lock usage code=%d, want 2", code)
+	}
+}
+
+// TestBuildWasmTarget (v3.20): --target wasm32 produces a .wasm
+// module (default name stem.wasm in the working directory, or the
+// -o path), in either flag spelling and either position. The
+// module bytes are checked here; executing them under Node is
+// the Rust suite's wasm_core_executes_in_node.
+func TestBuildWasmTarget(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	env := []string{"GRASS_GRASSC=" + grassc}
+	src := writeFile(t, work, "fib.grass",
+		"fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n"+
+			"fn main() {\n    print(fib(10))\n    print(concat(\"grass\", \"-wasm\"))\n}\n")
+	// Default output: run in work so stem.wasm lands there.
+	cmd := exec.Command(grass, "build", "--target", "wasm32", src)
+	cmd.Dir = work
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build --target wasm32: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "Built fib.wasm") {
+		t.Fatalf("expected 'Built fib.wasm', got: %s", out)
+	}
+	data, err := os.ReadFile(filepath.Join(work, "fib.wasm"))
+	if err != nil {
+		t.Fatalf("read fib.wasm: %v", err)
+	}
+	if len(data) < 8 || string(data[:4]) != "\x00asm" || data[4] != 1 {
+		t.Fatalf("fib.wasm is not a wasm module: % x", data[:min(8, len(data))])
+	}
+	// Explicit -o with the --target= spelling, flag after input.
+	explicit := filepath.Join(work, "custom.bin")
+	code, stdout, stderr := runGrass(t, grass, env,
+		"build", src, "--target=wasm32", "-o", explicit)
+	if code != 0 || !strings.Contains(stdout, "Built "+explicit) {
+		t.Fatalf("explicit wasm build code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	data, err = os.ReadFile(explicit)
+	if err != nil || len(data) < 4 || string(data[:4]) != "\x00asm" {
+		t.Fatalf("custom.bin is not a wasm module: %v", err)
+	}
+	// No temp litter from the temp+rename write.
+	if left := tempLeftovers(t, work, ".custom.bin.grassc-"); len(left) != 0 {
+		t.Fatalf("wasm temp file leaked: %v", left)
+	}
+}
+
+// TestBuildWasmRejects (v3.20): an unknown target, --target on
+// run/check, and a program outside the wasm subset all fail
+// clearly; the subset rejection names the construct and leaves
+// a pre-existing output byte-identical.
+func TestBuildWasmRejects(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	env := []string{"GRASS_GRASSC=" + grassc}
+	hello := writeFile(t, work, "hello.grass", helloSource)
+	code, _, stderr := runGrass(t, grass, env, "build", "--target", "wasm64", hello)
+	if code != 2 || !strings.Contains(stderr, "--target must be native or wasm32") {
+		t.Fatalf("unknown target code=%d stderr=%q", code, stderr)
+	}
+	code, _, stderr = runGrass(t, grass, env, "build", "--target", "wasm32", "--target", "native", hello)
+	if code != 2 || !strings.Contains(stderr, "--target given twice") {
+		t.Fatalf("duplicate target code=%d stderr=%q", code, stderr)
+	}
+	for _, command := range []string{"run", "check"} {
+		code, _, stderr = runGrass(t, grass, env, command, "--target", "wasm32", hello)
+		if code != 2 || !strings.Contains(stderr, "does not take --target") {
+			t.Fatalf("%s --target code=%d stderr=%q", command, code, stderr)
+		}
+	}
+	arrays := writeFile(t, work, "arrays.grass",
+		"fn main() {\n    a := [1, 2, 3]\n    print(a[0])\n}\n")
+	out := writeFile(t, work, "arrays.wasm", "previous bytes")
+	code, _, stderr = runGrass(t, grass, env,
+		"build", "--target", "wasm32", arrays, "-o", out)
+	if code != 1 || !strings.Contains(stderr, "wasm32 target does not support array literals") {
+		t.Fatalf("array program code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stderr, "arrays.grass:2:") {
+		t.Fatalf("diagnostic must point at the array literal: %q", stderr)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil || string(data) != "previous bytes" {
+		t.Fatalf("rejected build touched the existing output: %q %v", data, err)
 	}
 }

@@ -1113,6 +1113,9 @@ func (s *lspServer) completion(id json.RawMessage, params json.RawMessage) {
 		if sym.kind == "function" {
 			kind = 3 // Function
 		}
+		if sym.kind == "module alias" {
+			kind = 9 // Module
+		}
 		byLabel[name] = item{name, kind, sym.detail}
 	}
 	labels := make([]string, 0, len(byLabel))
@@ -1151,8 +1154,11 @@ type lspSymbol struct {
 }
 
 // declaredSymbols scans the document for declarations:
-// fn name(params), let [mut] name, name := ..., and
-// for name in .... Strings and comments are skipped.
+// fn name(params), let [mut] name, name := ...,
+// for name in ..., and import ... as alias (v3.24).
+// Strings and comments are skipped, so an import's
+// alias arrives as the token after `as` whose own
+// predecessor is `import`.
 // This is a bounded lexical scan for editor hints, not
 // a parser: it never decides validity (grassc does),
 // it caps at lspMaxSymbols distinct names, first
@@ -1215,6 +1221,8 @@ func declaredSymbols(text string) map[string]lspSymbol {
 			add(tok.text, "variable", "let mut "+tok.text, tok.line)
 		case prev.text == "let" && isIdentStart(tok.text):
 			add(tok.text, "variable", "let "+tok.text, tok.line)
+		case prev.text == "as" && prev2.text == "import" && isIdentStart(tok.text):
+			add(tok.text, "module alias", "module alias "+tok.text+" (call "+tok.text+".fn(...))", tok.line)
 		case prev.text == "for" && isIdentStart(tok.text):
 			add(tok.text, "variable", "for "+tok.text+" in …", tok.line)
 		case tok.text == ":=" && isIdentStart(prev.text):
@@ -1304,7 +1312,7 @@ var lspKeywords = map[string]lspKeyword{
 	"mut":      {14, "let mut x = expr", "Mutable declaration, the long form of `x := expr`."},
 	"true":     {14, "true", "Boolean literal."},
 	"false":    {14, "false", "Boolean literal."},
-	"import":   {14, "import \"lib.grass\"", "Merge another local .grass file's functions into this program. Local files only, relative to the importing file; no network, no registry."},
+	"import":   {14, "import \"lib.grass\"  |  import \"lib.grass\" as lib", "Merge another local .grass file's functions into this program, or namespace them with `as lib` and call `lib.fn(...)`. Local files and pinned packages only, relative to the importing file; no network, no registry."},
 	"print":    {3, "print(x)", "Print a value and a newline to stdout."},
 
 	// Collections.

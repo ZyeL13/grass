@@ -231,6 +231,12 @@ pub enum TokenKind {
     AndAnd,
     /// `||` — logical or, short-circuit (v0.8).
     OrOr,
+    /// `.` — qualified module call separator (v3.24):
+    /// `lib.double(21)` after `import "lib.grass" as lib`.
+    /// Only valid between an alias and a member name in a
+    /// call; there is no member access on values. A float
+    /// literal still starts with a digit (`0.5`, not `.5`).
+    Dot,
 }
 
 /// One token plus where it came from, so errors can point at it.
@@ -664,20 +670,23 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
             }
             '.' => {
-                // CP5: no leading-dot floats, no member access.
-                return Err(Diagnostic::new(
-                    file,
+                // v3.24: '.' separates a module alias from a
+                // member in a qualified call (`lib.double(21)`).
+                // It is not a leading-dot float: the parser
+                // rejects '.' anywhere else with the fix named.
+                tokens.push(Token {
+                    kind: TokenKind::Dot,
                     line,
-                    col,
-                    "unexpected character '.' (a float literal starts with a digit: write '0.5', not '.5')",
-                ));
+                    column: col,
+                });
+                advance!();
             }
             _ => {
                 return Err(Diagnostic::new(
                     file,
                     line,
                     col,
-                    format!("unexpected character '{}' (Grass understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , : # comments, and := = == != < <= > >= + - * / % => && ||)", c),
+                    format!("unexpected character '{}' (Grass understands identifiers, numbers, string literals, ( ) {{ }} [ ] ; , : . # comments, and := = == != < <= > >= + - * / % => && ||)", c),
                 ));
             }
         }
@@ -721,6 +730,28 @@ mod tests {
             TokenKind::Str(s) => assert_eq!(s, "a\n\t\"b\\"),
             other => panic!("expected string, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lexes_dot_and_contextual_as() {
+        // v3.24: '.' is the qualified-call separator and
+        // `as` stays an ordinary identifier (contextual,
+        // not a keyword), while floats keep their shape.
+        let toks = lex(
+            "test.grass",
+            "import \"lib.grass\" as lib\nfn main() { print(lib.double(1.5)) }",
+        )
+        .unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind.clone()).collect();
+        assert!(kinds.contains(&TokenKind::Dot), "{kinds:?}");
+        assert!(
+            kinds.contains(&TokenKind::Ident("as".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&TokenKind::Float("1.5".to_string())),
+            "{kinds:?}"
+        );
     }
 
     #[test]

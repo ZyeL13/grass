@@ -1,0 +1,17 @@
+# WebAssembly target (v3.20): the core subset — int, bool,
+# float and string values, functions, if/while, print, and
+# len/concat/contains/starts_with/to_string/to_float/
+# float_to_int/eprint/assert/exit_code. Arrays, maps, JSON,
+# HTTP and the other builtins stay native-only and are compile
+# errors on this target, naming the construct.
+#
+#   grass build --target wasm32 examples/wasm.grass
+#   node examples/wasm-host.mjs wasm.wasm
+fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+fn main() {
+    print(fib(15))
+    print(concat("grass", "-wasm"))
+    print(1.5 + 2.25)
+    print(fib(10) == 55)
+}

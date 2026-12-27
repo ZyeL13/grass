@@ -1517,7 +1517,28 @@ impl Checker {
                     result_ty,
                 ))
             }
-            Expr::Call { name, args, line, column } => {
+            Expr::QualifiedCall {
+                alias,
+                member,
+                line,
+                column,
+                ..
+            } => Err(self.err(
+                *line,
+                *column,
+                format!(
+                    "'{}.{}' cannot be resolved: '{}' is not a module alias in this file (add 'import \"...\" as {}' at the top of the file, or call a function defined here directly)",
+                    alias, member, alias, alias
+                ),
+            )),
+            Expr::Call {
+                name,
+                label,
+                args,
+                line,
+                column,
+            } => {
+                let shown = display_call_name(name, label);
                 if name == "main" {
                     return Err(self.err(
                         *line,
@@ -1533,7 +1554,7 @@ impl Checker {
                             *column,
                             format!(
                                 "function '{}' is not defined (define it with 'fn {}(...) => ...')",
-                                name, name
+                                shown, shown
                             ),
                         ))
                     }
@@ -1544,7 +1565,7 @@ impl Checker {
                         *column,
                         format!(
                             "function '{}' expects {} argument{} but got {}",
-                            name,
+                            shown,
                             sig.params.len(),
                             if sig.params.len() == 1 { "" } else { "s" },
                             args.len()
@@ -1587,7 +1608,7 @@ impl Checker {
                         *column,
                         format!(
                             "argument to '{}' is {} but the function expects {}{}",
-                            name, ad, pd, hint
+                            shown, ad, pd, hint
                         ),
                     )?;
                 }
@@ -2742,7 +2763,7 @@ impl Checker {
                     func.column,
                     format!(
                         "function '{}' may finish without returning (every path needs a 'return')",
-                        func.name
+                        func.display_name
                     ),
                 ));
             }
@@ -2773,7 +2794,7 @@ impl Checker {
             func.column,
             format!(
                 "function '{}' returns {} but a call treats it as {}",
-                func.name, rd, sd
+                func.display_name, rd, sd
             ),
         )?;
         Ok(HirFunction {
@@ -2854,6 +2875,7 @@ fn expr_span(expr: &Expr) -> (usize, usize) {
         Expr::Binary { line, column, .. } => (*line, *column),
         Expr::If { line, column, .. } => (*line, *column),
         Expr::Call { line, column, .. } => (*line, *column),
+        Expr::QualifiedCall { line, column, .. } => (*line, *column),
         Expr::ArrayLit { line, column, .. } => (*line, *column),
         Expr::Index { line, column, .. } => (*line, *column),
         Expr::Clone { line, column, .. } => (*line, *column),
@@ -2889,11 +2911,35 @@ fn collect_unbound_vars(vars: &[Option<Ty>], ty: &Ty, out: &mut Vec<usize>) {
     }
 }
 
+/// What a diagnostic calls a function (v3.24): the source
+/// label when the loader recorded one (`lib.double`), else
+/// the name with any loader mangling stripped
+/// (`grass.mod.<n>.double` -> `double`; no user identifier
+/// contains `.`, so this can never strip a user name).
+fn display_call_name(name: &str, label: &Option<String>) -> String {
+    if let Some(label) = label {
+        return label.clone();
+    }
+    if let Some(rest) = name.strip_prefix("grass.mod.") {
+        if let Some((_, member)) = rest.split_once('.') {
+            return member.to_string();
+        }
+    }
+    name.to_string()
+}
+
 /// Collect the names of the functions an expression calls.
 fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Call { name, args, .. } => {
             out.push(name.clone());
+            for arg in args {
+                collect_calls(arg, out);
+            }
+        }
+        Expr::QualifiedCall { args, .. } => {
+            // Unresolved (no loader ran): no callee name to
+            // collect; check_expr reports the alias cleanly.
             for arg in args {
                 collect_calls(arg, out);
             }

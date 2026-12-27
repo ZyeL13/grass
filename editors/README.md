@@ -1,7 +1,8 @@
-# Editor support (CP7 v3.12.0; LSP-lite v3.17.0)
+# Editor support (CP7 v3.12.0; LSP-lite v3.17.0; VS Code v3.23.0; namespace modules v3.24.0)
 
 Syntax highlighting for the editors that exist where Grass
-runs — vim and nano in Termux — the formatter hook
+runs — vim and nano in Termux — plus a declarative
+VS Code extension (`vscode/`, current version), the formatter hook
 editors need, and LSP-lite: `grass lsp`, a minimal
 Language Server over stdio (diagnostics, hover,
 completion). BUILD-REPORT §69 rejected an LSP because
@@ -17,7 +18,12 @@ Keyword lists in both files mirror
 lexer and fails if any keyword is missing from either
 file, so highlighting cannot silently drift behind the
 language. The LSP hover/completion keyword table is
-gated the same way (`TestLSPKeywordTableCoversLexer`).
+gated the same way (`TestLSPKeywordTableCoversLexer`),
+and so is the VS Code TextMate grammar
+(`TestVSCodeGrammarCoversLexerKeywords`, both ways),
+with `TestVSCodeExtensionManifest` gating the
+extension manifest (declarative-only, contributed
+paths exist, version in sync with the CLI).
 
 ## vim (Termux: `pkg install vim`)
 
@@ -40,6 +46,26 @@ mkdir -p ~/.config/nano
 cp editors/nano/grass.nanorc ~/.config/nano/
 echo 'include "~/.config/nano/grass.nanorc"' >> ~/.nanorc
 ```
+
+## VS Code (declarative only)
+
+`editors/vscode/` is a VS Code extension with no
+extension code: no `main`, no TypeScript, no
+dependencies — only contributions (`.grass` language,
+TextMate grammar, language configuration with `#`
+comments/brackets/auto-closing/indentation, snippets).
+It is **not published to the Marketplace**. Install
+locally by packaging a `.vsix`
+(`cd editors/vscode && npx @vscode/vsce package`, then
+`code --install-extension grass-3.25.0.vsix`) or by
+copying the folder to
+`~/.vscode/extensions/zyel.grass-3.25.0` and restarting
+VS Code. Full scope and limits:
+`editors/vscode/README.md`. Note it does not start
+LSP-lite: VS Code needs client code for that, which
+this extension deliberately does not ship — use a
+generic LSP client extension pointed at `grass lsp`
+(below).
 
 ## Formatter
 

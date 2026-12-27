@@ -1,0 +1,6 @@
+# A namespaced module: imported with `as text`, its
+# functions are reached only as text.fn(...). The
+# internal call below resolves to this file's own
+# greet, whatever the importing file defines.
+fn greet(name) => concat("hello, ", name)
+fn shout(name) => concat(greet(name), "!")

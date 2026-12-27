@@ -1,0 +1,15 @@
+# Namespace modules (v3.24): `import "..." as alias`
+# binds a namespace in this file only. Flat imports
+# (examples/modules/) merge as before; the two forms
+# coexist, also for pinned packages: import "math" as m.
+import "text.grass" as text
+import "math.grass" as math
+
+fn greet(name) => concat("entry greet: ", name)
+
+fn main() {
+    print(text.shout("grass"))
+    print(math.greet(41))
+    print(math.double(21))
+    print(greet("grass"))
+}

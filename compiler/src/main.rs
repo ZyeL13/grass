@@ -2,13 +2,16 @@
 //!
 //! Usage:
 //!   grassc compile <input.grass> -o <output> [--diagnostics-json]
+//!     [--target native|wasm32]  (wasm32: core subset, wasm.rs)
 //!   grassc deps <input.grass>  (JSON list of merged files, CP8)
 //!   grassc diagnose <input.grass>  (source on stdin, JSON
 //!     diagnostics on stdout; read-only check, v3.17 LSP-lite)
 //!   grassc --version
 //!   grassc --help
 //!
-//! The compiler does one job: source file in, native executable out.
+//! The compiler does one job: source file in, native executable out
+//! (or, with `--target wasm32`, a WebAssembly module for the core
+//! subset in wasm.rs).
 //! It never talks to the network, never spawns a server, and never
 //! asks the user anything — the Go CLI (`grass`) owns all interaction.
 //! Errors are reported as diagnostics (file, line, message) and the
@@ -22,20 +25,21 @@ mod ir;
 mod lexer;
 mod rc;
 mod types;
+mod wasm;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.18.2";
+const VERSION: &str = "3.25.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.18.2, maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.25.0, doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
-         \x20 grassc compile <input.grass> -o <output> [--diagnostics-json]\n\
+         \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
          \x20 grassc deps <input.grass>  (JSON list of merged files)\n\
          \x20 grassc diagnose <input.grass>  (source on stdin, JSON diagnostics; read-only)\n\
          \x20 grassc --version\n\
@@ -60,6 +64,15 @@ fn usage() -> String {
          \x20     while x > 0 {{ x = x - 1 }}  # '=' assigns to a mutable variable\n\
          \x20 }}\n"
     )
+}
+
+/// Output target (v3.20): native executable (default, the whole
+/// language) or a WebAssembly module for the core subset
+/// (wasm.rs). The front half — load, typecheck — is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Native,
+    Wasm32,
 }
 
 /// Where the intermediate object file goes for a given output.
@@ -223,12 +236,626 @@ fn parse_policy(path: &Path) -> Result<rc::Policy, Vec<Diagnostic>> {
     Ok(policy)
 }
 
+/// Local-first package registry (v3.19, BUILD-REPORT
+/// §81): `import "math"` / `import "math@1.0.0"`
+/// resolves ONLY through a package pin in the nearest
+/// grass.lock at or above the importing file's
+/// directory. The compiler never consults a registry
+/// index and never touches the network at compile
+/// time; `grass add` (Go CLI) is the one place a local
+/// registry is read, and it writes the pin. Before a
+/// pinned file is merged its sha256 and byte count
+/// must match the pin, so changed package content is
+/// a compile error, not a silent substitution.
+fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().enumerate().all(|(i, c)| {
+            c.is_ascii_lowercase() || (i > 0 && (c.is_ascii_digit() || c == b'-' || c == b'_'))
+        })
+}
+
+fn valid_package_version(v: &str) -> bool {
+    if v.is_empty() || v.len() > 64 {
+        return false;
+    }
+    let mut core = v;
+    if let Some(i) = core.find('+') {
+        if !valid_version_suffix(&core[i + 1..]) {
+            return false;
+        }
+        core = &core[..i];
+    }
+    if let Some(i) = core.find('-') {
+        if !valid_version_suffix(&core[i + 1..]) {
+            return false;
+        }
+        core = &core[..i];
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn valid_version_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+/// A bare import is a package import when it is a valid
+/// package name, optionally with an exact @version.
+/// Anything with a slash or a .grass suffix stays a
+/// local file import (CP3).
+fn parse_package_import(path: &str) -> Option<(String, Option<String>)> {
+    if path.contains('/') || path.contains('\\') || path.ends_with(".grass") {
+        return None;
+    }
+    match path.split_once('@') {
+        Some((name, version)) if valid_package_name(name) && valid_package_version(version) => {
+            Some((name.to_string(), Some(version.to_string())))
+        }
+        None if valid_package_name(path) => Some((path.to_string(), None)),
+        _ => None,
+    }
+}
+
+struct PackagePin {
+    name: String,
+    version: String,
+    path: String,
+    sha256: String,
+    bytes: u64,
+}
+
+/// Minimal strict JSON reader for grass.lock: bounded
+/// input (the caller caps it at 1 MiB), bounded
+/// nesting, duplicate object keys rejected. The
+/// compiler has no JSON dependency and a lockfile is
+/// the only JSON it must read; anything malformed is
+/// an error naming the lock, never a guess.
+enum LockJson {
+    Null,
+    Bool,
+    Num(String),
+    Str(String),
+    Arr(Vec<LockJson>),
+    Obj(Vec<(String, LockJson)>),
+}
+
+struct LockJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LockJsonParser<'a> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Result<u8, String> {
+        self.ws();
+        self.bytes
+            .get(self.pos)
+            .copied()
+            .ok_or_else(|| "unexpected end of JSON".to_string())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<LockJson, String> {
+        if depth > 32 {
+            return Err("JSON nested too deeply".to_string());
+        }
+        match self.peek()? {
+            b'{' => {
+                self.pos += 1;
+                let mut pairs: Vec<(String, LockJson)> = Vec::new();
+                if self.peek()? == b'}' {
+                    self.pos += 1;
+                    return Ok(LockJson::Obj(pairs));
+                }
+                loop {
+                    let key = match self.value(depth + 1)? {
+                        LockJson::Str(s) => s,
+                        _ => return Err("object key is not a string".to_string()),
+                    };
+                    if pairs.iter().any(|(k, _)| *k == key) {
+                        return Err(format!("duplicate key {key:?}"));
+                    }
+                    if self.peek()? != b':' {
+                        return Err("expected ':' in object".to_string());
+                    }
+                    self.pos += 1;
+                    let val = self.value(depth + 1)?;
+                    pairs.push((key, val));
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Ok(LockJson::Obj(pairs));
+                        }
+                        _ => return Err("expected ',' or '}' in object".to_string()),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.peek()? == b']' {
+                    self.pos += 1;
+                    return Ok(LockJson::Arr(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if items.len() > 4096 {
+                        return Err("JSON array too large".to_string());
+                    }
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Ok(LockJson::Arr(items));
+                        }
+                        _ => return Err("expected ',' or ']' in array".to_string()),
+                    }
+                }
+            }
+            b'"' => Ok(LockJson::Str(self.string()?)),
+            b't' => self.literal("true", LockJson::Bool),
+            b'f' => self.literal("false", LockJson::Bool),
+            b'n' => self.literal("null", LockJson::Null),
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && matches!(
+                        self.bytes[self.pos],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
+                {
+                    self.pos += 1;
+                }
+                let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "bad number".to_string())?;
+                // Reject shapes JSON forbids (leading
+                // zeros, bare '.', empty exponent) by
+                // requiring a plain integer or a float
+                // Rust parses AND that round-trips the
+                // JSON grammar checks below.
+                if !valid_json_number(text) {
+                    return Err(format!("bad number {text:?}"));
+                }
+                Ok(LockJson::Num(text.to_string()))
+            }
+            c => Err(format!("unexpected byte {c} in JSON")),
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: LockJson) -> Result<LockJson, String> {
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(format!("bad literal, expected {word}"))
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        // Caller peeked the opening quote.
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| "unterminated string".to_string())?;
+            self.pos += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp) {
+                                // High surrogate: a low
+                                // surrogate must follow.
+                                if self.bytes[self.pos..].starts_with(b"\\u") {
+                                    self.pos += 2;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err("bad surrogate pair".to_string());
+                                    }
+                                    let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push(
+                                        char::from_u32(combined)
+                                            .ok_or_else(|| "bad unicode escape".to_string())?,
+                                    );
+                                } else {
+                                    return Err("unpaired surrogate".to_string());
+                                }
+                            } else {
+                                out.push(
+                                    char::from_u32(cp)
+                                        .ok_or_else(|| "bad unicode escape".to_string())?,
+                                );
+                            }
+                        }
+                        _ => return Err("bad escape in string".to_string()),
+                    }
+                }
+                0x00..=0x1F => return Err("control character in string".to_string()),
+                _ => {
+                    // Copy one UTF-8 scalar; the input
+                    // was already validated as UTF-8 by
+                    // read_bounded_regular.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                        end += 1;
+                    }
+                    out.push_str(
+                        std::str::from_utf8(&self.bytes[start..end])
+                            .map_err(|_| "bad UTF-8 in string".to_string())?,
+                    );
+                    self.pos = end;
+                }
+            }
+            if out.len() > 64 * 1024 {
+                return Err("string too large".to_string());
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let text = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "bad unicode escape".to_string())?;
+        let text = std::str::from_utf8(text).map_err(|_| "bad unicode escape".to_string())?;
+        let value = u32::from_str_radix(text, 16).map_err(|_| "bad unicode escape".to_string())?;
+        self.pos += 4;
+        Ok(value)
+    }
+}
+
+fn valid_json_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+fn lock_obj(value: &LockJson) -> Option<&[(String, LockJson)]> {
+    match value {
+        LockJson::Obj(pairs) => Some(pairs),
+        _ => None,
+    }
+}
+
+fn lock_field<'a>(pairs: &'a [(String, LockJson)], key: &str) -> Option<&'a LockJson> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn lock_str(value: Option<&LockJson>) -> Option<&str> {
+    match value {
+        Some(LockJson::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Parse the package pins out of one grass.lock text.
+/// Strict like the Go side: version 1 or 2, known
+/// top-level keys only, pins fully validated, one
+/// version per name.
+fn parse_lock_packages(text: &str, lock_display: &str) -> Result<Vec<PackagePin>, String> {
+    let bad = |msg: String| format!("{lock_display} is not a valid lockfile: {msg}");
+    let mut parser = LockJsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let root = parser.value(0).map_err(&bad)?;
+    parser.ws();
+    if parser.pos != text.len() {
+        return Err(bad("trailing data after the JSON value".to_string()));
+    }
+    let pairs = lock_obj(&root).ok_or_else(|| bad("top level is not an object".to_string()))?;
+    for (key, _) in pairs {
+        if !matches!(key.as_str(), "version" | "entry" | "files" | "packages") {
+            return Err(bad(format!("unknown key {key:?}")));
+        }
+    }
+    let version = match lock_field(pairs, "version") {
+        Some(LockJson::Num(n)) => n.parse::<i64>().map_err(|_| bad("bad version".into()))?,
+        _ => return Err(bad("missing version".to_string())),
+    };
+    if version != 1 && version != 2 {
+        return Err(format!(
+            "{lock_display} has lockfile version {version}, this grass understands versions 1 and 2"
+        ));
+    }
+    let mut pins = Vec::new();
+    if let Some(packages) = lock_field(pairs, "packages") {
+        if version == 1 {
+            return Err(bad(
+                "version 1 cannot carry package pins (re-run grass add)".to_string(),
+            ));
+        }
+        let items = match packages {
+            LockJson::Arr(items) => items,
+            _ => return Err(bad("packages is not an array".to_string())),
+        };
+        if items.len() > 1024 {
+            return Err(bad("too many package pins (limit 1024)".to_string()));
+        }
+        for item in items {
+            let fields =
+                lock_obj(item).ok_or_else(|| bad("package pin is not an object".into()))?;
+            for (key, _) in fields {
+                if !matches!(
+                    key.as_str(),
+                    "name" | "version" | "path" | "sha256" | "bytes"
+                ) {
+                    return Err(bad(format!("unknown package pin key {key:?}")));
+                }
+            }
+            let name = lock_str(lock_field(fields, "name"))
+                .ok_or_else(|| bad("package pin missing name".into()))?;
+            let pin_version = lock_str(lock_field(fields, "version"))
+                .ok_or_else(|| bad("package pin missing version".into()))?;
+            let path = lock_str(lock_field(fields, "path"))
+                .ok_or_else(|| bad("package pin missing path".into()))?;
+            let sha256 = lock_str(lock_field(fields, "sha256"))
+                .ok_or_else(|| bad("package pin missing sha256".into()))?;
+            let bytes = match lock_field(fields, "bytes") {
+                Some(LockJson::Num(n)) => {
+                    n.parse::<u64>().map_err(|_| bad("bad pin bytes".into()))?
+                }
+                _ => return Err(bad("package pin missing bytes".to_string())),
+            };
+            if !valid_package_name(name)
+                || !valid_package_version(pin_version)
+                || path.is_empty()
+                || !path.ends_with(".grass")
+                || sha256.len() != 64
+                || !sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            {
+                return Err(bad(format!(
+                    "malformed package pin {name:?}@{pin_version:?}"
+                )));
+            }
+            if pins.iter().any(|p: &PackagePin| p.name == name) {
+                return Err(bad(format!(
+                    "package {name:?} pinned twice (one version per name)"
+                )));
+            }
+            pins.push(PackagePin {
+                name: name.to_string(),
+                version: pin_version.to_string(),
+                path: path.to_string(),
+                sha256: sha256.to_string(),
+                bytes,
+            });
+        }
+    }
+    Ok(pins)
+}
+
+/// Resolve a package import through the nearest
+/// grass.lock at or above `importing_dir`. The first
+/// lock found decides: a malformed lock, a missing
+/// pin, or a version mismatch is an error there, not
+/// a reason to keep searching upward into a parent
+/// project. No lock at all is the unpinned error.
+/// Nothing here reads a registry or the network.
+fn resolve_package_import(
+    name: &str,
+    want_version: Option<&str>,
+    importing_dir: &Path,
+) -> Result<(PathBuf, PackagePin), String> {
+    let start = if importing_dir.is_absolute() {
+        importing_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(importing_dir))
+            .unwrap_or_else(|_| importing_dir.to_path_buf())
+    };
+    let mut dir: Option<&Path> = Some(&start);
+    while let Some(current) = dir {
+        let lock_path = current.join("grass.lock");
+        if std::fs::symlink_metadata(&lock_path).is_ok() {
+            let display = lock_path.display().to_string();
+            let text = read_bounded_regular(&lock_path, 1024 * 1024)
+                .map_err(|e| format!("cannot read {display}: {e}"))?;
+            let pins = parse_lock_packages(&text, &display)?;
+            let pin = pins.into_iter().find(|p| p.name == name).ok_or_else(|| {
+                format!(
+                    "package '{name}' is not pinned in {display} (run: grass add {name}@<version>; packages resolve only through grass.lock, never the network)"
+                )
+            })?;
+            if let Some(want) = want_version {
+                if pin.version != want {
+                    return Err(format!(
+                        "import \"{name}@{want}\" but {display} pins {name}@{} (run: grass add {name}@{want}, or import \"{name}\")",
+                        pin.version
+                    ));
+                }
+            }
+            let raw = Path::new(&pin.path);
+            let resolved = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                current.join(raw)
+            };
+            return Ok((resolved, pin));
+        }
+        dir = current.parent();
+    }
+    Err(format!(
+        "package '{name}' is not pinned: no grass.lock found at or above {} (run: grass add {name}@<version>; packages resolve only through grass.lock, never the network)",
+        start.display()
+    ))
+}
+
+fn verify_package_pin(pin: &PackagePin, source: &str, display: &str) -> Result<(), String> {
+    let actual = sha256_hex(source.as_bytes());
+    if actual != pin.sha256 || source.len() as u64 != pin.bytes {
+        return Err(format!(
+            "package '{}@{}' ({}) does not match its grass.lock pin (pinned sha256 {}, file {}); review the change, then re-run grass add {}@{}",
+            pin.name, pin.version, display, pin.sha256, actual, pin.name, pin.version
+        ));
+    }
+    Ok(())
+}
+
+/// SHA-256 (FIPS 180-4), hand-rolled: the compiler has
+/// no crypto dependency and needs exactly this to
+/// verify package pins. Pinned by known-answer tests.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+#[cfg(test)]
 fn compile_file_with(
     input: &Path,
     output: &Path,
     as_json: bool,
     mode: rc::Mode,
     policy: rc::Policy,
+) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
+    compile_file_target(input, output, as_json, mode, policy, Target::Native)
+}
+
+fn compile_file_target(
+    input: &Path,
+    output: &Path,
+    as_json: bool,
+    mode: rc::Mode,
+    policy: rc::Policy,
+    target: Target,
 ) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
     // The pipeline recurses over the AST/HIR/IR tree. The parser
     // caps nesting at 256 (audit RC-1), but debug-build frames at
@@ -237,7 +864,7 @@ fn compile_file_with(
     // limit that produces the diagnostic.
     let input = input.to_path_buf();
     let output = output.to_path_buf();
-    let work = move || compile_file_inner(&input, &output, as_json, mode, policy);
+    let work = move || compile_file_inner(&input, &output, as_json, mode, policy, target);
     match std::thread::Builder::new()
         .name("grassc-compile".to_string())
         .stack_size(256 * 1024 * 1024)
@@ -270,17 +897,64 @@ const MAX_MODULE_FILES: usize = 64;
 const MAX_MODULE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
+/// One import edge after resolution to a loaded file
+/// (v3.24): `alias` is `Some` for a namespaced import
+/// (`import "lib.grass" as lib`), `None` for the flat
+/// merge (v3.8).
+struct LoadedImport {
+    path: String,
+    alias: Option<String>,
+    alias_line: usize,
+    alias_column: usize,
+    target: usize,
+}
+
+/// One loaded source file (v3.24): the entry file is
+/// index 0, every imported file gets the next index at
+/// first visit. A file is loaded once however it is
+/// reached — flat, namespaced under one or more aliases,
+/// or both (diamond dedupe, as before) — and its
+/// functions keep one identity: module functions are
+/// mangled `grass.mod.<index>.<name>`, a shape no user
+/// identifier can spell (identifiers contain no `.`), so
+/// mangling can never collide with a user function or
+/// with the compiler's own `grass.*` helpers.
+struct LoadedFile {
+    display: String,
+    functions: Vec<ast::FnDef>,
+    imports: Vec<LoadedImport>,
+}
+
+fn mangled_name(file_index: usize, name: &str) -> String {
+    format!("grass.mod.{}.{}", file_index, name)
+}
+
+/// The name a file's own function answers to after
+/// resolution: entry functions keep their source name
+/// (entry-only programs are byte-identical to before),
+/// module functions are mangled per file (v3.24).
+fn resolved_name(file_index: usize, name: &str) -> String {
+    if file_index == 0 {
+        name.to_string()
+    } else {
+        mangled_name(file_index, name)
+    }
+}
+
 struct Loader {
-    /// Canonical paths already merged (diamond imports merge
-    /// once, so their functions are defined once).
-    visited: std::collections::HashSet<PathBuf>,
+    /// Canonical path -> loaded-file index (diamond
+    /// imports load once, so their functions are defined
+    /// once, under whichever forms reach them).
+    visited: std::collections::HashMap<PathBuf, usize>,
     /// Canonical path + display of files on the current
     /// import chain, for cycle detection.
     stack: Vec<(PathBuf, String)>,
-    functions: Vec<ast::FnDef>,
-    /// Function name -> file that defined it, for duplicate
-    /// diagnostics that name both files.
-    fn_origin: std::collections::HashMap<String, String>,
+    /// Every loaded file; index 0 is the entry file.
+    loaded: Vec<LoadedFile>,
+    /// Module indices in load-completion (post-order)
+    /// sequence: the definition order the merged program
+    /// has always had (imports first, entry last).
+    completion_order: Vec<usize>,
     file_count: usize,
     total_bytes: u64,
     /// Canonical paths of every file merged, entry first
@@ -288,33 +962,15 @@ struct Loader {
     /// reports for the lockfile. Same set as `visited`,
     /// in load order.
     files: Vec<PathBuf>,
+    /// Canonical package path -> sha256 verified
+    /// against its grass.lock pin in this compile
+    /// (v3.19). A diamond package import through a
+    /// different pin must re-verify, not inherit the
+    /// first pin's verdict.
+    verified_packages: std::collections::HashMap<PathBuf, String>,
 }
 
 impl Loader {
-    fn add_functions(
-        &mut self,
-        funcs: Vec<ast::FnDef>,
-        display: &str,
-    ) -> Result<(), Vec<Diagnostic>> {
-        for func in funcs {
-            if let Some(origin) = self.fn_origin.get(&func.name) {
-                return Err(vec![Diagnostic::new(
-                    display,
-                    func.line,
-                    func.column,
-                    format!(
-                        "function '{}' is already defined in {} (rename one of them; imports merge into one namespace)",
-                        func.name, origin
-                    ),
-                )]);
-            }
-            self.fn_origin
-                .insert(func.name.clone(), display.to_string());
-            self.functions.push(func);
-        }
-        Ok(())
-    }
-
     fn read_source(&mut self, path: &Path, display: &str) -> Result<String, Vec<Diagnostic>> {
         self.file_count += 1;
         if self.file_count > MAX_MODULE_FILES {
@@ -351,13 +1007,23 @@ impl Loader {
         Ok(source)
     }
 
+    /// Load every file `imports` reaches (depth-first, the
+    /// order diagnostics have always come in) and return
+    /// the resolved edges. Bounds, cycle detection,
+    /// package-pin verification and diamond dedupe are
+    /// exactly the flat-import rules (v3.8/v3.19); an
+    /// alias changes only how the target's functions are
+    /// named in the importing file, never whether or how
+    /// the file is loaded, counted, pinned or listed in
+    /// `deps`.
     fn load_imports(
         &mut self,
         imports: &[ast::Import],
         importing_display: &str,
         importing_dir: &Path,
         depth: usize,
-    ) -> Result<(), Vec<Diagnostic>> {
+    ) -> Result<Vec<LoadedImport>, Vec<Diagnostic>> {
+        let mut edges = Vec::new();
         for import in imports {
             let at = |msg: String| {
                 vec![Diagnostic::new(
@@ -369,13 +1035,19 @@ impl Loader {
             };
             if import.path.contains("://") {
                 return Err(at(format!(
-                    "import '{}' looks like a URL: imports are local files only (no network); use a relative path like import \"lib.grass\"",
+                    "import '{}' looks like a URL: imports are local files or pinned packages only (no network); use a relative path like import \"lib.grass\" or a package name like import \"math\"",
                     import.path
                 )));
             }
-            if !import.path.ends_with(".grass") {
+            // Package import by name (v3.19): resolve
+            // through the nearest grass.lock pin only.
+            // Everything else must name a .grass file. The
+            // alias form (`import "math" as m`, v3.24)
+            // resolves through the same pin.
+            let package = parse_package_import(&import.path);
+            if package.is_none() && !import.path.ends_with(".grass") {
                 return Err(at(format!(
-                    "import '{}' must name a .grass file (e.g. import \"lib.grass\")",
+                    "import '{}' must name a .grass file (e.g. import \"lib.grass\") or a pinned package (e.g. import \"math\" after grass add math@1.0.0)",
                     import.path
                 )));
             }
@@ -385,11 +1057,22 @@ impl Loader {
                     MAX_IMPORT_DEPTH
                 )));
             }
-            let raw = Path::new(&import.path);
-            let resolved = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else {
-                importing_dir.join(raw)
+            let (resolved, pin) = match &package {
+                Some((name, want_version)) => {
+                    let (path, pin) =
+                        resolve_package_import(name, want_version.as_deref(), importing_dir)
+                            .map_err(&at)?;
+                    (path, Some(pin))
+                }
+                None => {
+                    let raw = Path::new(&import.path);
+                    let path = if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        importing_dir.join(raw)
+                    };
+                    (path, None)
+                }
             };
             let display = resolved.display().to_string();
             let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
@@ -409,32 +1092,729 @@ impl Loader {
                     chain.join(" -> ")
                 )));
             }
-            if self.visited.contains(&canonical) {
+            let target = if let Some(&index) = self.visited.get(&canonical) {
+                // Diamond: loaded once. A package pin
+                // still has to match the file, even when
+                // another import reached it first through
+                // a different pin (v3.19) — flat or aliased.
+                if let Some(pin) = &pin {
+                    if self.verified_packages.get(&canonical) != Some(&pin.sha256) {
+                        let source =
+                            read_bounded_regular(&resolved, MAX_MODULE_BYTES).map_err(|e| {
+                                at(format!("cannot read package file '{}': {}", display, e))
+                            })?;
+                        verify_package_pin(pin, &source, &display).map_err(&at)?;
+                        self.verified_packages
+                            .insert(canonical.clone(), pin.sha256.clone());
+                    }
+                }
+                index
+            } else {
+                let index = self.loaded.len();
+                self.visited.insert(canonical.clone(), index);
+                self.files.push(canonical.clone());
+                // Placeholder first: nested imports append
+                // their own files, and this index must stay
+                // this file's mangling identity.
+                self.loaded.push(LoadedFile {
+                    display: display.clone(),
+                    functions: Vec::new(),
+                    imports: Vec::new(),
+                });
+                let source = self.read_source(&resolved, &display)?;
+                if let Some(pin) = &pin {
+                    verify_package_pin(pin, &source, &display).map_err(&at)?;
+                    self.verified_packages
+                        .insert(canonical.clone(), pin.sha256.clone());
+                }
+                let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
+                let module = ast::parse_module(&display, &tokens).map_err(|d| vec![d])?;
+                let dir = resolved
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                self.stack.push((canonical, display.clone()));
+                let nested = self.load_imports(&module.imports, &display, &dir, depth + 1);
+                self.stack.pop();
+                let nested = nested?;
+                self.loaded[index].functions = module.functions;
+                self.loaded[index].imports = nested;
+                self.completion_order.push(index);
+                index
+            };
+            edges.push(LoadedImport {
+                path: import.path.clone(),
+                alias: import.alias.clone(),
+                alias_line: import.alias_line,
+                alias_column: import.alias_column,
+                target,
+            });
+        }
+        Ok(edges)
+    }
+}
+
+/// One file's name scope after loading (v3.24): what an
+/// unqualified call in this file resolves to, which
+/// aliases it bound, and the local names diagnostics
+/// need to tell a variable from a module alias.
+struct FileScope {
+    /// Unqualified function name -> resolved (possibly
+    /// mangled) name. For a file in the flat closure this
+    /// is the whole flat namespace, exactly as the flat
+    /// merge always behaved; for a namespaced (private)
+    /// file it is only its own functions plus its direct
+    /// flat imports'.
+    unqualified: std::collections::HashMap<String, String>,
+    /// Alias -> target file index, in import order.
+    aliases: Vec<(String, usize, String)>,
+    /// Every variable/parameter name declared in the file
+    /// (for "that is a variable, not a module" hints).
+    var_names: std::collections::HashSet<String>,
+    /// Function name -> a file defining it, for every
+    /// function in the program. An unqualified call that
+    /// resolves nowhere in this file's scope must fail
+    /// here: left alone, the typechecker's global
+    /// signature table would happily bind it to a
+    /// private module's or the entry file's function,
+    /// leaking across the namespace boundary.
+    defined_elsewhere: std::collections::HashMap<String, String>,
+}
+
+impl FileScope {
+    fn alias_target(&self, alias: &str) -> Option<usize> {
+        self.aliases
+            .iter()
+            .find(|(name, _, _)| name == alias)
+            .map(|(_, target, _)| *target)
+    }
+}
+
+/// Collect declared names (parameters, `let`/`:=`
+/// declarations, `for` variables) from a body, plus —
+/// separately — assignment targets, which are not
+/// declarations but still name a variable for hints and
+/// for the assign-to-alias diagnostic.
+fn collect_declared_names(
+    func: &ast::FnDef,
+    declared: &mut std::collections::HashSet<String>,
+    assigned: &mut std::collections::HashSet<String>,
+) {
+    for param in &func.params {
+        declared.insert(param.clone());
+    }
+    if let ast::FnBody::Block(stmts) = &func.body {
+        collect_declared_stmts(stmts, declared, assigned);
+    }
+}
+
+fn collect_declared_stmts(
+    stmts: &[ast::Stmt],
+    declared: &mut std::collections::HashSet<String>,
+    assigned: &mut std::collections::HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Decl { name, .. } => {
+                declared.insert(name.clone());
+            }
+            ast::Stmt::Assign { name, .. } | ast::Stmt::IndexAssign { name, .. } => {
+                assigned.insert(name.clone());
+            }
+            ast::Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_declared_stmts(then_body, declared, assigned);
+                collect_declared_stmts(else_body, declared, assigned);
+            }
+            ast::Stmt::While { body, .. } => {
+                collect_declared_stmts(body, declared, assigned);
+            }
+            ast::Stmt::For { var, body, .. } => {
+                declared.insert(var.clone());
+                collect_declared_stmts(body, declared, assigned);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn duplicate_fn_diag(display: &str, func: &ast::FnDef, origin_display: &str) -> Vec<Diagnostic> {
+    vec![Diagnostic::new(
+        display,
+        func.line,
+        func.column,
+        format!(
+            "function '{}' is already defined in {} (rename one of them, or namespace one import with 'as <alias>'; flat imports merge into one namespace)",
+            func.display_name, origin_display
+        ),
+    )]
+}
+
+/// Resolve every loaded file's scope and rewrite its
+/// bodies to resolved names (v3.24), producing the one
+/// merged program the typechecker has always consumed.
+///
+/// Scope rules, stated once:
+/// - The flat closure — the entry file plus everything
+///   reached from it through flat imports only — keeps
+///   the pre-v3.24 semantics exactly: one namespace,
+///   duplicates are errors, and a file in the closure
+///   can call any function in the closure unqualified
+///   (including transitive flat imports and the entry
+///   file's own functions).
+/// - A file reached only through an alias is private:
+///   its functions enter no flat namespace, the same
+///   function name in two private modules (or the entry
+///   file) coexists, and inside it an unqualified call
+///   resolves to its own functions or its direct flat
+///   imports' — never to the entry file or a sibling.
+/// - An alias exports only the target file's own
+///   functions; what the target flat-imported is not
+///   re-exported (import that file directly instead).
+/// - A file reached both ways is one instance: flat
+///   calls and `alias.fn(...)` reach the same function,
+///   and because it sits in the flat closure its own
+///   body keeps flat-closure resolution.
+fn resolve_loaded(
+    loader: &mut Loader,
+    mut main_fn: ast::FnDef,
+    entry_imports: Vec<ast::Import>,
+) -> Result<ast::Program, Vec<Diagnostic>> {
+    let file_count = loader.loaded.len();
+    // The flat closure: entry + flat edges only.
+    let mut in_flat_closure = vec![false; file_count];
+    let mut frontier = vec![0usize];
+    in_flat_closure[0] = true;
+    while let Some(index) = frontier.pop() {
+        for edge in &loader.loaded[index].imports {
+            if edge.alias.is_none() && !in_flat_closure[edge.target] {
+                in_flat_closure[edge.target] = true;
+                frontier.push(edge.target);
+            }
+        }
+    }
+    // The flat namespace, duplicates checked in the order
+    // the merge always reported them: modules in
+    // completion order, entry functions last.
+    let mut flat_namespace: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut flat_origin: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let flat_order: Vec<usize> = loader
+        .completion_order
+        .iter()
+        .copied()
+        .filter(|&index| in_flat_closure[index])
+        .chain([0])
+        .collect();
+    for index in flat_order {
+        let display = loader.loaded[index].display.clone();
+        for func in &loader.loaded[index].functions {
+            if let Some(origin) = flat_origin.get(&func.name) {
+                return Err(duplicate_fn_diag(&display, func, origin));
+            }
+            flat_origin.insert(func.name.clone(), display.clone());
+            flat_namespace.insert(func.name.clone(), resolved_name(index, &func.name));
+        }
+    }
+    let mut defined_elsewhere: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for file in &loader.loaded {
+        for func in &file.functions {
+            defined_elsewhere
+                .entry(func.display_name.clone())
+                .or_insert_with(|| file.display.clone());
+        }
+    }
+    // Per-file scopes: alias binding/collisions and, for
+    // private files, direct-scope duplicates. Entry
+    // first, then modules in load order, so the first
+    // diagnostic is deterministic.
+    let mut scopes: Vec<FileScope> = Vec::with_capacity(file_count);
+    for index in 0..file_count {
+        let display = loader.loaded[index].display.clone();
+        // Declared/assigned names in this file (the entry
+        // file's main counts too).
+        let mut declared = std::collections::HashSet::new();
+        let mut assigned = std::collections::HashSet::new();
+        for func in &loader.loaded[index].functions {
+            collect_declared_names(func, &mut declared, &mut assigned);
+        }
+        if index == 0 {
+            collect_declared_names(&main_fn, &mut declared, &mut assigned);
+        }
+        // Direct flat scope (own + direct flat imports),
+        // needed for private resolution and for alias
+        // collision checks in every file.
+        let mut direct: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new(); // name -> (resolved, origin display)
+        let mut seen_flat_targets = std::collections::HashSet::new();
+        for edge in &loader.loaded[index].imports {
+            if edge.alias.is_some() || !seen_flat_targets.insert(edge.target) {
                 continue;
             }
-            self.visited.insert(canonical.clone());
-            self.files.push(canonical.clone());
-            let source = self.read_source(&resolved, &display)?;
-            let tokens = lexer::lex(&display, &source).map_err(|d| vec![d])?;
-            let module = ast::parse_module(&display, &tokens).map_err(|d| vec![d])?;
-            let dir = resolved
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            self.stack.push((canonical, display.clone()));
-            let nested = self.load_imports(&module.imports, &display, &dir, depth + 1);
-            self.stack.pop();
-            nested?;
-            self.add_functions(module.functions, &display)?;
+            let target_display = loader.loaded[edge.target].display.clone();
+            for func in &loader.loaded[edge.target].functions {
+                if let Some((_, origin)) = direct.get(&func.name) {
+                    if !in_flat_closure[index] {
+                        return Err(duplicate_fn_diag(&target_display, func, origin));
+                    }
+                } else {
+                    direct.insert(
+                        func.name.clone(),
+                        (
+                            resolved_name(edge.target, &func.name),
+                            target_display.clone(),
+                        ),
+                    );
+                }
+            }
         }
-        Ok(())
+        for func in &loader.loaded[index].functions {
+            if let Some((_, origin)) = direct.get(&func.name) {
+                if !in_flat_closure[index] {
+                    return Err(duplicate_fn_diag(&display, func, origin));
+                }
+            } else {
+                direct.insert(
+                    func.name.clone(),
+                    (resolved_name(index, &func.name), display.clone()),
+                );
+            }
+        }
+        // Aliases: one binding per name, colliding with
+        // nothing else this file can name.
+        let mut aliases: Vec<(String, usize, String)> = Vec::new();
+        for edge in &loader.loaded[index].imports {
+            let Some(alias) = &edge.alias else { continue };
+            let at_alias = |msg: String| {
+                vec![Diagnostic::new(
+                    &display,
+                    edge.alias_line,
+                    edge.alias_column,
+                    msg,
+                )]
+            };
+            if let Some((_, _, first_path)) = aliases.iter().find(|(name, _, _)| name == alias) {
+                return Err(at_alias(format!(
+                    "module alias '{}' is already used in this file for import \"{}\" (rename one alias, e.g. import \"{}\" as {}_2)",
+                    alias, first_path, edge.path, alias
+                )));
+            }
+            let collides_fn = direct.contains_key(alias)
+                || (index == 0 && alias == "main")
+                || (in_flat_closure[index] && flat_namespace.contains_key(alias));
+            if collides_fn {
+                return Err(at_alias(format!(
+                    "module alias '{}' collides with a function named '{}' in this file's flat namespace (rename the alias, e.g. import \"{}\" as {}_mod, or rename the function)",
+                    alias, alias, edge.path, alias
+                )));
+            }
+            if declared.contains(alias) {
+                return Err(at_alias(format!(
+                    "module alias '{}' collides with a variable or parameter named '{}' in this file (rename the alias, e.g. import \"{}\" as {}_mod, or rename the variable)",
+                    alias, alias, edge.path, alias
+                )));
+            }
+            aliases.push((alias.clone(), edge.target, edge.path.clone()));
+        }
+        let unqualified = if in_flat_closure[index] {
+            flat_namespace.clone()
+        } else {
+            direct
+                .into_iter()
+                .map(|(name, (resolved, _))| (name, resolved))
+                .collect()
+        };
+        let mut var_names = declared;
+        var_names.extend(assigned);
+        scopes.push(FileScope {
+            unqualified,
+            aliases,
+            var_names,
+            defined_elsewhere: defined_elsewhere.clone(),
+        });
+    }
+    // Rewrite bodies: entry (main + functions) first,
+    // then modules in completion order.
+    {
+        let scope = &scopes[0];
+        rewrite_fn_body(&mut main_fn, scope, &loader.loaded)?;
+    }
+    // Bodies are rewritten with the file's functions
+    // taken out, so the immutable view of every loaded
+    // file (member checks) can coexist with the mutable
+    // body being rewritten.
+    for index in std::iter::once(0).chain(loader.completion_order.iter().copied()) {
+        let mut functions = std::mem::take(&mut loader.loaded[index].functions);
+        for func in &mut functions {
+            rewrite_fn_body(func, &scopes[index], &loader.loaded)?;
+        }
+        loader.loaded[index].functions = functions;
+    }
+    // Collect: modules in completion order (names
+    // mangled), then the entry file's own functions.
+    let mut functions = Vec::new();
+    for &index in &loader.completion_order {
+        for mut func in std::mem::take(&mut loader.loaded[index].functions) {
+            func.name = mangled_name(index, &func.display_name);
+            functions.push(func);
+        }
+    }
+    functions.extend(std::mem::take(&mut loader.loaded[0].functions));
+    Ok(ast::Program {
+        functions,
+        main_fn,
+        imports: entry_imports,
+    })
+}
+
+fn rewrite_fn_body(
+    func: &mut ast::FnDef,
+    scope: &FileScope,
+    loaded: &[LoadedFile],
+) -> Result<(), Vec<Diagnostic>> {
+    // The display name of the file this function came
+    // from rides on the FnDef itself (v3.8).
+    let display = func.file.clone();
+    match &mut func.body {
+        ast::FnBody::Expr(expr) => rewrite_expr(expr, scope, loaded, &display),
+        ast::FnBody::Block(stmts) => rewrite_stmts(stmts, scope, loaded, &display),
+    }
+}
+
+fn rewrite_stmts(
+    stmts: &mut [ast::Stmt],
+    scope: &FileScope,
+    loaded: &[LoadedFile],
+    display: &str,
+) -> Result<(), Vec<Diagnostic>> {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Decl { value, .. } => rewrite_expr(value, scope, loaded, display)?,
+            ast::Stmt::Assign {
+                name,
+                value,
+                line,
+                column,
+            } => {
+                if scope.alias_target(name).is_some() {
+                    return Err(vec![Diagnostic::new(
+                        display,
+                        *line,
+                        *column,
+                        format!(
+                            "cannot assign to module alias '{}': an alias names a module, not a variable (call '{}.fn(...)' instead, or rename the alias)",
+                            name, name
+                        ),
+                    )]);
+                }
+                rewrite_expr(value, scope, loaded, display)?;
+            }
+            ast::Stmt::IndexAssign {
+                name,
+                index,
+                value,
+                line,
+                column,
+            } => {
+                if scope.alias_target(name).is_some() {
+                    return Err(vec![Diagnostic::new(
+                        display,
+                        *line,
+                        *column,
+                        format!(
+                            "cannot assign to an element of module alias '{}': an alias names a module, not a variable (call '{}.fn(...)' instead, or rename the alias)",
+                            name, name
+                        ),
+                    )]);
+                }
+                rewrite_expr(index, scope, loaded, display)?;
+                rewrite_expr(value, scope, loaded, display)?;
+            }
+            ast::Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                rewrite_expr(cond, scope, loaded, display)?;
+                rewrite_stmts(then_body, scope, loaded, display)?;
+                rewrite_stmts(else_body, scope, loaded, display)?;
+            }
+            ast::Stmt::While { cond, body, .. } => {
+                rewrite_expr(cond, scope, loaded, display)?;
+                rewrite_stmts(body, scope, loaded, display)?;
+            }
+            ast::Stmt::Print { expr, .. } => rewrite_expr(expr, scope, loaded, display)?,
+            ast::Stmt::For { array, body, .. } => {
+                rewrite_expr(array, scope, loaded, display)?;
+                rewrite_stmts(body, scope, loaded, display)?;
+            }
+            ast::Stmt::Return { value, .. } => rewrite_expr(value, scope, loaded, display)?,
+            ast::Stmt::Break { .. } | ast::Stmt::Continue { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_expr(
+    expr: &mut ast::Expr,
+    scope: &FileScope,
+    loaded: &[LoadedFile],
+    display: &str,
+) -> Result<(), Vec<Diagnostic>> {
+    match expr {
+        ast::Expr::QualifiedCall {
+            alias,
+            member,
+            args,
+            line,
+            column,
+        } => {
+            let (alias, member, line, column) = (alias.clone(), member.clone(), *line, *column);
+            let Some(target) = scope.alias_target(&alias) else {
+                let hint = if scope.var_names.contains(&alias) {
+                    format!(
+                        "'{}' is a variable in this file, not a module: Grass has no member access on values (maps use m[\"k\"], arrays use a[i])",
+                        alias
+                    )
+                } else if scope.unqualified.contains_key(&alias) {
+                    format!(
+                        "'{}' is a function in this file, not a module alias (call '{}' directly, or bind a module with 'import \"...\" as {}' under another name)",
+                        alias, alias, alias
+                    )
+                } else {
+                    format!(
+                        "'{}' is not a module alias in this file (add 'import \"...\" as {}' at the top of the file, or call a function defined here directly)",
+                        alias, alias
+                    )
+                };
+                return Err(vec![Diagnostic::new(display, line, column, hint)]);
+            };
+            let target_file = &loaded[target];
+            if !target_file
+                .functions
+                .iter()
+                .any(|func| func.display_name == member)
+            {
+                // Not re-exported? Name the file it came
+                // from so the fix is one import away.
+                let mut hint = String::new();
+                for edge in &target_file.imports {
+                    if edge.alias.is_none()
+                        && loaded[edge.target]
+                            .functions
+                            .iter()
+                            .any(|func| func.display_name == member)
+                    {
+                        hint = format!(
+                            " ('{}' is defined in {}, which {} flat-imports; flat imports are not re-exported through an alias — import that file directly)",
+                            member, loaded[edge.target].display, target_file.display
+                        );
+                        break;
+                    }
+                }
+                let members: Vec<&str> = target_file
+                    .functions
+                    .iter()
+                    .map(|func| func.display_name.as_str())
+                    .collect();
+                let listing = if members.is_empty() {
+                    "it defines no functions".to_string()
+                } else if members.len() <= 12 {
+                    format!("it defines: {}", members.join(", "))
+                } else {
+                    format!(
+                        "it defines: {}, and {} more",
+                        members[..12].join(", "),
+                        members.len() - 12
+                    )
+                };
+                return Err(vec![Diagnostic::new(
+                    display,
+                    line,
+                    column,
+                    format!(
+                        "module '{}' ({}) has no function '{}' ({}; check the spelling, or call one of those as '{}.<name>(...)'){}",
+                        alias, target_file.display, member, listing, alias, hint
+                    ),
+                )]);
+            }
+            for arg in args.iter_mut() {
+                rewrite_expr(arg, scope, loaded, display)?;
+            }
+            let resolved = resolved_name(target, &member);
+            let args = std::mem::take(args);
+            *expr = ast::Expr::Call {
+                name: resolved,
+                label: Some(format!("{}.{}", alias, member)),
+                args,
+                line,
+                column,
+            };
+            Ok(())
+        }
+        ast::Expr::Call {
+            name,
+            args,
+            line,
+            column,
+            ..
+        } => {
+            if scope.alias_target(name).is_some() {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    *line,
+                    *column,
+                    format!(
+                        "'{}' is a module alias, not a function: call one of its functions as '{}.fn(...)'",
+                        name, name
+                    ),
+                )]);
+            }
+            match scope.unqualified.get(name) {
+                Some(resolved) => *name = resolved.clone(),
+                None => {
+                    // Defined only behind an alias? Say so,
+                    // with the qualified spelling.
+                    for (alias, target, path) in &scope.aliases {
+                        if loaded[*target]
+                            .functions
+                            .iter()
+                            .any(|func| &func.display_name == name)
+                        {
+                            return Err(vec![Diagnostic::new(
+                                display,
+                                *line,
+                                *column,
+                                format!(
+                                    "function '{}' is not in this file's flat namespace: it belongs to module '{}' (import \"{}\" as {}) — call '{}.{}(...)', or flat-import the file without 'as'",
+                                    name, alias, path, alias, alias, name
+                                ),
+                            )]);
+                        }
+                    }
+                    if name != "main" {
+                        // Defined somewhere this file cannot
+                        // see, or nowhere at all: either way
+                        // the call must fail in this file's
+                        // scope, never bind globally.
+                        if let Some(origin) = scope.defined_elsewhere.get(name) {
+                            return Err(vec![Diagnostic::new(
+                                display,
+                                *line,
+                                *column,
+                                format!(
+                                    "function '{}' is not in this file's namespace: it is defined in {}, which this file does not flat-import (flat-import that file, or namespace it with 'as <alias>' and call <alias>.{}(...))",
+                                    name, origin, name
+                                ),
+                            )]);
+                        }
+                        return Err(vec![Diagnostic::new(
+                            display,
+                            *line,
+                            *column,
+                            format!(
+                                "function '{}' is not defined (define it with 'fn {}(...) => ...')",
+                                name, name
+                            ),
+                        )]);
+                    }
+                    // 'main' falls through to the
+                    // typechecker's established diagnostic.
+                }
+            }
+            for arg in args.iter_mut() {
+                rewrite_expr(arg, scope, loaded, display)?;
+            }
+            Ok(())
+        }
+        ast::Expr::Var { name, line, column } => {
+            if scope.alias_target(name).is_some() {
+                return Err(vec![Diagnostic::new(
+                    display,
+                    *line,
+                    *column,
+                    format!(
+                        "module alias '{}' is not a value: call one of its functions as '{}.fn(...)' (an alias cannot be stored, passed or printed)",
+                        name, name
+                    ),
+                )]);
+            }
+            Ok(())
+        }
+        ast::Expr::Unary { expr, .. } | ast::Expr::Len { value: expr, .. } => {
+            rewrite_expr(expr, scope, loaded, display)
+        }
+        ast::Expr::Binary { left, right, .. } => {
+            rewrite_expr(left, scope, loaded, display)?;
+            rewrite_expr(right, scope, loaded, display)
+        }
+        ast::Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            rewrite_expr(cond, scope, loaded, display)?;
+            rewrite_expr(then_expr, scope, loaded, display)?;
+            rewrite_expr(else_expr, scope, loaded, display)
+        }
+        ast::Expr::ArrayLit { elems, .. } => {
+            for elem in elems {
+                rewrite_expr(elem, scope, loaded, display)?;
+            }
+            Ok(())
+        }
+        ast::Expr::Index { array, index, .. } => {
+            rewrite_expr(array, scope, loaded, display)?;
+            rewrite_expr(index, scope, loaded, display)
+        }
+        ast::Expr::Clone { value, .. } => rewrite_expr(value, scope, loaded, display),
+        ast::Expr::Push { array, value, .. } => {
+            rewrite_expr(array, scope, loaded, display)?;
+            rewrite_expr(value, scope, loaded, display)
+        }
+        ast::Expr::MapLit { entries, .. } => {
+            for (key, value) in entries {
+                rewrite_expr(key, scope, loaded, display)?;
+                rewrite_expr(value, scope, loaded, display)?;
+            }
+            Ok(())
+        }
+        ast::Expr::Has { map, key, .. } | ast::Expr::Del { map, key, .. } => {
+            rewrite_expr(map, scope, loaded, display)?;
+            rewrite_expr(key, scope, loaded, display)
+        }
+        ast::Expr::JsonBuiltin { args, .. }
+        | ast::Expr::HttpBuiltin { args, .. }
+        | ast::Expr::SysBuiltin { args, .. } => {
+            for arg in args {
+                rewrite_expr(arg, scope, loaded, display)?;
+            }
+            Ok(())
+        }
+        ast::Expr::IntLit { .. }
+        | ast::Expr::FloatLit { .. }
+        | ast::Expr::StrLit { .. }
+        | ast::Expr::BoolLit { .. } => Ok(()),
     }
 }
 
 /// Load the entry file plus its transitive imports (v3.8,
-/// CP3) into one merged program. Paths resolve relative to
-/// the importing file; absolute local paths are allowed;
-/// there is no network, package registry or search path.
+/// CP3) into one merged program. File paths resolve
+/// relative to the importing file; absolute local paths
+/// are allowed. Bare names resolve only through a
+/// grass.lock package pin (v3.19, §81); there is no
+/// network fetch and no registry search path. Namespaced
+/// imports (v3.24, `import "lib.grass" as lib` /
+/// `import "math" as m`) load, pin, count and list in
+/// `deps` exactly like flat ones; only naming differs
+/// (see `resolve_loaded`).
 fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnostic>> {
     load_program_with_files(input, display).map(|(program, _)| program)
 }
@@ -470,19 +1850,16 @@ fn load_program_source_with_files(
     entry_source: Option<String>,
 ) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut loader = Loader {
-        visited: std::collections::HashSet::new(),
+        visited: std::collections::HashMap::new(),
         stack: Vec::new(),
-        functions: Vec::new(),
-        fn_origin: std::collections::HashMap::new(),
+        loaded: Vec::new(),
+        completion_order: Vec::new(),
         file_count: 0,
         total_bytes: 0,
         files: Vec::new(),
+        verified_packages: std::collections::HashMap::new(),
     };
-    if let Ok(canonical) = std::fs::canonicalize(input) {
-        loader.visited.insert(canonical.clone());
-        loader.files.push(canonical.clone());
-        loader.stack.push((canonical, display.to_string()));
-    }
+    let entry_canonical = std::fs::canonicalize(input).ok();
     let source = match entry_source {
         Some(source) => {
             loader.file_count += 1;
@@ -526,19 +1903,29 @@ fn load_program_source_with_files(
         None => loader.read_source(input, display)?,
     };
     let tokens = lexer::lex(display, &source).map_err(|d| vec![d])?;
-    let mut program = ast::parse(display, &tokens).map_err(|d| vec![d])?;
+    let program = ast::parse(display, &tokens).map_err(|d| vec![d])?;
+    // The entry file is loaded-file index 0; its canonical
+    // path (when it exists on disk) seeds cycle detection
+    // and the deps list, as before.
+    loader.loaded.push(LoadedFile {
+        display: display.to_string(),
+        functions: program.functions,
+        imports: Vec::new(),
+    });
+    if let Some(canonical) = entry_canonical {
+        loader.visited.insert(canonical.clone(), 0);
+        loader.files.push(canonical.clone());
+        loader.stack.push((canonical, display.to_string()));
+    }
     let dir = input
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    loader.load_imports(&program.imports, display, &dir, 0)?;
-    // Imported functions first, then the entry file's own;
-    // duplicate names across files are errors either way.
-    let entry_functions = std::mem::take(&mut program.functions);
-    loader.add_functions(entry_functions, display)?;
-    program.functions = loader.functions;
-    Ok((program, loader.files))
+    let edges = loader.load_imports(&program.imports, display, &dir, 0)?;
+    loader.loaded[0].imports = edges;
+    let resolved = resolve_loaded(&mut loader, program.main_fn, program.imports)?;
+    Ok((resolved, loader.files))
 }
 
 fn compile_file_inner(
@@ -547,12 +1934,38 @@ fn compile_file_inner(
     as_json: bool,
     mode: rc::Mode,
     policy: rc::Policy,
+    target: Target,
 ) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
     let display = input.display().to_string();
     // 1+2. Load entry + imports (lex/parse per file, merged).
     let program = load_program(input, &display)?;
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
+    if target == Target::Wasm32 {
+        // 4w. WebAssembly subset (v3.20, wasm.rs): the AST gate
+        // names unsupported constructs with line/column, the
+        // encoder consumes the same HIR. No RC/IR/Cranelift, no
+        // C runtime, no cc: the module is encoded in memory and
+        // written via a temp file + rename, so a rejected or
+        // unwritable build leaves any existing output untouched
+        // (rename replaces a symlink itself, never its target).
+        wasm::check_subset(&program)?;
+        let bytes = wasm::emit(&display, &hir_module)?;
+        let tmp_path = object_path_for(output);
+        let write_result =
+            std::fs::write(&tmp_path, &bytes).and_then(|()| std::fs::rename(&tmp_path, output));
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(vec![Diagnostic::new(
+                &display,
+                0,
+                0,
+                format!("could not write wasm output '{}': {err}", output.display()),
+            )]);
+        }
+        let _ = as_json;
+        return Ok(Vec::new());
+    }
     // 4. Reference-counting placement (rc.rs): retain/release at
     //    syntactic sites, HIR -> slot IR. Mode/policy are inert
     //    compatibility inputs; decisions are always empty.
@@ -732,6 +2145,7 @@ enum Action {
         as_json: bool,
         mode: rc::Mode,
         policy_path: Option<PathBuf>,
+        target: Target,
     },
     /// List the entry file plus transitive imports as
     /// JSON (v3.13, CP8): read-only, compiles nothing,
@@ -789,6 +2203,8 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut command: Option<String> = None;
+    let mut target = Target::Native;
+    let mut target_set = false;
 
     while i < args.len() {
         match args[i].as_str() {
@@ -810,6 +2226,25 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                         "grassc: error: --mode must be auto, interactive or strict (got '{}')\n",
                         other
                     ))
+                    }
+                };
+            }
+            "--target" => {
+                if target_set {
+                    return Err("grassc: error: --target given twice (keep one)\n".to_string());
+                }
+                target_set = true;
+                i += 1;
+                if i >= args.len() {
+                    return Err("grassc: error: --target needs native or wasm32\n".to_string());
+                }
+                target = match args[i].as_str() {
+                    "native" => Target::Native,
+                    "wasm32" => Target::Wasm32,
+                    other => {
+                        return Err(format!(
+                            "grassc: error: --target must be native or wasm32 (got '{other}')\n"
+                        ))
                     }
                 };
             }
@@ -873,7 +2308,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         }
     };
     if command.as_deref() == Some("deps") {
-        if output.is_some() || as_json || policy_path.is_some() || mode_set {
+        if output.is_some() || as_json || policy_path.is_some() || mode_set || target_set {
             return Err(format!(
                 "grassc: error: 'deps' takes only an input file\n{}\n",
                 usage()
@@ -882,7 +2317,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         return Ok(Action::Deps { input });
     }
     if command.as_deref() == Some("diagnose") {
-        if output.is_some() || as_json || policy_path.is_some() || mode_set {
+        if output.is_some() || as_json || policy_path.is_some() || mode_set || target_set {
             return Err(format!(
                 "grassc: error: 'diagnose' takes only an input file (source on stdin)\n{}\n",
                 usage()
@@ -905,6 +2340,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         as_json,
         mode,
         policy_path,
+        target,
     })
 }
 
@@ -925,6 +2361,7 @@ fn main() -> ExitCode {
             as_json,
             mode,
             policy_path,
+            target,
         }) => {
             let policy = match &policy_path {
                 Some(path) => match parse_policy(path) {
@@ -936,7 +2373,7 @@ fn main() -> ExitCode {
                 },
                 None => rc::Policy::default(),
             };
-            match compile_file_with(&input, &output, as_json, mode, policy) {
+            match compile_file_target(&input, &output, as_json, mode, policy, target) {
                 Ok(decisions) => {
                     if as_json {
                         println!("{}", success_json(&decisions));
@@ -8464,6 +9901,123 @@ fn main() {
     }
 
     #[test]
+    fn v319_sha256_known_answers() {
+        // FIPS 180-4 vectors: empty, "abc", and the
+        // 56-byte message whose padding spills into a
+        // second block.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    fn write_package_lock(dir: &Path, entry: &str, pkg_rel: &str, pkg_src: &str) {
+        let lock = format!(
+            "{{\"version\":2,\"entry\":{entry:?},\"files\":[],\"packages\":[{{\"name\":\"math\",\"version\":\"1.0.0\",\"path\":{pkg_rel:?},\"sha256\":\"{}\",\"bytes\":{}}}]}}",
+            sha256_hex(pkg_src.as_bytes()),
+            pkg_src.len()
+        );
+        std::fs::write(dir.join("grass.lock"), lock).unwrap();
+    }
+
+    #[test]
+    fn v319_package_import_resolves_through_lock_pin() {
+        // import "math" and import "math@1.0.0" merge
+        // the pinned local file; deps lists it, so the
+        // lockfile/test-cache closure covers it.
+        let dir = test_dir("v319-pkg");
+        let reg = dir.join("registry/math-1.0.0");
+        std::fs::create_dir_all(&reg).unwrap();
+        let pkg_src = "# math package\nfn double(x) => x * 2\n";
+        write_source(&reg, "math.grass", pkg_src);
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        write_package_lock(
+            &app,
+            "main.grass",
+            "../registry/math-1.0.0/math.grass",
+            pkg_src,
+        );
+        let input = write_source(
+            &app,
+            "main.grass",
+            "import \"math@1.0.0\"\nfn main() { print(double(21)) }\n",
+        );
+        let (_, files) =
+            load_program_with_files(&input, &input.display().to_string()).expect("load");
+        assert_eq!(files.len(), 2, "entry + pinned package: {files:?}");
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("compile package import");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("42\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v319_package_import_rejects_unpinned_mismatch_and_tamper() {
+        let dir = test_dir("v319-pkg-reject");
+        let pkg_src = "fn double(x) => x * 2\n";
+        write_source(&dir, "math.grass", pkg_src);
+        // No grass.lock: unpinned, never fetched.
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"math\"\nfn main() { print(double(21)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p1"), false).expect_err("unpinned");
+        assert!(
+            diags[0].message.contains("not pinned") && diags[0].message.contains("grass add"),
+            "{}",
+            diags[0].message
+        );
+        // Malformed lock: error there, no upward search.
+        std::fs::write(dir.join("grass.lock"), "{nope\n").unwrap();
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("malformed lock");
+        assert!(
+            diags[0].message.contains("not a valid lockfile"),
+            "{}",
+            diags[0].message
+        );
+        // Version named in source must equal the pin.
+        write_package_lock(&dir, "main.grass", "math.grass", pkg_src);
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"math@2.0.0\"\nfn main() { print(double(21)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p3"), false).expect_err("version mismatch");
+        assert!(
+            diags[0].message.contains("pins math@1.0.0"),
+            "{}",
+            diags[0].message
+        );
+        // Tampered package bytes fail against the pin.
+        write_source(&dir, "math.grass", "fn double(x) => x * 3\n");
+        let input = write_source(
+            &dir,
+            "main3.grass",
+            "import \"math\"\nfn main() { print(double(21)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p5"), false).expect_err("tamper bare");
+        assert!(
+            diags[0]
+                .message
+                .contains("does not match its grass.lock pin"),
+            "{}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cp3_import_basic_relative_to_importing_file() {
         let dir = test_dir("cp3-basic");
         let sub = dir.join("lib");
@@ -8607,6 +10161,388 @@ fn main() {
         );
         let diags = compile_file(&input, &dir.join("p2"), false).expect_err("depth");
         assert!(diags[0].message.contains("depth"), "{}", diags[0].message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Namespace modules (v3.24) ----
+
+    #[test]
+    fn v324_namespace_coexistence_and_internal_calls() {
+        // The same function name in two namespaced modules
+        // and the entry file coexists; internal calls in a
+        // namespaced module resolve to its own functions;
+        // flat and aliased imports of one file, and two
+        // aliases for one file, reach the same instance.
+        let dir = test_dir("v324-coexist");
+        write_source(&dir, "a.grass", "fn f(x) => x + 1\nfn g(x) => f(x) * 10\n");
+        write_source(&dir, "b.grass", "fn f(x) => x + 100\n");
+        write_source(&dir, "c.grass", "fn h(x) => x + 7\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\" as a\nimport \"b.grass\" as b\nimport \"a.grass\" as a2\nimport \"c.grass\"\nimport \"c.grass\" as c\nfn f(x) => x + 1000\nfn main() {\n    print(a.f(1))\n    print(a.g(1))\n    print(a2.f(1))\n    print(b.f(1))\n    print(f(1))\n    print(h(1))\n    print(c.h(1))\n}\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("namespaced compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("2\n20\n2\n101\n1001\n8\n8\n", 0));
+        // deps lists each file once however it was reached.
+        let (_, files) =
+            load_program_with_files(&input, &input.display().to_string()).expect("load");
+        assert_eq!(files.len(), 4, "entry + a + b + c once: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_private_deps_and_own_import_forms() {
+        // A namespaced module's own imports resolve per
+        // their form inside it: its flat dep and its own
+        // alias dep are private to it, so another
+        // namespaced module's flat dep with the same
+        // function name (a different file) and the entry
+        // file's same-named function all coexist.
+        let dir = test_dir("v324-private");
+        write_source(&dir, "da.grass", "fn f(x) => x + 1\n");
+        write_source(&dir, "db.grass", "fn f(x) => x + 100\n");
+        write_source(&dir, "inner.grass", "fn k(x) => x * 3\n");
+        write_source(
+            &dir,
+            "a.grass",
+            "import \"da.grass\"\nimport \"inner.grass\" as inner\nfn run(x) => f(x) + inner.k(x)\n",
+        );
+        write_source(&dir, "b.grass", "import \"db.grass\"\nfn run(x) => f(x)\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\" as a\nimport \"b.grass\" as b\nfn f(x) => x + 1000\nfn main() {\n    print(a.run(10))\n    print(b.run(10))\n    print(f(10))\n}\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("private deps compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("41\n110\n1010\n", 0));
+        // The private dep's function is not in the entry
+        // file's flat namespace, and not re-exported
+        // through the alias either.
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"a.grass\" as a\nfn main() { print(a.f(1)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("not re-exported");
+        assert!(
+            diags[0].message.contains("has no function 'f'")
+                && diags[0].message.contains("not re-exported"),
+            "{}",
+            diags[0].message
+        );
+        // No leak the other way either: a private module
+        // cannot call the entry file's function unqualified
+        // just because it exists in the program.
+        write_source(&dir, "leaky.grass", "fn run(x) => helper(x)\n");
+        let input = write_source(
+            &dir,
+            "main3.grass",
+            "import \"leaky.grass\" as leaky\nfn helper(x) => x + 1\nfn main() { print(leaky.run(1)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p3"), false).expect_err("no leak");
+        assert!(
+            diags[0]
+                .message
+                .contains("function 'helper' is not in this file's namespace"),
+            "{}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_package_import_as() {
+        // import "math" as m resolves through the same
+        // grass.lock pin as the flat form (hash verified,
+        // deps listed once), and the versioned spelling
+        // can alias the same pinned file again.
+        let dir = test_dir("v324-pkg");
+        let pkg_src = "fn double(x) => x * 2\nfn triple(x) => x * 3\n";
+        write_source(&dir, "math.grass", pkg_src);
+        write_package_lock(&dir, "main.grass", "math.grass", pkg_src);
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"math\" as m\nimport \"math@1.0.0\" as m2\nfn double(x) => x + 1000\nfn main() {\n    print(m.double(21))\n    print(m2.triple(14))\n    print(double(21))\n}\n",
+        );
+        let (_, files) =
+            load_program_with_files(&input, &input.display().to_string()).expect("load");
+        assert_eq!(files.len(), 2, "entry + pinned package once: {files:?}");
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("package alias compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("42\n42\n1021\n", 0));
+        // A tampered pinned file fails through the alias
+        // form exactly as through the flat form.
+        write_source(&dir, "math.grass", "fn double(x) => x * 3\n");
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("tamper");
+        assert!(
+            diags[0]
+                .message
+                .contains("does not match its grass.lock pin"),
+            "{}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_unknown_alias_member_and_flat_hint() {
+        let dir = test_dir("v324-unknown");
+        write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
+        let cases: &[(&str, &str)] = &[
+            // Unknown alias names the import to add.
+            (
+                "fn main() { print(nope.double(21)) }\n",
+                "'nope' is not a module alias",
+            ),
+            // Unknown member lists what the module defines.
+            (
+                "import \"lib.grass\" as lib\nfn main() { print(lib.triple(21)) }\n",
+                "has no function 'triple'",
+            ),
+            // A member called flat names the qualified form.
+            (
+                "import \"lib.grass\" as lib\nfn main() { print(double(21)) }\n",
+                "call 'lib.double(...)'",
+            ),
+            // Member access on a variable is not a module.
+            (
+                "fn main() {\n    m := {\"k\": 1}\n    print(m.k(1))\n}\n",
+                "is a variable in this file, not a module",
+            ),
+            // Arity errors name the qualified spelling.
+            (
+                "import \"lib.grass\" as lib\nfn main() { print(lib.double(1, 2)) }\n",
+                "function 'lib.double' expects 1 argument but got 2",
+            ),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let input = write_source(&dir, &format!("main{i}.grass"), src);
+            let diags =
+                compile_file(&input, &dir.join(format!("p{i}")), false).expect_err("must fail");
+            assert!(
+                diags[0].message.contains(want),
+                "case {i}: {} (want {want:?})",
+                diags[0].message
+            );
+            assert!(
+                !diags[0].message.contains("grass.mod."),
+                "case {i} leaks mangling: {}",
+                diags[0].message
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_alias_collisions() {
+        let dir = test_dir("v324-collide");
+        write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
+        write_source(&dir, "other.grass", "fn lib(x) => x\n");
+        let cases: &[(&str, &str)] = &[
+            // Alias vs a function defined in the same file.
+            (
+                "import \"lib.grass\" as lib\nfn lib(x) => x\nfn main() { print(lib.double(21)) }\n",
+                "collides with a function named 'lib'",
+            ),
+            // Alias vs a flat-imported function.
+            (
+                "import \"other.grass\"\nimport \"lib.grass\" as lib\nfn main() { print(lib.double(21)) }\n",
+                "collides with a function named 'lib'",
+            ),
+            // Alias vs a variable.
+            (
+                "import \"lib.grass\" as lib\nfn main() {\n    lib := 1\n    print(lib.double(21))\n}\n",
+                "collides with a variable or parameter named 'lib'",
+            ),
+            // Alias vs a parameter.
+            (
+                "import \"lib.grass\" as lib\nfn f(lib) => lib.double(21)\nfn main() { print(f(1)) }\n",
+                "collides with a variable or parameter named 'lib'",
+            ),
+            // The same alias bound twice.
+            (
+                "import \"lib.grass\" as lib\nimport \"other.grass\" as lib\nfn main() { print(lib.double(21)) }\n",
+                "module alias 'lib' is already used",
+            ),
+            // Alias vs the entry point.
+            (
+                "import \"lib.grass\" as main\nfn main() { print(main.double(21)) }\n",
+                "collides with a function named 'main'",
+            ),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let input = write_source(&dir, &format!("main{i}.grass"), src);
+            let diags =
+                compile_file(&input, &dir.join(format!("p{i}")), false).expect_err("must fail");
+            assert!(
+                diags[0].message.contains(want),
+                "case {i}: {} (want {want:?})",
+                diags[0].message
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_alias_is_not_a_value() {
+        let dir = test_dir("v324-notvalue");
+        write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
+        let head = "import \"lib.grass\" as lib\n";
+        let cases: &[(&str, &str)] = &[
+            // The alias alone.
+            ("fn main() { print(lib) }\n", "is not a value"),
+            // A member without the call.
+            ("fn main() { print(lib.double) }\n", "is not a value"),
+            // The alias called as a function.
+            (
+                "fn main() { print(lib(21)) }\n",
+                "is a module alias, not a function",
+            ),
+            // Assignment to the alias.
+            (
+                "fn main() {\n    lib = 1\n    print(lib.double(21))\n}\n",
+                "cannot assign to module alias 'lib'",
+            ),
+            // A qualified call as a statement.
+            (
+                "fn main() {\n    lib.double(21)\n    print(1)\n}\n",
+                "cannot start a statement",
+            ),
+            // Nested qualification.
+            ("fn main() { print(lib.double.x(21)) }\n", "only one '.'"),
+            // A builtin is not a module member.
+            (
+                "fn main() { print(lib.len(\"x\")) }\n",
+                "builtins are called directly",
+            ),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let input = write_source(&dir, &format!("main{i}.grass"), &format!("{head}{src}"));
+            let diags =
+                compile_file(&input, &dir.join(format!("p{i}")), false).expect_err("must fail");
+            assert!(
+                diags[0].message.contains(want),
+                "case {i}: {} (want {want:?})",
+                diags[0].message
+            );
+        }
+        // `as` stays an ordinary identifier outside the
+        // import line (contextual, not a keyword).
+        let (stdout, code) = compile_and_run(
+            "v324-as-ident",
+            "fn as(x) => x + 1\nfn main() {\n    y := as(41)\n    print(y)\n}\n",
+        );
+        assert_eq!((stdout.as_str(), code), ("42\n", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_cycle_and_bounds_preserved() {
+        // Aliased edges cycle and count depth exactly like
+        // flat ones.
+        let dir = test_dir("v324-cycle");
+        write_source(
+            &dir,
+            "a.grass",
+            "import \"b.grass\" as b\nfn a() => b.b()\n",
+        );
+        write_source(
+            &dir,
+            "b.grass",
+            "import \"a.grass\" as a\nfn b() => a.a()\n",
+        );
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"a.grass\" as a\nfn main() { print(a.a()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p1"), false).expect_err("cycle");
+        assert!(
+            diags[0].message.contains("import cycle"),
+            "{}",
+            diags[0].message
+        );
+        for i in 0..40 {
+            let src = if i == 39 {
+                "fn leaf() => 1\n".to_string()
+            } else {
+                format!(
+                    "import \"m{}.grass\" as m\nfn f{}() => m.f{}()\n",
+                    i + 1,
+                    i,
+                    i + 1
+                )
+            };
+            write_source(&dir, &format!("m{i}.grass"), &src);
+        }
+        let input = write_source(
+            &dir,
+            "main2.grass",
+            "import \"m0.grass\" as m\nfn main() { print(m.f0()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("p2"), false).expect_err("depth");
+        assert!(diags[0].message.contains("depth"), "{}", diags[0].message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v324_namespace_diagnose_and_wasm_gate() {
+        // diagnose (the LSP path) resolves aliases over an
+        // unsaved buffer, and the wasm subset gate treats
+        // a qualified call like a call: the supported
+        // subset compiles, an unsupported construct inside
+        // a namespaced module is rejected by name.
+        let dir = test_dir("v324-diag-wasm");
+        write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
+        let input = write_source(&dir, "main.grass", "fn main() { print(nope) }\n");
+        let clean = "import \"lib.grass\" as lib\nfn main() { print(lib.double(21)) }\n";
+        let diags = diagnose_source(&input, clean.to_string());
+        assert!(diags.is_empty(), "clean aliased buffer: {diags:?}");
+        let broken = "import \"lib.grass\" as lib\nfn main() { print(lib.triple(21)) }\n";
+        let diags = diagnose_source(&input, broken.to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(
+            diags[0].message.contains("has no function 'triple'"),
+            "{}",
+            diags[0].message
+        );
+        // Wasm: qualified call in the subset compiles.
+        let input = write_source(&dir, "wasm.grass", clean);
+        let output = dir.join("prog.wasm");
+        compile_file_target(
+            &input,
+            &output,
+            false,
+            rc::Mode::Auto,
+            rc::Policy::default(),
+            Target::Wasm32,
+        )
+        .expect("wasm qualified call");
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(&bytes[..4], b"\0asm", "wasm magic");
+        // Wasm: an array literal inside the namespaced
+        // module is gated by name, in that file.
+        write_source(&dir, "lib.grass", "fn double(x) => [x, x]\n");
+        let diags = compile_file_target(
+            &input,
+            &dir.join("bad.wasm"),
+            false,
+            rc::Mode::Auto,
+            rc::Policy::default(),
+            Target::Wasm32,
+        )
+        .expect_err("wasm subset gate");
+        assert!(
+            diags[0].message.contains("array literals") && diags[0].file.ends_with("lib.grass"),
+            "{diags:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

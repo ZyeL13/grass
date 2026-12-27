@@ -1,0 +1,53 @@
+{
+    "categories": [
+        "Programming Languages",
+        "Snippets"
+    ],
+    "contributes": {
+        "grammars": [
+            {
+                "language": "grass",
+                "path": "./syntaxes/grass.tmLanguage.json",
+                "scopeName": "source.grass"
+            }
+        ],
+        "languages": [
+            {
+                "aliases": [
+                    "Grass",
+                    "grass"
+                ],
+                "configuration": "./language-configuration.json",
+                "extensions": [
+                    ".grass"
+                ],
+                "id": "grass"
+            }
+        ],
+        "snippets": [
+            {
+                "language": "grass",
+                "path": "./snippets/grass.json"
+            }
+        ]
+    },
+    "description": "Syntax highlighting, snippets and language configuration for the Grass programming language (.grass). Declarative only: no extension code runs. LSP-lite (grass lsp) needs a generic LSP client extension; see README.md in this folder.",
+    "displayName": "Grass",
+    "engines": {
+        "vscode": "^1.75.0"
+    },
+    "keywords": [
+        "grass",
+        "grassc",
+        "termux",
+        "automation"
+    ],
+    "license": "MIT",
+    "name": "grass",
+    "publisher": "zyel",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/ZyeL13/grass"
+    },
+    "version": "3.25.0"
+}

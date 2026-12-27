@@ -694,3 +694,28 @@ func TestLSPKeywordTableCoversLexer(t *testing.T) {
 		t.Errorf("lspKeywords %d entries, lexer %d keywords", len(lspKeywords), len(lexerWords))
 	}
 }
+
+// TestLSPModuleAliasSymbol (v3.24): an `import ... as lib`
+// alias is a declared symbol for hover/completion, `as`
+// used as an ordinary variable is not mistaken for one,
+// and the import keyword doc names the namespace form.
+// The keyword count does not move: `as` is contextual.
+func TestLSPModuleAliasSymbol(t *testing.T) {
+	symbols := declaredSymbols("import \"lib.grass\" as lib\n" +
+		"fn main() {\n    print(lib.double(21))\n}\n")
+	sym, ok := symbols["lib"]
+	if !ok || sym.kind != "module alias" || sym.line != 1 ||
+		!strings.Contains(sym.detail, "lib.fn(...)") {
+		t.Fatalf("alias symbol: %+v ok=%v", sym, ok)
+	}
+	symbols = declaredSymbols("fn main() {\n    as := 1\n    print(as)\n}\n")
+	if sym, ok := symbols["as"]; ok && sym.kind == "module alias" {
+		t.Fatalf("variable named as became an alias symbol: %+v", sym)
+	}
+	if !strings.Contains(lspKeywords["import"].detail, "as lib") {
+		t.Fatalf("import detail missing namespace form: %q", lspKeywords["import"].detail)
+	}
+	if _, isKeyword := lspKeywords["as"]; isKeyword {
+		t.Fatal("as must stay contextual, not a keyword")
+	}
+}

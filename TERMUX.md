@@ -313,12 +313,72 @@ v3.18.1 audit LOW (DEPENDENCIES_OUTPUT/
 SUNPRO_DEPENDENCIES hashed, machinery env namespaces
 hashed by prefix; BUILD-REPORT §80). Phone v3.18.2
 NOT VERIFIED (357 tests + 618-program harness; expect
-banner v3.18.2, Rust 303, Go 54, harness 618/618;
+banner v3.18.2, Rust 303, Go 54, harness 618/618).
+v3.19.0 adds the local-first package registry
+(`grass add`/`grass list`, exact name@version pins in
+`grass.lock` v2, `import "name"` via the pin only, no
+network fetch; BUILD-REPORT §81). Phone v3.19.0 NOT
+VERIFIED (363 tests + 618-program harness; expect
+banner v3.19.0, Rust 306, Go 57, harness 618/618).
+v3.20.0 adds the WebAssembly target
+(`grass build --target wasm32`, core subset only:
+int/bool/float/string, functions, if/while, print and
+ten builtins; arrays/maps/JSON/HTTP and other builtins
+are compile errors naming the construct; no cc or new
+dependency to build a .wasm on the phone, running one
+needs a host such as Node — `examples/wasm-host.mjs`;
+BUILD-REPORT §82). Phone v3.20.0 NOT VERIFIED
+(368 tests + 618-program harness; expect banner
+v3.20.0, Rust 309, Go 59, harness 618/618;
 leak enforcement
 should print `rss`; expect a
 heartbeat line every 30s per stage and a total under
 ~10 minutes; Ctrl-C during a stage should stop it and exit
-130, not orphan it). Note every program runs
+130, not orphan it). v3.21.0 adds the REPL (`grass repl`:
+session chunks compiled whole through grassc in a temp dir,
+bare expressions echo via print, :help/:show/:clear/:quit;
+statement chunks replay earlier statements with output
+suppressed but side effects repeated, stated in :help;
+BUILD-REPORT §83). Phone v3.21.0 NOT VERIFIED
+(374 tests + 618-program harness; expect banner
+v3.21.0, Rust 309, Go 65, harness 618/618 `rss`).
+v3.22.0 adds watch mode (`grass watch [--interval
+ms] <file.grass>`: poll-based, no new dependency;
+entry + transitive imports from the `grassc deps`
+closure hashed by content each poll, 300ms debounce,
+compile errors reported while watching continues,
+deleted/restored files handled, a still-running
+program killed by process group before recompiling,
+program stdin /dev/null, Ctrl-C exits 0;
+BUILD-REPORT §84). Phone v3.22.0 NOT VERIFIED
+(380 tests + 618-program harness; expect banner
+v3.22.0, Rust 309, Go 71, harness 618/618 `rss`).
+v3.23.0 adds a declarative VS Code extension
+(`editors/vscode/`: TextMate grammar for all 81
+lexer keywords/builtins, `#` comments, brackets,
+snippets; no extension code or dependencies, not
+Marketplace-published, install via `vsce package`
+or by copying the folder; LSP-lite needs a generic
+LSP client, stated in `editors/vscode/README.md`;
+BUILD-REPORT §85). Nothing changes on the phone
+itself. Phone v3.23.0 NOT VERIFIED
+(382 tests + 618-program harness; expect banner
+v3.23.0, Rust 309, Go 73, harness 618/618 `rss`).
+v3.24.0 adds namespace modules (`import "lib.grass"
+as lib`, `lib.fn(...)`, also for pinned packages;
+flat imports unchanged; BUILD-REPORT §86). Nothing
+changes on the phone itself. Phone v3.24.0 NOT
+VERIFIED (395 tests + 618-program harness; expect
+banner v3.24.0, Rust 320, Go 75, harness 618/618
+`rss`).
+v3.25.0 adds the doc generator (`grass doc`:
+Markdown API docs over the deps closure, read-only;
+BUILD-REPORT §87), closing the post-v3.18 queue.
+Nothing changes on the phone itself. Phone v3.25.0
+NOT VERIFIED (398 tests + 618-program harness;
+expect banner v3.25.0, Rust 320, Go 78, harness
+618/618 `rss`).
+Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the
 host stack limit) stops with `grass: recursion too deep` on

@@ -1,0 +1,188 @@
+{
+    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+    "name": "Grass",
+    "patterns": [
+        {
+            "include": "#comment"
+        },
+        {
+            "include": "#string"
+        },
+        {
+            "include": "#function-definition"
+        },
+        {
+            "include": "#control"
+        },
+        {
+            "include": "#declaration"
+        },
+        {
+            "include": "#boolean"
+        },
+        {
+            "include": "#builtin"
+        },
+        {
+            "include": "#number"
+        },
+        {
+            "include": "#function-call"
+        },
+        {
+            "include": "#operator"
+        },
+        {
+            "include": "#punctuation"
+        }
+    ],
+    "repository": {
+        "boolean": {
+            "match": "\\b(true|false)\\b",
+            "name": "constant.language.boolean.grass"
+        },
+        "builtin": {
+            "patterns": [
+                {
+                    "match": "\\b(print|len|push|has|del|assert|exec|clone)\\b",
+                    "name": "support.function.builtin.grass"
+                },
+                {
+                    "match": "\\b(json_parse|json_stringify|json_kind|json_get|json_at|json_len|json_has|json_as_int|json_as_float|json_as_string|json_as_bool|json_is_null|json_obj|json_arr|json_null|json_from_string|json_from_int|json_from_float|json_from_bool|json_set|json_push|json_del)\\b",
+                    "name": "support.function.builtin.grass"
+                },
+                {
+                    "match": "\\b(http_get|http_post_json|http_get_h|http_post_json_h)\\b",
+                    "name": "support.function.builtin.grass"
+                },
+                {
+                    "match": "\\b(args|env|read_file|write_file|sleep_ms|concat|contains|starts_with|trim|to_int|exit_code|eprint|now_ms|to_string|split|join|list_dir|substring|replace|path_join|file_exists|mkdir|remove_file|append_file|read_stdin|format_ms|is_error|error_message|with_context|expect_ok|to_float|float_to_int|float_to_string)\\b",
+                    "name": "support.function.builtin.grass"
+                }
+            ]
+        },
+        "comment": {
+            "match": "#.*$",
+            "name": "comment.line.number-sign.grass"
+        },
+        "control": {
+            "match": "\\b(fn|if|else|while|for|in|break|continue|return|import)\\b",
+            "name": "keyword.control.grass"
+        },
+        "declaration": {
+            "match": "\\b(let|mut)\\b",
+            "name": "storage.type.grass"
+        },
+        "function-call": {
+            "captures": {
+                "1": {
+                    "name": "entity.name.function.call.grass"
+                }
+            },
+            "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        },
+        "function-definition": {
+            "captures": {
+                "1": {
+                    "name": "keyword.control.grass"
+                },
+                "2": {
+                    "name": "entity.name.function.grass"
+                }
+            },
+            "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)"
+        },
+        "number": {
+            "patterns": [
+                {
+                    "match": "\\b[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?\\b",
+                    "name": "constant.numeric.float.grass"
+                },
+                {
+                    "match": "\\b[0-9]+[eE][+-]?[0-9]+\\b",
+                    "name": "constant.numeric.float.grass"
+                },
+                {
+                    "match": "\\b[0-9]+\\b",
+                    "name": "constant.numeric.integer.grass"
+                }
+            ]
+        },
+        "operator": {
+            "patterns": [
+                {
+                    "match": ":=|=>",
+                    "name": "keyword.operator.assignment.grass"
+                },
+                {
+                    "match": "==|!=|<=|>=",
+                    "name": "keyword.operator.comparison.grass"
+                },
+                {
+                    "match": "&&|\\|\\|",
+                    "name": "keyword.operator.logical.grass"
+                },
+                {
+                    "match": "\\+|-|\\*|/|%",
+                    "name": "keyword.operator.arithmetic.grass"
+                },
+                {
+                    "match": "<|>",
+                    "name": "keyword.operator.comparison.grass"
+                },
+                {
+                    "match": "=",
+                    "name": "keyword.operator.assignment.grass"
+                },
+                {
+                    "match": ":",
+                    "name": "keyword.operator.grass"
+                }
+            ]
+        },
+        "punctuation": {
+            "patterns": [
+                {
+                    "match": "[{}]",
+                    "name": "punctuation.section.block.grass"
+                },
+                {
+                    "match": "[\\[\\]]",
+                    "name": "punctuation.section.array.grass"
+                },
+                {
+                    "match": "[()]",
+                    "name": "punctuation.section.parameters.grass"
+                },
+                {
+                    "match": ",",
+                    "name": "punctuation.separator.comma.grass"
+                },
+                {
+                    "match": ";",
+                    "name": "punctuation.terminator.statement.grass"
+                },
+                {
+                    "match": "\\.",
+                    "name": "punctuation.accessor.grass"
+                }
+            ]
+        },
+        "string": {
+            "begin": "\"",
+            "end": "\"|$",
+            "name": "string.quoted.double.grass",
+            "patterns": [
+                {
+                    "match": "\\\\[\"\\\\nt]",
+                    "name": "constant.character.escape.grass"
+                },
+                {
+                    "match": "\\\\.",
+                    "name": "invalid.illegal.escape.grass"
+                }
+            ]
+        }
+    },
+    "scopeName": "source.grass"
+}

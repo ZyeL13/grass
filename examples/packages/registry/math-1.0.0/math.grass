@@ -1,0 +1,4 @@
+# math package, pinned by name@version (v3.19).
+# Imported as: import "math"
+fn double(x) => x * 2
+fn triple(x) => x * 3

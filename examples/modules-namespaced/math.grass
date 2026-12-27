@@ -1,0 +1,5 @@
+# Another module with a greet of its own: namespaced
+# modules do not pollute the flat namespace, so this
+# greet, text.greet and the entry file's greet coexist.
+fn greet(n) => n + 1
+fn double(x) => x * 2

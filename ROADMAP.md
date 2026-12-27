@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.18.2), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.25.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -736,8 +736,180 @@ Domain hash naik ke `grass-test-cache-v4`. 357 tes
 belum terverifikasi (expect banner v3.18.2,
 Rust 303, Go 54, harness 618/618 rss). Detail: §80.
 
-**Yang belum:** verifikasi HP v3.18.2; optimasi elisi retain/release (belum perlu);
-hapus elemen array JSON (belum diputuskan).
+**v3.19.0 — package registry local-first:** registry
+itu direktori lokal berisi index `registry.json` +
+file `.grass` yang dinamainya. `grass list` baca
+index (default `./registry` / `$GRASS_REGISTRY`),
+`grass add name@version [entry]` resolve exact
+name@version lokal, verifikasi sha256 file vs index,
+lalu pin name/version/path (relatif ke direktori
+lock)/sha256 di `grass.lock` v2; `grass lock`
+preserve pin, `grass verify` cek pin. Source
+`import "math"` / `import "math@1.0.0"` di-resolve
+grassc cuma lewat pin `grass.lock` terdekat di atas
+file pengimpor, hash diverifikasi sebelum merge —
+file package berubah = error compile, bukan substitusi
+diam-diam. Versi exact x.y.z, nggak ada range/latest,
+satu versi terpin per nama. Nggak ada jalur network:
+registry URL ditolak, `--fetch` di-parse cuma buat
+ditolak jelas. Contoh `examples/packages/`. 363 tes
+(306 Rust + 57 Go), harness 618/618. HP v3.19.0 belum
+terverifikasi (expect banner v3.19.0, Rust 306, Go 57,
+harness 618/618 rss). Detail: §81.
+
+**v3.20.0 — target WebAssembly (subset inti):**
+`grass build --target wasm32` menghasilkan `.wasm` buat subset
+inti: nilai int/bool/float/string, fungsi (rekursi + polimorfik
+scalar/string), if/while/break/continue/return, print, dan
+builtin len(string)/concat/contains/starts_with/to_string/
+to_float/float_to_int/eprint/assert/exit_code. Array, map,
+JSON, HTTP, for, indexing, dan builtin lain ditolak compile
+dengan nama konstruknya + line/column, bukan didiamkan.
+Cranelift itu compile wasm ke native, bukan emit modul, jadi
+backend-nya encoder kecil tulis-sendiri (`compiler/src/wasm.rs`)
+di atas HIR yang sama, tanpa dependency baru dan tanpa cc.
+Modul export `memory` + `main`, import dari `env` cuma yang
+dipakai program (print_*/eprint_string/assert_fail/exit_code/
+fmod); nggak ada WASI. Contoh host Node:
+`examples/wasm-host.mjs` + `examples/wasm.grass`. String
+length-prefixed di linear memory, concat/to_string dari bump
+allocator yang nggak pernah free (batasnya umur instance).
+Beda dari native, dinyatakan: concat >16 MiB trap, rekursi
+kelewat dalam trap stack host, `i64::MIN / -1` trap. Host
+butuh WebAssembly 2.0 (trunc_sat + memory.copy). 368 tes
+(309 Rust + 59 Go), harness 618/618. HP v3.20.0 belum
+terverifikasi (expect banner v3.20.0, Rust 309, Go 59,
+harness 618/618 rss). Detail: §82.
+
+**v3.21.0 — REPL:** `grass repl` sesi interaktif di CLI Go
+(`cmd/grass/repl.go`), tanpa parser/interpreter baru di Go dan
+tanpa dependency baru. Sesi itu chunk sumber: import + definisi
+fn di top level, statement di dalam `fn main()` hasil generate;
+tiap chunk di-compile utuh lewat pipeline grassc yang sama di
+temp dir. Bare expression di-echo via `print(...)`, input
+multi-line lanjut selama kurung belum seimbang, command
+`:help`/`:show`/`:clear`/`:quit`/`:exit`. Chunk statement juga
+dijalankan; chunk fn/import cuma compile, jadi definisi fungsi
+nggak menjalankan ulang statement lama. Batas jujurnya
+dinyatakan di :help + README: menjalankan statement me-REPLAY
+semua statement sebelumnya — output lama disuppress pakai
+marker acak, tapi side effect (write/append file, HTTP, exec,
+sleep) berulang tiap chunk statement berikutnya. Chunk yang
+gagal compile / exit nonzero nggak masuk sesi; redefinisi fn
+menggantikan yang lama; `return`/`exit_code` langsung di
+statement ditolak karena mengakhiri semua replay berikutnya;
+import file relatif ke cwd, import package terpin ditolak
+(sesi compile di temp dir, jauh dari grass.lock); stdin piped
+jalan tanpa prompt. Bounds: 64 KiB/line+chunk, 256 KiB +
+4096 chunk/sesi, 1 MiB output/chunk, timeout compile/run 60s.
+374 tes (309 Rust + 65 Go), harness 618/618. HP v3.21.0 belum
+terverifikasi (expect banner v3.21.0, Rust 309, Go 65,
+harness 618/618 rss). Detail: §83.
+
+**v3.22.0 — watch mode:** `grass watch [--interval ms]
+<file.grass>` di CLI Go (`cmd/grass/watch.go`), poll-based tanpa
+dependency baru (jalan sama di Linux + Termux, tanpa daemon).
+Set yang diawasi = entry + import transitif dari closure
+`grassc deps` (list yang sama kayak `grass lock`, cap loader 64
+file) + `grass.policy`/`grass.lock` di samping entry. Deteksi
+perubahan pakai hash konten sha256 tiap poll (default 500ms,
+bound 50..60000ms), bukan mtime: touch nggak rerun, edit
+same-size/same-mtime rerun. Perubahan harus stabil 300ms
+(debounce) sebelum rerun; revert di dalam window membatalkan.
+Compile error dilaporkan dan watch lanjut polling; file
+dihapus = error, direstore = rerun (set terakhir dipertahankan
+selama deps gagal, deps di-retry maks 1x/detik cuma selama
+program rusak, jadi import yang hilang lalu dibuat tetap
+ketahuan). Program yang masih jalan dibunuh sebelum recompile:
+SIGTERM ke process group (termasuk anak exec(), Linux/Termux),
+grace 2 detik, lalu SIGKILL group, wait terakhir bounded —
+yang jalan selalu hasil compile sukses terakhir dari source
+sekarang; edit rusak = nggak ada yang jalan + error tampil,
+bukan program basi. stdin program /dev/null (terminal milik
+watch, read_stdin EOF), stdout/stderr passthrough, status
+watch ke stderr, args() kosong kayak `grass run`. Ctrl-C exit
+0, SIGTERM cleanup sama exit 143. Env (CC/GRASS_GRASSC) nggak
+diawasi; grass.lock di parent dir nggak diawasi (file terpin
+diawasi via closure). 380 tes (309 Rust + 71 Go), harness
+618/618. HP v3.22.0 belum terverifikasi (expect banner
+v3.22.0, Rust 309, Go 71, harness 618/618 rss). Detail: §84.
+
+**v3.23.0 — VS Code grammar/extension:** extension
+deklaratif di `editors/vscode/` (package.json kontribusi
+bahasa `.grass`, grammar TextMate
+`syntaxes/grass.tmLanguage.json`, language-configuration
+komentar `#`/bracket/auto-closing/indentasi, snippets).
+Tanpa `main`, tanpa TypeScript, tanpa dependency — nggak
+ada kode extension yang jalan. Keyword/builtin di grammar
+= 81 keyword lexer persis, digate dua arah sama kayak
+vim/nano, plus gate manifest (path kontribusi ada, versi
+sinkron sama CLI, deklaratif-only) dan snippet unik.
+String cuma empat escape lexer (`\"` `\\` `\n` `\t`) yang
+valid, escape lain ditandai illegal; angka int/float,
+definisi + panggilan fn, operator, punctuation
+block/array/parameter. Batas jujur: BELUM publish ke
+Marketplace (install via `vsce package` jadi .vsix atau
+copy folder ke `~/.vscode/extensions/zyel.grass-3.23.0`);
+LSP-lite nggak ke-wire dari extension ini (VS Code butuh
+client code buat itu, sengaja nggak dikirim — rute yang
+dinyatakan: generic LSP client diarahkan ke `grass lsp`);
+grammar TextMate itu pewarnaan pola, bukan parsing, dan
+nggak ada integrasi VS Code yang diklaim teruji di luar
+gate JSON/keyword/path. 382 tes (309 Rust + 73 Go),
+harness 618/618. HP v3.23.0 belum terverifikasi (expect
+banner v3.23.0, Rust 309, Go 73, harness 618/618 rss).
+Detail: §85.
+
+**v3.24.0 — namespace modules:** `import "lib.grass" as
+lib` + `lib.fn(...)`, juga buat pinned package
+(`import "math" as m`). Fungsi module namespaced nggak
+masuk flat namespace (nama sama di dua module + entry
+coexist), panggilan internal resolve ke fungsi sendiri
++ import-nya sendiri per bentuknya (flat dep / alias
+sendiri), flat-import dep nggak ke-re-export lewat
+alias. Flat import semantiknya persis sama: entry +
+yang kejangkau flat-only = satu namespace, duplikat
+error, transitive flat tetap bisa dipanggil
+unqualified dari dalam closure itu. Satu file yang
+kejangkau flat/alias/dua-duanya = satu instance
+(mangling `grass.mod.<n>.<name>`, mustahil tabrakan
+sama identifier user karena nggak ada `.`). Alias
+bukan value; unknown alias/member + tabrakan alias
+sama fn/variabel lokal = diagnostik bersih yang
+nyebut fix-nya. `as` kontekstual, bukan keyword:
+jumlah keyword tetap 81, editor/LSP list nggak gerak
+(alias masuk simbol LSP + snippet importas + grammar
+dot). Loading/bounds/cycle/pin/deps/lock/watch/wasm
+gate perlakuin alias persis kayak flat; REPL nerima
+import alias. 395 tes (320 Rust + 75 Go), harness
+618/618. HP v3.24.0 belum terverifikasi (expect
+banner v3.24.0, Rust 320, Go 75, harness 618/618 rss).
+Detail: §86.
+
+**v3.25.0 — doc generator:** `grass doc <file>
+[-o out.md]` render Markdown API docs buat entry +
+transitive imports (file list dari `grassc deps`,
+jadi set yang didokumentasikan = set yang bakal
+ke-compile; error sintaks/import = diagnostik biasa
+sebelum ada yang ditulis). Read-only: nggak compile
+ke binary, nggak jalanin apa-apa. Ekstraksi leksikal
+dinyatakan apa adanya: import flat + `as alias`,
+signature fn apa adanya (untyped), `main` ditandai
+entry point, blok komentar `#` nempel di atas fn =
+dokumentasinya (Grass nggak punya sintaks doc-comment,
+itu konvensinya), teks komentar di-escape biar render
+sebagai teks. `-o` nulis atomik, symlink leaf ditolak,
+mode file lama dipertahankan. 398 tes (320 Rust +
+78 Go), harness 618/618. HP v3.25.0 belum
+terverifikasi (expect banner v3.25.0, Rust 320,
+Go 78, harness 618/618 rss). Detail: §87. Antrean
+pasca-v3.18 (registry, wasm, REPL, watch, VSCode,
+namespace modules, doc) selesai.
+
+**Yang belum:** verifikasi HP v3.25.0;
+optimasi elisi retain/release (belum perlu);
+hapus elemen array JSON (belum diputuskan); array/map/JSON di
+target wasm (subset inti dulu, dinyatakan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

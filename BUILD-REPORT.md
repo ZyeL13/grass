@@ -5194,3 +5194,592 @@ CACHED, as the audit reported. Counts: 357 tests
 RSS, leak-allowed 0. Phone v3.18.2 NOT VERIFIED:
 expect banner v3.18.2, Rust 303, Go 54, harness
 618/618 rss.
+
+## 81. v3.19.0 — package registry, local-first and lock-pinned
+
+Item 1 of the post-v3.18 queue. The §70 decision
+(no registry, no network fetch, no semver
+resolution) is narrowed, not reversed: what lands
+is a registry that cannot fetch.
+
+Design, bounded:
+
+- A registry is a local directory holding a
+  `registry.json` index plus the `.grass` files it
+  names: `{"version":1,"packages":[{"name",
+  "version","path","sha256"}]}`. The index is read
+  strictly (one JSON value, no unknown fields,
+  ≤1 MiB, ≤1024 packages, no duplicate
+  name@version, paths relative, `.grass`, and
+  inside the registry — the canonical file must
+  stay inside the canonical registry directory, so
+  a symlinked entry cannot point a pin outside).
+- `grass list [--registry <dir|index.json>]` lists
+  the index sorted (default `./registry`, else
+  `$GRASS_REGISTRY`). `grass add [--registry <dir>]
+  name@version [entry.grass]` resolves that exact
+  name@version, verifies the file's sha256 against
+  the index before pinning anything, and pins
+  name, version, path (relative to the lock
+  directory) and sha256+bytes in `grass.lock`
+  lockfile version 2 — beside the entry when one
+  is named, else in the current directory. An
+  existing lock keeps its entry, file pins and
+  other packages; re-adding a name replaces its
+  one pinned version. `grass lock` refreshes file
+  pins and preserves package pins (a malformed
+  existing lock is refused, not overwritten, so
+  pins are never silently dropped); `grass verify`
+  checks package pins even before anything imports
+  them. Lockfile v1 (files only) still parses;
+  packages require v2.
+- Source imports by name: `import "math"` or
+  `import "math@1.0.0"`. `grassc` resolves only
+  through the nearest `grass.lock` at or above the
+  importing file's directory — the first lock found
+  decides (malformed lock, missing pin, or version
+  mismatch errors there; no upward search into a
+  parent project) — and verifies sha256+bytes
+  against the pin before merging, diamond imports
+  through a different pin included. A changed
+  package file is a compile error naming the pin,
+  never a silent substitution. The pinned file is
+  in the `grassc deps` closure, so the lockfile
+  file pins and the test-cache hash cover it.
+  Transitive imports inside a package keep CP3
+  rules (relative `.grass` paths, or bare names
+  resolved the same way from the package's
+  directory).
+- Versions are exact `x.y.z` (optional `-pre` /
+  `+build`): no ranges, no `latest`, nothing to
+  drift between review and run. Package names are
+  lowercase `[a-z][a-z0-9_-]*`, the same shape on
+  both sides, so a name that can be added can
+  always be imported.
+- No network, by construction: a URL registry is
+  rejected by name, and `--fetch` is parsed only
+  to be rejected clearly (exit 2), so no
+  invocation can fetch by accident or by flag.
+  The compiler never reads a registry index at
+  compile time; `grass add` is the one place a
+  registry is consulted. Rejected scope, stated:
+  network fetch/registries, semver ranges,
+  transitive registry dependencies declared by a
+  package (a package's own bare imports resolve
+  through the project's lock like any other),
+  multi-file packages (one `.grass` file per
+  package; it may import sibling files by relative
+  path, which the deps closure then pins),
+  publishing/signing.
+- Implementation notes: Go owns the registry and
+  lock writing (`cmd/grass/registry.go`); Rust owns
+  pin resolution at compile time, with a bounded
+  strict JSON reader for `grass.lock` (duplicate
+  keys and trailing data rejected, mirroring the
+  Go side) and a hand-rolled SHA-256 pinned by
+  FIPS 180-4 known-answer tests — no new
+  dependency on either side. Example:
+  `examples/packages/` (registry + app + pinned
+  lock, verified and run). One bug was caught by
+  that example before the tests were written: a
+  relative `--registry` path produced a pin path
+  relative to the wrong directory; the registry
+  path is absolutised before canonicalising, and a
+  regression test adds through a relative registry.
+
+Tests: +3 Rust (SHA-256 known answers; package
+import resolves through the pin, deps lists it,
+compiles and runs; unpinned / malformed lock /
+version mismatch / tampered bytes all reject) and
++3 Go (list/add/import-by-name/lock-preserves/
+verify/tamper end to end; `--fetch`, URL registry,
+range/latest, missing package, escaping index
+path, index hash mismatch and duplicate index
+entries all reject and pin nothing; add without an
+entry pins `./grass.lock`, subdirectory program
+resolves through the ancestor lock, re-add
+replaces the one pinned version, old-version
+import fails). Counts: 363 tests (306 Rust + 57
+Go), harness 618/618 VA + forced RSS, leak-allowed
+0. Phone v3.19.0 NOT VERIFIED: expect banner
+v3.19.0, Rust 306, Go 57, harness 618/618 rss.
+
+## 82. v3.20.0 — WebAssembly target, core subset
+
+Item 2 of the post-v3.18 queue. `grass build --target
+wasm32 <file.grass>` produces a `.wasm` module (default
+name: stem + `.wasm`; `-o` overrides; `--target native`
+is the existing default; `run`/`check` reject
+`--target` by name instead of silently running native).
+Cranelift compiles WebAssembly to native code; it does
+not emit modules, and adding a wasm-encoder dependency
+for this would cost the phone a new crate for a bounded
+job, so the backend is a hand-rolled encoder
+(`compiler/src/wasm.rs`, no new dependency) over the
+same typed HIR the native pipeline consumes. Load,
+imports (local + pinned packages) and typechecking are
+shared, so type errors are identical on both targets;
+the subset gate runs after typechecking.
+
+Subset, stated and enforced whole-program (unused
+functions included, every function is emitted):
+int/bool/float/string values, each riding in one i64
+word exactly like the native scalar representation
+(floats as bits, strings as a linear-memory pointer),
+which is what lets a polymorphic `fn id(x) => x` work
+at int, string and bool with one wasm function;
+declarations, assignment, if/else, while,
+break/continue, return, print of int/bool/float/
+string; arithmetic and comparisons int and float,
+short-circuit &&/||, string ==/!=, if-as-value, calls
+and recursion; builtins len (string only), concat,
+contains, starts_with, to_string, to_float,
+float_to_int (saturating, i64.trunc_sat_f64_s),
+eprint, assert, exit_code. Everything else — arrays,
+maps, JSON, HTTP, for, indexing/index-assignment,
+push/has/del/clone, len of an array, print of a
+container or unpinned value, and every other builtin
+by name (env, substring, float_to_string, exec, ...) —
+is a compile error. The gate walks the AST first so
+the diagnostic carries the construct's file/line/
+column (imports included); the HIR walk repeats the
+checks as a backstop for shapes the AST cannot judge
+(len of an array variable, print of an unpinned type),
+where the message is the same but unpositioned.
+
+Host contract: exports `memory` and `main` only;
+imports from `env` only what the program uses —
+print_int(i64), print_bool(i32), print_float(f64),
+print_string(ptr, len), eprint_string(ptr, len),
+assert_fail(msg, loc), exit_code(i64) pre-clamped to
+0..=255 with the host required not to return, and
+fmod(f64, f64) only when float % is used (wasm has no
+fmod instruction). Print imports add the newline;
+float formatting is the host's job. No WASI: no files,
+env, args, clock, network. `examples/wasm-host.mjs`
+is a Node host for the whole contract, reproducing
+the native shortest-round-trip float format;
+`examples/wasm.grass` is the proof program (fib,
+concat, float, bool). Strings are length-prefixed
+(i32 byte length + UTF-8 bytes) in a data segment
+from offset 1024, literals deduplicated;
+concat/to_string results come from a bump allocator
+over the exported memory, grown on demand, never
+freed (instance lifetime bounds them, the interning
+trade-off). Helpers (alloc, str_eq, contains,
+starts_with, concat, to_string, emit/eprint, assert,
+exit) are hand-encoded and included only when used,
+like the imports. Differences from native, stated in
+README: concat over the 16 MiB cap traps instead of
+message + exit 1; int div/rem by zero traps as native
+and i64::MIN / -1 traps where ARM64 wraps; recursion
+overflow traps on the host stack instead of the clean
+recursion-too-deep message; the module needs
+WebAssembly 2.0 (trunc_sat, memory.copy). A rejected
+or unwritable build leaves an existing output
+byte-identical: encoded in memory, temp file + rename
+(rename replaces a symlink itself, never its target).
+Parameter/local counts past engine caps (1000/50000)
+are named diagnostics, not modules every host rejects.
+
+Tests: +3 Rust (core program executed under Node via
+the shipped host — fib recursion, polymorphic id at
+three types, block-fn returns, while break/continue,
+concat/len/contains/starts_with/string equality/
+to_string incl. i64::MIN, float arithmetic/%/print
+formats incl. inf/nan/-0.0/1e+16, short-circuit
+non-evaluation, eprint return + stderr, assert true,
+wrapping overflow; exit_code clamps and stops the
+program; assert failure reaches the host with message
++ file:line; where node is absent the same test falls
+back to structural checks — magic, section order,
+imports, exports — stated, never a skip; unsupported
+constructs reject by name with the array literal's
+exact line/column, unused functions included;
+imports-only-what-is-used for int/string/float/quiet
+programs) and +2 Go (build --target wasm32 default
+stem.wasm + explicit -o with --target= spelling, wasm
+magic, no temp litter; unknown/duplicate target and
+run/check --target are usage errors, array program
+rejects naming the construct at its line and leaves a
+pre-existing output byte-identical). Counts: 368 tests
+(309 Rust + 59 Go), harness 618/618 VA + forced RSS,
+leak-allowed 0. Phone v3.20.0 NOT VERIFIED: expect
+banner v3.20.0, Rust 309, Go 59, harness 618/618 rss.
+
+## 83. v3.21.0 — REPL, session chunks over the existing pipeline
+
+First item of the post-v3.20 queue (watch, VSCode grammar,
+namespace modules, doc generator remain, in that order).
+`grass repl` lives entirely in the Go CLI
+(`cmd/grass/repl.go`): no new dependency, no parser or
+interpreter in Go, no grassc change beyond the version bump.
+The session is source chunks — imports and fn definitions at
+top level, statements inside a generated `fn main()` — and
+every chunk recompiles the whole session through the same
+grassc pipeline `grass run` uses, in one temp dir removed on
+exit. A statement chunk also runs the compiled program in the
+user's cwd with empty stdin (stdin belongs to the REPL;
+`read_stdin` sees EOF, `args()` is empty); an import/fn chunk
+is compile-only, so defining a function never re-runs earlier
+statements. Bare expressions echo via a generated
+`print(...)` wrapper; classification (top level vs main,
+statement vs expression) is a bounded lexical scan in the LSP
+shell's shape, and grassc decides validity of everything
+submitted. Multi-line input continues while braces/parens/
+brackets are unbalanced outside strings/comments (`} else {`
+stays on one line). Commands: `:help`, `:show` (the generated
+program), `:clear`, `:quit`/`:exit`. Banner and prompts go to
+stderr and only on a TTY; piped stdin is a script with program
+output only on stdout and exit 1 if any chunk failed.
+
+The design cost, stated in :help, README, and the banner:
+running a statement REPLAYS every earlier statement. Their
+stdout/stderr is suppressed by a random marker printed
+between the committed statements and the new chunk (only
+post-marker output is shown; the marker writer is streaming
+and bounded, so replay output cannot exhaust memory), but
+side effects repeat — write_file/append_file, HTTP, exec,
+and sleep in an earlier chunk happen again on every later
+statement chunk. Avoiding replay needs an interpreter or a
+persistent process with serializable state; neither exists,
+and hiding the repetition would be worse than stating it.
+Measured, not theorized: an append_file chunk followed by
+four statement chunks (one assert-failing) appended five
+lines. A chunk commits to the session only after compiling
+and (for statements) exiting 0, so a failed chunk never
+poisons the session; side effects a failing chunk already
+made are not undone, also stated. Redefining a session fn
+replaces it (a redefinition that breaks an earlier statement
+is rejected and the old definition stays); redeclaring a
+variable is the compiler's error, assign with `=`. Direct
+`return`/`exit_code` in a statement chunk is refused by name
+— it would end every later replay; reaching exit_code
+through a function is caught as a replay that ends before
+the marker, reported with the replay's stderr tail and a
+:clear hint, chunk not added. File imports absolutize
+against the cwd and dedupe; pinned-package imports are
+refused by name (the session compiles in a temp dir, away
+from grass.lock). Diagnostics map back to chunk-relative
+lines with the typed source line and caret; errors in
+earlier session input name the generated line (:show prints
+the session), and runtime messages name `session.grass`,
+not the temp path.
+
+Bounds: 64 KiB per line (discarded whole through its
+newline, never truncated into a different program) and per
+chunk (the rest of an over-cap chunk is discarded until its
+bracket balance closes, not reinterpreted as new input),
+256 KiB and 4096 chunks per session, 1 MiB of shown output
+per stream per chunk, 60s compile and 60s run timeouts.
+Ctrl-C during a chunk cancels that chunk (signal handler
+exists only for the phase); at the prompt it exits. Known
+limits beyond replay: a bare if-expression is treated as an
+if statement and not echoed; eprint/assert echo their return
+value like any bare expression; a chunk holding several fn
+definitions is append-only (redefinition by name needs the
+single-fn shape); `grass.policy` is not consulted (inert
+since v2.0.0).
+
+Tests: +6 Go (piped session echo/state/:show/:quit with no
+prompt and no replayed output, usage rejection; failed
+chunks — compile error with chunk-relative diagnostic,
+redeclaration, refused return/exit_code — never poison the
+session and exit 1; multi-line fn/if blocks, :help stating
+the replay cost, unknown command, :clear forgetting,
+:exit; classification/balance/marker-writer units incl.
+strings/comments never triggering keywords or brackets and
+marker straddling writes; line/chunk/session bounds,
+incomplete EOF, timeout not committing; relative file
+import, re-import no-op, fn redefinition replacing,
+pinned-package import refused). Counts: 374 tests
+(309 Rust + 65 Go), harness 618/618 VA + forced RSS,
+leak-allowed 0. Phone v3.21.0 NOT VERIFIED: expect
+banner v3.21.0, Rust 309, Go 65, harness 618/618 rss.
+
+## 84. v3.22.0 — watch mode, poll + hash over the deps closure
+
+Second item of the post-v3.20 queue (VSCode grammar, namespace
+modules, doc generator remain, in that order). `grass watch
+[--interval <ms>] <file.grass>` lives entirely in the Go CLI
+(`cmd/grass/watch.go` plus the process-group helpers in
+`watch_proc_linux.go` / `watch_proc_other.go`): no new
+dependency, no grassc change beyond the version bump, no
+filesystem-notification API — polling is the same code path on
+Linux and Termux and needs no daemon. The watched set is the
+entry plus its transitive imports from `grassc deps` (the
+closure `grass lock` pins; loader cap 64 files) plus
+`grass.policy` and `grass.lock` beside the entry, absent or
+not. Every poll (default 500ms, `--interval` bounded
+50..60000ms) sha256-hashes the set's contents: touch does not
+rerun, a same-size same-mtime edit does. A change must stay
+stable for a 300ms debounce before it reruns, so multi-step
+editor writes produce one rerun; reverting inside the window
+cancels. The loop is a state machine over an injected source,
+processes, tick-carried time, and signals, so debounce/error/
+delete-restore behaviour is unit-tested with a fake clock and
+no sleeping.
+
+Each attempt recompiles through the same grassc pipeline as
+`grass run`, into a temp dir removed on exit; the attempt's
+pre-compile snapshot is the new baseline, so an edit during
+the compile reruns at the next poll instead of being absorbed.
+Compile errors print diagnostics and watch keeps polling.
+Deleting the entry or an import is a compile error and
+restoring it reruns: while deps cannot list the closure, the
+last known set is retained (bounded, reset past 256 paths)
+and deps is retried at most once a second — the only grassc
+spawn between attempts, and only while the program is broken
+— so creating a missing import, or fixing a newly added one
+that was never in the closure, is noticed without touching
+the entry. `depsFilesDiag` is the diagnostics-returning form
+of the existing deps call; `runGrasscContext` adds group-kill
+cancellation for watch only, plain run/build/check keep their
+exact previous process shape.
+
+A still-running program is killed on change, before
+recompiling: SIGTERM to its process group (exec() children
+included on Linux/Android; the non-Linux fallback signals
+only the program, stated in code), 2s grace, SIGKILL to the
+group, bounded 5s final wait, after which an unkillable
+program is abandoned to be reaped whenever it dies rather
+than hanging watch. What runs therefore always matches the
+last successful compile of the current source; a broken edit
+leaves nothing running with the error shown. The program's
+stdin is /dev/null (terminal belongs to watch; read_stdin
+sees EOF), stdout/stderr pass through undecorated, watch
+status goes to stderr (`--quiet` suppresses status, never
+diagnostics), args() is empty matching `grass run`, and
+`--interactive`/`--strict` are accepted inert with the usual
+one-line note. Ctrl-C stops the program and exits 0,
+including cancelling an in-flight deps/compile; SIGTERM
+cleans up the same way and exits 143. Stated limits:
+environment changes (CC, GRASS_GRASSC) are not watched; a
+grass.lock in a parent directory is not itself watched
+(pinned files are, via the closure); polling hashes the
+whole set each interval (32 MiB per-file hash cap, the
+loader's own source cap); continuous edits starve the
+debounce until the source is stable for 300ms.
+
+Tests: +6 Go (parse bounds/forms/usage; snapshot hash vs
+touch/same-size edit/delete/restore/lock creation; fake-clock
+loop debounce extension, revert cancel, old program stopped,
+compile error continues, child exit does not rerun, Ctrl-C
+exit 0; missing-at-start, create/delete/restore, SIGTERM
+143; end-to-end real grassc import edit, compile error while
+alive, fix, delete, restore, Ctrl-C 0, stdout clean;
+process-group kill reaching a grandchild plus a sleeping
+Grass program replaced on edit and stopped on Ctrl-C).
+Counts: 380 tests (309 Rust + 71 Go), harness 618/618 VA +
+forced RSS, leak-allowed 0. Phone v3.22.0 NOT VERIFIED:
+expect banner v3.22.0, Rust 309, Go 71, harness 618/618 rss.
+
+## 85. v3.23.0 — VS Code grammar/extension, declarative only
+
+Third item of the post-v3.20 queue (namespace modules and
+the doc generator remain, in that order). `editors/vscode/`
+is a VS Code extension made only of contributions:
+`package.json` registers the `grass` language for
+`.grass` files, a TextMate grammar
+(`syntaxes/grass.tmLanguage.json`, scope `source.grass`),
+a language configuration (`#` line comments — Grass has
+no block comments, and the gate refuses a declared one —
+the three bracket pairs, auto-closing/surrounding pairs,
+brace indentation rules, word pattern, region folding),
+and snippets (main/fn/fnx/if/ife/while/for/let/mut/print/
+import/map/assert). There is no `main`, no TypeScript, no
+dependency and no activation event: nothing runs when the
+extension is installed, and the manifest gate fails if
+any of those fields appears, so the declarative-only
+property cannot quietly rot. The extension version is
+gated equal to the CLI version constant.
+
+The grammar colours the same categories as the vim/nano
+files — control, declaration, boolean, builtins — with
+keyword groups that must equal the 81 lexer keywords
+exactly, gated both ways by
+`TestVSCodeGrammarCoversLexerKeywords` (the vim/nano
+discipline; a stale keyword fails just like a missing
+one), plus presence checks for the non-keyword scopes:
+`#` comments, double-quoted strings where only the four
+escapes the lexer accepts (`\"`, `\\`, `\n`, `\t`) are
+valid and any other escape is marked illegal, integer and
+float literals in the lexer's shapes (`1`, `1.5`, `1e3`,
+`1.5e-3`; no hex, no underscores, no leading-dot float,
+because the lexer has none), function definitions and
+calls, operators (`:=`, `=>`, comparisons, `&&`/`||`,
+arithmetic, `=`, map `:`; a bare `!` is not coloured
+because the lexer rejects it), and block/array/parameter
+punctuation. `TestVSCodeExtensionManifest` additionally
+checks that all four JSON files parse, every contributed
+path exists, the language/grammar/snippet contributions
+name `grass`/`source.grass`/`.grass`, and snippet
+prefixes are unique with non-empty bodies.
+
+Stated limits: the extension is NOT published to the
+Marketplace — install is local, by packaging a `.vsix`
+with `vsce` or copying the folder to
+`~/.vscode/extensions/zyel.grass-3.23.0` (steps in
+`editors/vscode/README.md`). It does not wire up LSP-lite:
+VS Code needs client code (`vscode-languageclient`) to
+start a server, which this extension deliberately does
+not ship; the stated route is a generic LSP client
+extension pointed at `grass lsp`. A TextMate grammar
+colours by pattern, not by parsing — map literals and
+blocks share `{}` scopes and nothing type-checks. No
+VS Code integration is claimed as tested beyond the
+JSON/keyword/path/version gates in the Go suite; the
+grammar was not run inside a real VS Code instance.
+
+Tests: +2 Go (grammar keyword equality both ways plus
+scope presence; manifest declarative-only/version-sync/
+paths/language-configuration/snippets). Counts: 382
+tests (309 Rust + 73 Go), harness 618/618 VA + forced
+RSS, leak-allowed 0. Phone v3.23.0 NOT VERIFIED: expect
+banner v3.23.0, Rust 309, Go 73, harness 618/618 rss.
+
+## 86. v3.24.0 — Namespace modules
+
+Fourth item of the post-v3.20 queue (the doc generator
+remains). `import "lib.grass" as lib` binds a namespace
+in the importing file only and its functions are called
+as `lib.fn(...)`; the same form works for pinned
+packages (`import "math" as m`, `import "math@1.0.0" as
+m`), resolving through the same `grass.lock` pin with
+the hash verified before use. Flat imports are
+unchanged, and the two forms coexist — including for
+the same file, and under two aliases: one canonical
+file is one instance however it is reached (diamond
+dedupe as before), so `deps`, `lock`, `verify` and the
+watch closure list it once and aliased edges count
+against the same depth/file/byte bounds, cycle-check
+the same way, and re-verify a package pin on a diamond
+exactly like flat edges.
+
+Scope rules, stated once. The flat closure — the entry
+file plus everything reached from it through flat
+imports only — keeps the pre-v3.24 semantics exactly:
+one namespace, duplicate function names are errors
+naming both files, and a file in the closure can call
+any function in the closure unqualified (transitive
+flat imports and the entry file's own functions
+included, as the flat merge always allowed). A file
+reached only through an alias is private: its
+functions enter no flat namespace, so the same
+function name in two namespaced modules and the entry
+file coexists; inside it, an unqualified call resolves
+to its own functions or its direct flat imports', and
+a qualified call to its own aliases — never to the
+entry file or a sibling module. An alias exports only
+the target file's own functions; what the target
+flat-imported is not re-exported (the diagnostic names
+the file it came from). A file reached both flat and
+aliased is one instance, and because it sits in the
+flat closure its own body keeps flat-closure
+resolution — stated, not hidden.
+
+Implementation: the lexer gains a `.` token (the only
+use is the qualified-call separator; there is no member
+access on values, maps keep `m["k"]`) and `as` is
+contextual — an ordinary identifier recognised only
+after an import string — so existing programs using
+`as` as a name keep working, the keyword count stays
+81, and no editor/LSP keyword list moves (the VS Code
+grammar gains a dot-accessor pattern and an `importas`
+snippet; LSP hover/completion offer the alias as a
+declared module symbol; the REPL accepts aliased file
+imports, keyed path+alias so flat and aliased forms of
+one file are distinct session imports). The loader
+loads the file graph once, builds each file's scope,
+and rewrites bodies to resolved names before
+typechecking: module functions mangle to
+`grass.mod.<file-index>.<name>`, a shape no user
+identifier can spell (identifiers contain no `.`), so
+mangling cannot collide with a user function or the
+compiler's own `grass.*` helpers; entry functions keep
+their source names. Diagnostics never show the
+mangling: function definitions carry their display
+name and qualified calls their `lib.fn` label. An
+unqualified call that resolves nowhere in the file's
+scope fails in the loader — defined behind an alias,
+defined in a file this file does not flat-import, or
+defined nowhere, each with the fix named — because
+left alone the typechecker's global signature table
+would bind it across the namespace boundary (caught
+by a probe before shipping; regression-tested). The
+wasm subset gate treats a qualified call exactly like
+a call, on the resolved program and on a raw AST.
+`diagnose` (the LSP path) resolves aliases over an
+unsaved buffer like any other import.
+
+Stated limits: an alias is not a value (`lib` alone,
+`lib.fn` without `()`, `lib = ...`, `lib(...)` and a
+qualified call as a statement are clean diagnostics);
+unknown alias, unknown member (listing what the
+module defines, capped), and alias collisions with a
+local function, a flat-imported function, a variable
+or a parameter — anywhere in the file, since Grass
+variables are function-scoped — name the rename.
+There are no nested modules (`a.b.c(...)` is refused;
+import the inner module under its own alias), no
+re-export, and no visibility control beyond the
+flat/namespaced choice itself. Example:
+`examples/modules-namespaced/`.
+
+Tests: +11 Rust (coexistence/internal calls/flat+alias
+same instance/deps-once; private deps per import form
++ not-re-exported + no-leak-to-entry; package alias
+through the pin + tamper; unknown alias/member/flat
+hint/variable member/qualified arity with no mangling
+leaked; six alias collisions; alias-not-a-value
+shapes + `as` as an identifier; aliased cycle/depth;
+diagnose buffer + wasm gate; lexer dot/contextual
+`as`; parser shapes; wasm raw-AST gate) and +2 Go
+(REPL namespaced import end-to-end + classification;
+LSP alias symbol). Counts: 395 tests (320 Rust + 75
+Go), harness 618/618 VA + forced RSS, leak-allowed 0.
+Phone v3.24.0 NOT VERIFIED: expect banner v3.24.0,
+Rust 320, Go 75, harness 618/618 rss.
+
+## 87. v3.25.0 — Doc generator
+
+Last item of the post-v3.18 queue (registry §81, wasm
+§82, REPL §83, watch §84, VSCode §85, namespace
+modules §86, doc here). `grass doc <file.grass>
+[-o out.md]` renders Markdown API documentation for
+the entry file plus its transitive imports. The file
+list comes from `grassc deps`, the compiler's own
+loader, so the documented set is exactly the set that
+would compile and syntax/import errors surface as
+ordinary diagnostics before anything is written.
+Nothing is compiled to a binary and nothing runs.
+
+Extraction is lexical, stated plainly: imports (flat
+and `as alias`, pinned packages included via the
+closure), function signatures as written (untyped —
+Grass has no annotations to print), `main` marked as
+the entry point, a file header from a leading `#`
+block, and the contiguous `#` comment block directly
+above a function as its documentation. Grass has no
+doc-comment syntax; that block is the convention, and
+a blank line detaches it. Comment text is
+Markdown-escaped so it renders as text, never markup.
+Output order is deps order (entry first, diamond once)
+and source order within a file, so output is
+deterministic. Sources are read through the bounded
+regular-file reader (32 MiB cap, matching the loader).
+`-o` writes through the same atomic writer as
+fmt/lock: symlink leaves refused, non-regular targets
+refused, existing mode preserved, failed writes leave
+the original byte-identical.
+
+Tests: +3 Go (stdout end to end over an aliased
+import — entry first, alias named, doc comments
+attached, markdown in comments escaped, main marked;
+`-o` byte-equal to stdout, mode preserved, symlink
+refused; usage/missing/syntax errors clean with no
+partial doc, detached comment not attached). Counts:
+398 tests (320 Rust + 78 Go), harness 618/618 VA +
+forced RSS, leak-allowed 0. Phone v3.25.0 NOT
+VERIFIED: expect banner v3.25.0, Rust 320, Go 78,
+harness 618/618 rss.

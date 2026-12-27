@@ -1,0 +1,114 @@
+{
+    "Assert": {
+        "body": [
+            "assert(${1:cond}, \"${2:message}\")"
+        ],
+        "description": "assert(cond, message)",
+        "prefix": "assert"
+    },
+    "Expression function": {
+        "body": [
+            "fn ${1:name}(${2:x}) => $0"
+        ],
+        "description": "Expression-body function (=>)",
+        "prefix": "fnx"
+    },
+    "For in": {
+        "body": [
+            "for ${1:x} in ${2:items} {",
+            "\t$0",
+            "}"
+        ],
+        "description": "for x in array loop",
+        "prefix": "for"
+    },
+    "Function": {
+        "body": [
+            "fn ${1:name}(${2:args}) {",
+            "\t$0",
+            "}"
+        ],
+        "description": "Block function",
+        "prefix": "fn"
+    },
+    "If": {
+        "body": [
+            "if ${1:cond} {",
+            "\t$0",
+            "}"
+        ],
+        "description": "if block",
+        "prefix": "if"
+    },
+    "If else": {
+        "body": [
+            "if ${1:cond} {",
+            "\t$2",
+            "} else {",
+            "\t$0",
+            "}"
+        ],
+        "description": "if / else block",
+        "prefix": "ife"
+    },
+    "Import": {
+        "body": [
+            "import \"${1:lib.grass}\""
+        ],
+        "description": "Local module import",
+        "prefix": "import"
+    },
+    "Let": {
+        "body": [
+            "let ${1:name} = $0"
+        ],
+        "description": "Immutable declaration",
+        "prefix": "let"
+    },
+    "Main function": {
+        "body": [
+            "fn main() {",
+            "\t$0",
+            "}"
+        ],
+        "description": "fn main() entry point",
+        "prefix": "main"
+    },
+    "Map literal": {
+        "body": [
+            "${1:m} := {\"${2:key}\": $0}"
+        ],
+        "description": "Map literal (string keys, one value type)",
+        "prefix": "map"
+    },
+    "Mutable declaration": {
+        "body": [
+            "${1:name} := $0"
+        ],
+        "description": "Mutable declaration (:= shorthand)",
+        "prefix": "mut"
+    },
+    "Namespaced import": {
+        "body": [
+            "import \"${1:lib.grass}\" as ${2:lib}"
+        ],
+        "description": "Namespaced module import (call lib.fn(...))",
+        "prefix": "importas"
+    },
+    "Print": {
+        "body": [
+            "print($0)"
+        ],
+        "description": "print(value)",
+        "prefix": "print"
+    },
+    "While": {
+        "body": [
+            "while ${1:cond} {",
+            "\t$0",
+            "}"
+        ],
+        "description": "while loop",
+        "prefix": "while"
+    }
+}
