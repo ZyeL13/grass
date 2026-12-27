@@ -47,7 +47,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.25.0**. Repo:
+Current version: **v3.25.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -658,11 +658,18 @@ fn main() {
   output. Failure is a value, never an exit, and
   `is_error`/`expect_ok` work on it like every other
   error value. Bounds, stated: a 30-second wall deadline
-  for the whole capture, after which the child's process
-  group is killed and reaped (a grandchild that calls
-  `setsid` escapes the group, as with every process-group
-  timeout); stdout and stderr each capped at 4 MiB, past
-  which the group is killed and the result is an error,
+  for the whole capture, after which the child and its
+  descendants (a `/proc` parent scan) are killed and the
+  child reaped. The child stays in the Grass program's
+  process group, so watch/REPL/test group kills reach it
+  (v3.25.1; it used to get its own group and escape them,
+  orphaned), and on Linux/Termux it dies with the program
+  via `PR_SET_PDEATHSIG` even under a targeted kill. A
+  grandchild that calls `setsid`/`setpgid` escapes a group
+  kill, and one that double-forks to init escapes the
+  timeout scan too — stated, as with every process-group
+  timeout. Stdout and stderr each capped at 4 MiB, past
+  which the tree is killed and the result is an error,
   never a truncation; at most 1024 arguments and 1 MiB
   of argv bytes; output must be valid UTF-8 without NUL
   bytes (binary output is an error value). Captured
@@ -985,11 +992,12 @@ a clean diagnostic or a documented behavior, never a silent
 miscompile:
 
 - Watch mode (v3.22) polls and hashes: it reruns on content
-  change to the entry or its imports, not on touch, and a
+  change to the entry or its imports — or on an import
+  symlink being repointed (v3.25.1) — not on touch, and a
   still-running program is killed (process group, bounded
-  grace) before recompiling, so a broken edit leaves nothing
-  running rather than stale code. The program's stdin is
-  /dev/null; see "Watch mode".
+  grace, `exec()` children included) before recompiling, so
+  a broken edit leaves nothing running rather than stale
+  code. The program's stdin is /dev/null; see "Watch mode".
 - The REPL (v3.21) replays the session: each statement chunk
   recompiles and re-runs every earlier statement, output
   suppressed but side effects repeated (file writes, HTTP,
@@ -1171,7 +1179,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.25.0
+ -- 🌱 --  grass 3.25.1
   / | \   growing something reliable
 
 grass test
@@ -1225,12 +1233,17 @@ daemon, the same code path on Linux and Termux.
 
 The watched set is the entry file plus its transitive imports —
 the exact closure `grassc deps` reports, the same list
-`grass lock` pins (the loader caps a program at 64 files) — plus
-`grass.policy` and `grass.lock` beside the entry, either of
-which may be absent until created. Every poll (default 500ms,
-`--interval` bounds 50..60000ms) hashes the set's contents with
-sha256: touching a file does not rerun, a same-size same-mtime
-edit does. A change must stay stable for a 300ms debounce before
+`grass lock` pins, plus deps' unresolved watch spellings (the
+symlink name an import was reached through; v3.25.1, so
+repointing an import symlink reruns instead of leaving the
+stale program up) — plus `grass.policy` and `grass.lock`
+beside the entry, either of which may be absent until created
+(the loader caps a program at 64 files). Every poll (default
+500ms, `--interval` bounds 50..60000ms) hashes the set's
+contents with sha256 and records each path's resolved
+identity: touching a file does not rerun, a same-size
+same-mtime edit does, and a symlink repoint does even to
+identical bytes. A change must stay stable for a 300ms debounce before
 it reruns, so an editor writing in several steps produces one
 rerun; reverting inside the window cancels it. Polling hashes
 the whole set each time — source files are small, and
@@ -1326,7 +1339,9 @@ a chunk cancels that chunk; at the prompt it exits.
 `grass doc <file.grass>` prints Markdown API documentation for
 the entry file and every transitive import; `-o out.md`
 writes it atomically instead (symlink leaves refused, existing
-mode preserved, like `fmt`/`lock`). The file list comes from
+mode preserved, like `fmt`/`lock`; an output that IS a source
+in the documented closure — entry, import, or hardlink — is
+refused, v3.25.1, as is `grass build -o <source>`). The file list comes from
 `grassc deps` — the compiler's own loader — so the documented
 set is exactly the set that would compile, and syntax or
 import errors are ordinary diagnostics before anything is
@@ -1336,7 +1351,10 @@ Extraction is lexical and stated as such: imports (flat and
 marked as the entry point, and the contiguous `#` comment
 block directly above a function as its documentation — Grass
 has no doc-comment syntax, so that block is the convention.
-Comment text is escaped so it renders as text, not markup.
+Signatures split across lines are documented whole. Comment
+text, paths and import strings are escaped/fenced so they
+render as text, never markup (headings, lists, fences and
+backticks in the source cannot inject into the doc).
 
 ### WebAssembly target (v3.20)
 
@@ -1414,7 +1432,7 @@ byte-identical (encoded in memory, written via temp + rename).
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **398 automated tests** (320 Rust + 78 Go) plus a
+- **405 automated tests** (321 Rust + 84 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1635,7 +1653,18 @@ is bounded by the evidence:
   closing the post-v3.18 queue (registry, wasm, REPL,
   watch, VSCode, namespace modules, doc). Phone
   v3.25.0 NOT VERIFIED (expect banner v3.25.0,
-  Rust 320, Go 78, harness 618/618 `rss`).
+  Rust 320, Go 78, harness 618/618 `rss`). v3.25.1 is
+  an audit-fix release (BUILD-REPORT §88): `exec()`
+  children no longer escape watch/REPL/test kills,
+  watch sees import-symlink repoints, `grass doc -o`
+  and `grass build -o` refuse to overwrite a source in
+  their input closure, the doc test fixture no longer
+  depends on umask (the Termux suite blocker), plus
+  doc Markdown-injection/multiline-signature, VSCode
+  gate allowlist, duplicate-JSON-key and REPL
+  exact-cap-line fixes. Phone v3.25.1 NOT VERIFIED
+  (expect banner v3.25.1, Rust 321, Go 84, harness
+  618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1805,7 +1834,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-398 automated tests (320 Rust + 78 Go) plus the 618-program proof
+405 automated tests (321 Rust + 84 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

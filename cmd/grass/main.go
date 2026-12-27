@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.25.0"
+const version = "3.25.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -245,14 +245,7 @@ func runGrasscContext(ctx context.Context, input, output, mode, policyPath, targ
 	}
 	cmd := exec.CommandContext(ctx, grassc, args...)
 	if ctx != context.Background() {
-		setProcessGroup(cmd)
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return os.ErrProcessDone
-			}
-			return killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
-		}
-		cmd.WaitDelay = 5 * time.Second
+		setProcessGroupKill(cmd)
 	}
 	// JSON diagnostics come on stdout; anything else (linker chatter,
 	// crashes) comes on stderr. Keep them apart so JSON stays parseable.
@@ -1087,7 +1080,7 @@ func depsFiles(input string) ([]string, bool) {
 // that follows reports the real error — printing the
 // deps diagnostics too would say everything twice.
 func depsFilesMode(input string, quiet bool) ([]string, bool) {
-	files, diags, ok := depsFilesDiag(context.Background(), input)
+	files, _, diags, ok := depsFilesDiag(context.Background(), input)
 	if !ok && !quiet {
 		printDiagnostics(diags)
 	}
@@ -1097,22 +1090,20 @@ func depsFilesMode(input string, quiet bool) ([]string, bool) {
 // depsFilesDiag is depsFiles returning the diagnostics instead
 // of printing them (v3.22 watch: it reports them itself and
 // adds the named files to its watch set), with cancellation so
-// Ctrl-C during a deps call does not wait on grassc.
-func depsFilesDiag(ctx context.Context, input string) ([]string, []diagnostic, bool) {
+// Ctrl-C during a deps call does not wait on grassc. The
+// second list is deps' "watch" list (v3.25.1): the unresolved
+// spelling of the entry and every import edge, absolutised
+// without resolving symlinks, so watch sees a symlink
+// repoint the canonical list cannot. An older grassc without
+// the key falls back to the canonical list.
+func depsFilesDiag(ctx context.Context, input string) ([]string, []string, []diagnostic, bool) {
 	grassc, err := findGrassc()
 	if err != nil {
-		return nil, []diagnostic{{File: input, Message: err.Error()}}, false
+		return nil, nil, []diagnostic{{File: input, Message: err.Error()}}, false
 	}
 	cmd := exec.CommandContext(ctx, grassc, "deps", input)
 	if ctx != context.Background() {
-		setProcessGroup(cmd)
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return os.ErrProcessDone
-			}
-			return killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
-		}
-		cmd.WaitDelay = 5 * time.Second
+		setProcessGroupKill(cmd)
 	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
@@ -1120,21 +1111,31 @@ func depsFilesDiag(ctx context.Context, input string) ([]string, []diagnostic, b
 	if err := cmd.Run(); err != nil {
 		var doc diagnosticsDoc
 		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
-			return nil, doc.Diagnostics, false
+			return nil, nil, doc.Diagnostics, false
 		}
 		msg := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 		if msg == "" {
 			msg = fmt.Sprintf("grassc failed with no message (exit: %v)", err)
 		}
-		return nil, []diagnostic{{File: input, Message: msg}}, false
+		return nil, nil, []diagnostic{{File: input, Message: msg}}, false
 	}
 	var doc struct {
 		Files []string `json:"files"`
+		Watch []string `json:"watch"`
 	}
 	if err := json.Unmarshal([]byte(stdout.String()), &doc); err != nil || len(doc.Files) == 0 {
-		return nil, []diagnostic{{File: input, Message: "grassc deps returned no file list"}}, false
+		return nil, nil, []diagnostic{{File: input, Message: "grassc deps returned no file list"}}, false
 	}
-	return doc.Files, nil, true
+	watch := doc.Watch
+	if len(watch) == 0 {
+		watch = doc.Files
+	}
+	for i, w := range watch {
+		if abs, err := filepath.Abs(w); err == nil {
+			watch[i] = abs
+		}
+	}
+	return doc.Files, watch, nil, true
 }
 
 // currentLock hashes the entry plus transitive imports
@@ -1396,6 +1397,9 @@ func loadTestCache(path string) map[string]string {
 	empty := map[string]string{}
 	raw, err := readBoundedRegular(path, 1024*1024)
 	if err != nil {
+		return empty
+	}
+	if err := checkDuplicateJSONKeys(raw); err != nil {
 		return empty
 	}
 	var cache testCache
@@ -1900,6 +1904,7 @@ func cmdTest(args []string) int {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, out)
+		setProcessGroupKill(cmd)
 		var buf strings.Builder
 		cmd.Stdout = &limitedWriter{w: &buf, left: 64 * 1024}
 		cmd.Stderr = cmd.Stdout

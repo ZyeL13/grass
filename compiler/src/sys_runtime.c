@@ -71,6 +71,7 @@
  *   next call), without the program name.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -79,6 +80,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -1173,6 +1177,86 @@ static int64_t exec_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Kill pid and every descendant a /proc parent scan can
+ * still reach (v3.25.1): the exec child shares the
+ * program's process group, so the timeout cannot kill
+ * "-pid" (that group is the program's own). Descendants
+ * are killed before the child so they cannot reparent
+ * out of the scan mid-kill. Bounded: at most 8192
+ * processes are recorded; a fork bomb past that, a
+ * grandchild already reparented to init, or no /proc at
+ * all degrades to killing the child alone. Pid reuse
+ * between scan and kill is the usual /proc race, stated. */
+#define EXEC_KILL_MAX 8192
+static void exec_kill_tree(pid_t root) {
+    pid_t *pids = malloc(EXEC_KILL_MAX * sizeof(pid_t));
+    pid_t *ppids = malloc(EXEC_KILL_MAX * sizeof(pid_t));
+    size_t n = 0;
+    DIR *proc = opendir("/proc");
+    if (pids && ppids && proc) {
+        struct dirent *ent;
+        while (n < EXEC_KILL_MAX && (ent = readdir(proc)) != NULL) {
+            char *end = NULL;
+            long pid = strtol(ent->d_name, &end, 10);
+            if (!end || *end != '\0' || pid <= 0) continue;
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            char buf[1024];
+            size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            if (got == 0) continue;
+            buf[got] = '\0';
+            /* comm may hold spaces and parens: fields
+             * after the LAST ')' are state, ppid, ... */
+            char *close_paren = strrchr(buf, ')');
+            if (!close_paren) continue;
+            char state = 0;
+            long ppid = 0;
+            if (sscanf(close_paren + 1, " %c %ld", &state, &ppid) != 2)
+                continue;
+            pids[n] = (pid_t)pid;
+            ppids[n] = (pid_t)ppid;
+            n++;
+        }
+    }
+    if (proc) closedir(proc);
+    if (pids && ppids) {
+        /* Mark the root's descendants by walking the
+         * scan until no new child is found (n is
+         * bounded and process trees are shallow). */
+        int changed = 1;
+        char *in_tree = calloc(n ? n : 1, 1);
+        if (in_tree) {
+            while (changed) {
+                changed = 0;
+                for (size_t i = 0; i < n; i++) {
+                    if (in_tree[i]) continue;
+                    if (ppids[i] == root) {
+                        in_tree[i] = 1;
+                        changed = 1;
+                        continue;
+                    }
+                    for (size_t j = 0; j < n; j++) {
+                        if (in_tree[j] && ppids[i] == pids[j]) {
+                            in_tree[i] = 1;
+                            changed = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (size_t i = 0; i < n; i++)
+                if (in_tree[i]) (void)kill(pids[i], SIGKILL);
+            free(in_tree);
+        }
+    }
+    free(pids);
+    free(ppids);
+    (void)kill(root, SIGKILL);
+}
+
 /* exec(cmd, args): run another program by argv array —
  * fork + execvp, NEVER a shell. There is no shell-string
  * form in the language, so metacharacters in cmd/args
@@ -1197,12 +1281,21 @@ static int64_t exec_now_ms(void) {
  * Failure is a value, never an exit, like read_file.
  *
  * Bounds, stated: 30s wall deadline (monotonic) for the
- * whole capture, then the child's process GROUP is
- * SIGKILLed and reaped — a grandchild that calls setsid
- * escapes the group and is outside this bound, as with
- * every process-group timeout. stdout and stderr are
+ * whole capture, then the child and its descendants
+ * (found by a /proc parent scan) are SIGKILLed and the
+ * child reaped. The child stays in the Grass program's
+ * process group — never its own — so a group kill from
+ * watch/REPL/test reaches it (v3.25.1 MEDIUM: its own
+ * group escaped those kills and orphaned it), and on
+ * Linux/Android it also gets PR_SET_PDEATHSIG so even a
+ * targeted kill of the program takes it down. A
+ * grandchild that setsid/setpgid away escapes a group
+ * kill (the /proc timeout scan still finds it while
+ * its parent chain is intact), and one that double-
+ * forks to init escapes both — stated, as with every
+ * process-group timeout. stdout and stderr are
  * each capped at 4 MiB (the read_file cap); past it the
- * group is killed and the result is an error, not a
+ * tree is killed and the result is an error, not a
  * truncation. At most 1024 arguments, 1 MiB of argv
  * bytes total. Output must be valid UTF-8 without NUL
  * (the string invariant); binary output is an error
@@ -1249,6 +1342,8 @@ word *grass_exec(const char *cmd, const word *args) {
         return result_errno("exec failed", err);
     }
     fflush(stdout); /* no duplicated buffered print */
+    pid_t parent_pid = getpid();
+    (void)parent_pid; /* used by the Linux PDEATHSIG check */
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno;
@@ -1260,14 +1355,22 @@ word *grass_exec(const char *cmd, const word *args) {
         return result_errno("exec failed", err);
     }
     if (pid == 0) {
-        /* Child: own process group so the timeout can
-         * kill the whole tree the program spawns. Any
-         * failure here reports errno through xerr_pipe
-         * (CLOEXEC: a successful exec closes it, which
-         * is how the parent tells spawn failure from a
-         * program that merely exits 127). */
+        /* Child: stays in the program's process group
+         * (v3.25.1 MEDIUM) so watch/REPL/test group
+         * kills reach it, and on Linux/Android dies
+         * with the program via PDEATHSIG even when the
+         * program alone is targeted. Any failure here
+         * reports errno through xerr_pipe (CLOEXEC: a
+         * successful exec closes it, which is how the
+         * parent tells spawn failure from a program
+         * that merely exits 127). */
         int failed = 0;
-        if (setpgid(0, 0) != 0) failed = errno;
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+            failed = errno;
+        else if (getppid() != parent_pid)
+            failed = ESRCH; /* program already gone */
+#endif
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
@@ -1292,10 +1395,8 @@ word *grass_exec(const char *cmd, const word *args) {
         (void)ignored;
         _exit(127);
     }
-    /* Parent. setpgid again to close the race where the
-     * timeout fires before the child sets its own group;
-     * EACCES/EINVAL just mean the child already did. */
-    (void)setpgid(pid, pid);
+    /* Parent. No setpgid: the child shares this
+     * program's group by design (see the child). */
     free(argv);
     close(out_pipe[1]);
     close(err_pipe[1]);
@@ -1393,9 +1494,11 @@ word *grass_exec(const char *cmd, const word *args) {
         if (failure) break;
     }
     if (failure) {
-        /* Kill the whole group, then reap the child so
-         * no zombie (or runaway) outlives the call. */
-        if (kill(-pid, SIGKILL) != 0) (void)kill(pid, SIGKILL);
+        /* Kill the child and its descendants, then reap
+         * the child so no zombie (or runaway) outlives
+         * the call. Never kill(-pid): that group is
+         * this program's own. */
+        exec_kill_tree(pid);
         if (!reaped) {
             while (waitpid(pid, &status, 0) < 0 &&
                    errno == EINTR)

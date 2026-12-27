@@ -533,3 +533,124 @@ func TestWatchKillsRunningChild(t *testing.T) {
 	}
 	waitWatchContent(t, errPath, outPath, "grass watch: stopping", 1)
 }
+
+// TestWatchImportSymlinkRepoint (v3.25.1 MEDIUM): repointing
+// an import symlink reruns. deps reports canonical paths
+// only, so the old target stayed watched (unchanged) and the
+// stale program kept running. The unresolved import path and
+// its resolved identity are part of the watched state, so a
+// repoint is a change even to identical bytes (a symlinked
+// directory repoint can change nested imports that way).
+func TestWatchImportSymlinkRepoint(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	for dir, value := range map[string]string{"a": "1", "b": "2"} {
+		sub := filepath.Join(work, dir)
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, sub, "lib.grass", "fn value() => "+value+"\n")
+	}
+	// Identical bytes, different target: state must differ.
+	writeFile(t, work, "same1.grass", "fn value() => 1\n")
+	writeFile(t, work, "same2.grass", "fn value() => 1\n")
+	sameLink := filepath.Join(work, "same.grass")
+	if err := os.Symlink("same1.grass", sameLink); err != nil {
+		t.Fatal(err)
+	}
+	before := watchFileState(sameLink)
+	if err := os.Remove(sameLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("same2.grass", sameLink); err != nil {
+		t.Fatal(err)
+	}
+	if watchFileState(sameLink) == before {
+		t.Fatalf("identical-content repoint kept state %q", before)
+	}
+	link := filepath.Join(work, "lib.grass")
+	if err := os.Symlink(filepath.Join("a", "lib.grass"), link); err != nil {
+		t.Fatal(err)
+	}
+	entry := writeFile(t, work, "main.grass",
+		"import \"lib.grass\"\nfn main() { print(value()) }\n")
+	cmd, outPath, errPath, done, _ := startWatchBinary(t, grass, grassc, work, entry)
+	waitWatchContent(t, outPath, errPath, "1\n", 1)
+
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("b", "lib.grass"), link); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		raw, _ := os.ReadFile(outPath)
+		if strings.Contains(string(raw), "2\n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			errRaw, _ := os.ReadFile(errPath)
+			t.Fatalf("symlink repoint never reran; stdout=%q stderr=%q", raw, errRaw)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	stopWatchBinary(t, cmd, done)
+}
+
+// TestWatchKillReachesExecChild (v3.25.1 MEDIUM): a program
+// blocked in exec() — the child, and the child's own sleep —
+// dies when watch reruns. The exec runtime used to put its
+// child in its own process group, outside the group watch
+// kills, orphaning it to init.
+func TestWatchKillReachesExecChild(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	pidPath := filepath.Join(work, "exec-child.pid")
+	entry := writeFile(t, work, "main.grass",
+		"fn main() {\n"+
+			"    r := exec(\"sh\", [\"-c\", \"echo $$ > "+pidPath+"; sleep 30\"])\n"+
+			"    print(\"exec-done\")\n}\n")
+	cmd, outPath, errPath, done, _ := startWatchBinary(t, grass, grassc, work, entry)
+	child := waitPidFile(t, pidPath)
+	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+
+	writeFile(t, work, "main.grass", "fn main() { print(\"changed\") }\n")
+	waitWatchContent(t, outPath, errPath, "changed\n", 1)
+	waitPidDead(t, child, "exec child survived watch rerun")
+	stopWatchBinary(t, cmd, done)
+}
+
+// waitPidFile polls for a pid written by a spawned child.
+func waitPidFile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if raw, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pid file %s never appeared", path)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// waitPidDead polls until pid is gone (ESRCH) or fails.
+func waitPidDead(t *testing.T, pid int, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: pid %d still alive", msg, pid)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

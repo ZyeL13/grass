@@ -27,6 +27,12 @@ func readVSCodeJSON(t *testing.T, rel string) (map[string]any, []byte) {
 	if err != nil {
 		t.Fatalf("read editors/vscode/%s: %v", rel, err)
 	}
+	// Duplicate keys are refused, not last-wins
+	// (v3.25.1): a second "main" must not hide behind
+	// the first one the gate read.
+	if err := checkDuplicateJSONKeys(data); err != nil {
+		t.Fatalf("editors/vscode/%s: %v", rel, err)
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatalf("editors/vscode/%s is not valid JSON: %v", rel, err)
@@ -109,12 +115,21 @@ func TestVSCodeGrammarCoversLexerKeywords(t *testing.T) {
 // well-formed with unique prefixes.
 func TestVSCodeExtensionManifest(t *testing.T) {
 	pkg, _ := readVSCodeJSON(t, "package.json")
-	if _, ok := pkg["main"]; ok {
-		t.Errorf("package.json has a main entry; the extension is declarative-only")
+	// Allowlist, not denylist (v3.25.1 LOW): "main" is
+	// only one entrypoint — "browser", "scripts",
+	// "extensionDependencies", "extensionPack",
+	// "capabilities" and any future field must fail the
+	// gate until a human adds it here deliberately.
+	allowedTop := map[string]bool{
+		"categories": true, "contributes": true,
+		"description": true, "displayName": true,
+		"engines": true, "keywords": true, "license": true,
+		"name": true, "publisher": true, "repository": true,
+		"version": true,
 	}
-	for _, field := range []string{"dependencies", "devDependencies", "activationEvents"} {
-		if _, ok := pkg[field]; ok {
-			t.Errorf("package.json has %s; the extension is declarative-only", field)
+	for field := range pkg {
+		if !allowedTop[field] {
+			t.Errorf("package.json has unlisted field %q; the extension is declarative-only (allowlist it deliberately or remove it)", field)
 		}
 	}
 	if pkg["version"] != version {
@@ -126,6 +141,16 @@ func TestVSCodeExtensionManifest(t *testing.T) {
 	contributes, ok := pkg["contributes"].(map[string]any)
 	if !ok {
 		t.Fatalf("package.json contributes missing or not an object")
+	}
+	// Same allowlist discipline inside contributes:
+	// commands/menus/views/debuggers/themes/task
+	// definitions are behaviour, not highlighting.
+	for field := range contributes {
+		switch field {
+		case "languages", "grammars", "snippets":
+		default:
+			t.Errorf("contributes has unlisted field %q; the extension is declarative-only", field)
+		}
 	}
 	// Every contributed path must exist on disk, so a
 	// renamed file cannot ship a broken extension.

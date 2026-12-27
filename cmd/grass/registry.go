@@ -196,6 +196,9 @@ func loadRegistry(arg string) (*registryIndex, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	if err := checkDuplicateJSONKeys(raw); err != nil {
+		return nil, "", fmt.Errorf("%s is not a valid registry index: %v", indexPath, err)
+	}
 	var index registryIndex
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
@@ -305,6 +308,9 @@ func parseLockFile(lockPath string) (*lockFile, error) {
 	raw, err := readBoundedRegular(lockPath, 1024*1024)
 	if err != nil {
 		return nil, err
+	}
+	if err := checkDuplicateJSONKeys(raw); err != nil {
+		return nil, fmt.Errorf("%s is not a valid lockfile: %v", lockPath, err)
 	}
 	var lock lockFile
 	dec := json.NewDecoder(strings.NewReader(string(raw)))

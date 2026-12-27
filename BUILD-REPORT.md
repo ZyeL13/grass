@@ -5783,3 +5783,89 @@ partial doc, detached comment not attached). Counts:
 forced RSS, leak-allowed 0. Phone v3.25.0 NOT
 VERIFIED: expect banner v3.25.0, Rust 320, Go 78,
 harness 618/618 rss.
+
+## 88. v3.25.1 — Audit fixes (4 MEDIUM + LOW)
+
+Fixes by mechanism class, each regression-tested; the
+new tests were run red against the v3.25.0 base first.
+
+MEDIUM 1, exec children escaped watch/REPL kills: the
+exec runtime put its child in its own process group, so
+the group kill watch claimed ("children it spawned with
+exec() included") never reached it and it orphaned to
+init; the REPL's CommandContext default kill reached
+only the direct child. Now the exec child stays in the
+Grass program's process group and, on Linux/Android,
+gets PR_SET_PDEATHSIG so even a targeted kill of the
+program takes it down. The exec timeout/cap kill is a
+/proc parent-scan tree kill (descendants first), never
+kill(-pid) — that group is the program's own. Every
+context-bound spawn in the CLI (watch compile/deps,
+REPL compile+run, grass test, LSP diagnose) goes
+through one setProcessGroupKill helper. Stated limits
+unchanged in kind: a grandchild that setsid/setpgid
+away escapes a group kill, one that double-forks to
+init escapes the timeout scan too.
+
+MEDIUM 2, watch missed an import-symlink repoint:
+deps reported canonical paths only, so the old target
+stayed watched, unchanged, and the stale program kept
+running. deps now also reports "watch": the unresolved
+spelling of the entry and every import edge (additive
+JSON key; lock/verify/doc keep the canonical list).
+Watch snapshots those spellings, and each path's state
+is resolved identity plus content hash, so a repoint
+is a change even to identical bytes (a symlinked
+directory repoint can change nested imports that way).
+
+MEDIUM 3, doc overwrote its source: `grass doc
+main.grass -o main.grass` exited 0 and replaced the
+source with Markdown. The output must not be a source
+in the documented closure (entry, any import, or a
+hardlink to one, SameFile). Same class at the compiler
+boundary: grassc refuses an output that is a source in
+its own input closure (canonical or device+inode),
+both targets, before anything is written — so `grass
+build main.grass -o main.grass` refuses too.
+
+MEDIUM 4, doc test umask: TestDocOutputFile created
+its fixture with WriteFile 0640 and never chmodded, so
+umask 077 (Termux) made it 0600 and the suite failed
+on the phone with "mode -rw------- want 0640" while
+the product preserved the mode correctly. The fixture
+now chmods to the mode under test. No other fixture
+asserts a WriteFile mode (checked).
+
+LOWs: doc paths/import strings render in code spans
+whose fence outgrows any backtick run inside them, and
+comment lines cannot become headings, lists, fences or
+rules (line-start markup escaped); a fn signature split
+across lines is documented whole instead of omitted;
+the VSCode manifest gate is an allowlist (top-level and
+contributes), so "browser"/"scripts"/commands and any
+future entrypoint fail until deliberately listed, and
+duplicate JSON keys in the extension files are refused;
+duplicate JSON keys are refused at every trust
+boundary the CLI reads — grass.lock, registry index,
+test cache, LSP messages — matching grassc's strict
+lock reader instead of Go's silent last-wins (Grass
+programs' json_parse keeps its documented last-wins
+language semantics); a REPL line of exactly 65536
+bytes is inside both stated bounds and is submitted
+(chunk accounting counted a trailing newline and
+discarded it).
+
+Tests: +1 Rust (deps watch spelling names the symlink
+while files names the target; compile onto entry/
+import/symlink/hardlink refused, source intact) and
++6 Go (watch symlink repoint incl. identical-bytes
+state; watch kill reaches a blocked exec child; REPL
+timeout kills its exec child; doc/build overwrite
+refusal; doc injection + multiline signature;
+duplicate JSON keys across lock/registry/cache/LSP),
+plus boundary/gate assertions inside existing tests
+(REPL exact-cap line, VSCode allowlist, doc fixture
+chmod). Counts: 405 tests (321 Rust + 84 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. Phone
+v3.25.1 NOT VERIFIED: expect banner v3.25.1, Rust 321,
+Go 84, harness 618/618 rss.

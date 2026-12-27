@@ -32,11 +32,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.25.0";
+const VERSION: &str = "3.25.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.25.0, doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.25.1, doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -962,6 +962,15 @@ struct Loader {
     /// reports for the lockfile. Same set as `visited`,
     /// in load order.
     files: Vec<PathBuf>,
+    /// Unresolved path of the entry and of every import
+    /// edge, as the loader spelled it (v3.25.1): the
+    /// watch list `grassc deps` also reports. Canonical
+    /// paths alone cannot see an import symlink being
+    /// repointed (the old target is unchanged), so watch
+    /// snapshots these spellings plus their resolved
+    /// identity. Deduped by spelling; a diamond reached
+    /// through two symlinks lists both.
+    watch_files: Vec<PathBuf>,
     /// Canonical package path -> sha256 verified
     /// against its grass.lock pin in this compile
     /// (v3.19). A diamond package import through a
@@ -1075,6 +1084,9 @@ impl Loader {
                 }
             };
             let display = resolved.display().to_string();
+            if !self.watch_files.contains(&resolved) {
+                self.watch_files.push(resolved.clone());
+            }
             let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
                 at(format!(
                     "cannot read imported file '{}' ({}): {}",
@@ -1815,11 +1827,8 @@ fn rewrite_expr(
 /// `import "math" as m`) load, pin, count and list in
 /// `deps` exactly like flat ones; only naming differs
 /// (see `resolve_loaded`).
-fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnostic>> {
-    load_program_with_files(input, display).map(|(program, _)| program)
-}
-
-/// load_program plus the canonical path of every file
+///
+/// The loader plus the canonical path of every file
 /// merged (entry first, diamond imports once) — the
 /// exact dependency set of the program, from the same
 /// loader the compiler uses, so `grass lock`/`verify`
@@ -1827,7 +1836,7 @@ fn load_program(input: &Path, display: &str) -> Result<ast::Program, Vec<Diagnos
 fn load_program_with_files(
     input: &Path,
     display: &str,
-) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
+) -> Result<(ast::Program, Vec<PathBuf>, Vec<PathBuf>), Vec<Diagnostic>> {
     load_program_source_with_files(input, display, None)
 }
 
@@ -1848,7 +1857,7 @@ fn load_program_source_with_files(
     input: &Path,
     display: &str,
     entry_source: Option<String>,
-) -> Result<(ast::Program, Vec<PathBuf>), Vec<Diagnostic>> {
+) -> Result<(ast::Program, Vec<PathBuf>, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut loader = Loader {
         visited: std::collections::HashMap::new(),
         stack: Vec::new(),
@@ -1857,6 +1866,7 @@ fn load_program_source_with_files(
         file_count: 0,
         total_bytes: 0,
         files: Vec::new(),
+        watch_files: vec![input.to_path_buf()],
         verified_packages: std::collections::HashMap::new(),
     };
     let entry_canonical = std::fs::canonicalize(input).ok();
@@ -1925,7 +1935,27 @@ fn load_program_source_with_files(
     let edges = loader.load_imports(&program.imports, display, &dir, 0)?;
     loader.loaded[0].imports = edges;
     let resolved = resolve_loaded(&mut loader, program.main_fn, program.imports)?;
-    Ok((resolved, loader.files))
+    Ok((resolved, loader.files, loader.watch_files))
+}
+
+/// True when two paths name the same existing file:
+/// canonical equality (symlinks, `..`, relative vs
+/// absolute) or, on Unix, the same device+inode
+/// (hardlinks, whose canonical paths differ).
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
 }
 
 fn compile_file_inner(
@@ -1938,7 +1968,23 @@ fn compile_file_inner(
 ) -> Result<Vec<rc::Decision>, Vec<Diagnostic>> {
     let display = input.display().to_string();
     // 1+2. Load entry + imports (lex/parse per file, merged).
-    let program = load_program(input, &display)?;
+    let (program, files, _) = load_program_with_files(input, &display)?;
+    // The output must not be a source in its own input
+    // closure (v3.25.1 MEDIUM, the doc-overwrite class):
+    // `grass build main.grass -o main.grass` replaced the
+    // source with a binary. Checked before anything is
+    // written, for both targets, hardlinks included.
+    if files.iter().any(|f| same_existing_file(output, f)) {
+        return Err(vec![Diagnostic::new(
+            &display,
+            0,
+            0,
+            format!(
+                "refusing to write the output over a source file in its own input closure ('{}'); choose a different -o path",
+                output.display()
+            ),
+        )]);
+    }
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
     if target == Target::Wasm32 {
@@ -2034,7 +2080,7 @@ fn diagnose_source(input: &Path, source: String) -> Vec<Diagnostic> {
     let work = move || {
         let display = input.display().to_string();
         let program = match load_program_source_with_files(&input, &display, Some(source)) {
-            Ok((program, _)) => program,
+            Ok((program, _, _)) => program,
             Err(diags) => return diags,
         };
         match types::typecheck(&display, &program) {
@@ -2401,9 +2447,26 @@ fn main() -> ExitCode {
         Ok(Action::Deps { input }) => {
             let display = input.display().to_string();
             match load_program_with_files(&input, &display) {
-                Ok((_, files)) => {
+                Ok((_, files, watch_files)) => {
+                    // "files" is the canonical closure (lock/
+                    // verify/doc); "watch" is the unresolved
+                    // spelling of the entry and every import
+                    // edge (v3.25.1), so watch can see a
+                    // symlink repoint the canonical list
+                    // cannot. Additive: older readers ignore
+                    // the second key.
                     let mut out = String::from("{\"files\":[");
                     for (i, f) in files.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&format!(
+                            "\"{}\"",
+                            diag::json_escape(&f.display().to_string())
+                        ));
+                    }
+                    out.push_str("],\"watch\":[");
+                    for (i, f) in watch_files.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
@@ -9879,7 +9942,7 @@ fn main() {
             "main.grass",
             "import \"a.grass\"\nimport \"b.grass\"\nfn main() { print(a() + b()) }\n",
         );
-        let (_, files) =
+        let (_, files, _) =
             load_program_with_files(&input, &input.display().to_string()).expect("load");
         let names: Vec<String> = files
             .iter()
@@ -9897,6 +9960,49 @@ fn main() {
         assert!(
             parse_args(&["deps".into(), "main.grass".into(), "-o".into(), "x".into()]).is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3251_watch_list_unresolved_and_output_refuses_source() {
+        // v3.25.1 MEDIUMs: deps' watch list carries the
+        // unresolved import spelling (a symlink name, not
+        // only its canonical target) so watch sees a
+        // repoint; and compiling onto a source in the
+        // input closure — entry, import, or hardlink —
+        // is refused with the source byte-identical.
+        let dir = test_dir("v3251-watch-output");
+        write_source(&dir, "real.grass", "fn value() => 1\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real.grass", dir.join("lib.grass")).expect("symlink");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"lib.grass\"\nfn main() { print(value()) }\n",
+        );
+        let (_, files, watch) =
+            load_program_with_files(&input, &input.display().to_string()).expect("load");
+        assert!(
+            watch.iter().any(|p| p.ends_with("lib.grass")),
+            "watch list must name the symlink spelling: {watch:?}"
+        );
+        assert!(
+            files.iter().any(|p| p.ends_with("real.grass")),
+            "canonical list names the target: {files:?}"
+        );
+        let before = std::fs::read(&input).expect("read entry");
+        for out in [input.clone(), dir.join("real.grass"), dir.join("lib.grass")] {
+            let err =
+                compile_file(&input, &out, false).expect_err("output over source must refuse");
+            assert!(err[0].message.contains("refusing"), "out {out:?}: {err:?}");
+        }
+        #[cfg(unix)]
+        {
+            let hard = dir.join("hard.out");
+            std::fs::hard_link(&input, &hard).expect("hardlink");
+            assert!(compile_file(&input, &hard, false).is_err());
+        }
+        assert_eq!(std::fs::read(&input).expect("re-read"), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9951,7 +10057,7 @@ fn main() {
             "main.grass",
             "import \"math@1.0.0\"\nfn main() { print(double(21)) }\n",
         );
-        let (_, files) =
+        let (_, files, _) =
             load_program_with_files(&input, &input.display().to_string()).expect("load");
         assert_eq!(files.len(), 2, "entry + pinned package: {files:?}");
         let output = dir.join("prog");
@@ -10187,7 +10293,7 @@ fn main() {
         let (stdout, code) = run_binary(&output);
         assert_eq!((stdout.as_str(), code), ("2\n20\n2\n101\n1001\n8\n8\n", 0));
         // deps lists each file once however it was reached.
-        let (_, files) =
+        let (_, files, _) =
             load_program_with_files(&input, &input.display().to_string()).expect("load");
         assert_eq!(files.len(), 4, "entry + a + b + c once: {files:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -10270,7 +10376,7 @@ fn main() {
             "main.grass",
             "import \"math\" as m\nimport \"math@1.0.0\" as m2\nfn double(x) => x + 1000\nfn main() {\n    print(m.double(21))\n    print(m2.triple(14))\n    print(double(21))\n}\n",
         );
-        let (_, files) =
+        let (_, files, _) =
             load_program_with_files(&input, &input.display().to_string()).expect("load");
         assert_eq!(files.len(), 2, "entry + pinned package once: {files:?}");
         let output = dir.join("prog");

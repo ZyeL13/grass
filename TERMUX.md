@@ -378,6 +378,17 @@ Nothing changes on the phone itself. Phone v3.25.0
 NOT VERIFIED (398 tests + 618-program harness;
 expect banner v3.25.0, Rust 320, Go 78, harness
 618/618 `rss`).
+v3.25.1 is an audit-fix release (BUILD-REPORT §88),
+including the doc test fixture umask fix that blocked
+the suite on Termux (umask 077 made the fixture 0600
+where the test wanted 0640 preserved; the product was
+correct, the fixture now chmods). Also: exec()
+children stay in the program's process group so
+watch/REPL kills reach them, watch sees import
+symlink repoints, doc/build refuse to overwrite a
+source. Phone v3.25.1 NOT VERIFIED (405 tests +
+618-program harness; expect banner v3.25.1,
+Rust 321, Go 84, harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

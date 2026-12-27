@@ -3,15 +3,19 @@
 // Poll-based on purpose: no filesystem-notification dependency, no
 // daemon, and the same code path on Linux and Termux. The watched
 // set is the entry file plus its transitive imports — the exact
-// closure `grassc deps` reports, the same list `grass lock` pins —
-// plus grass.policy and grass.lock beside the entry (both can
+// closure `grassc deps` reports, the same list `grass lock` pins,
+// plus deps' unresolved watch spellings (v3.25.1: the symlink
+// name an import was reached through, so repointing it is seen)
+// — plus grass.policy and grass.lock beside the entry (both can
 // change what a compile does; either may be absent, and creating
 // one is then a change like any other). The loader caps a program
 // at 64 files, so the set is bounded by construction.
 //
-// Change detection is by content hash (sha256), never mtime alone:
-// touching a file does not rerun, and a same-size, same-mtime edit
-// does. Every poll hashes the whole set; source files are small,
+// Change detection is by resolved identity plus content hash
+// (sha256), never mtime alone: touching a file does not rerun, a
+// same-size, same-mtime edit does, and a symlink repoint does
+// even to identical bytes. Every poll hashes the whole set;
+// source files are small,
 // and --interval bounds how often that happens. A detected change
 // must stay stable for the debounce window before it reruns, so an
 // editor writing a file in several steps (or several files in a
@@ -318,36 +322,51 @@ func unionWatchSet(set []string, additions ...string) []string {
 	return out
 }
 
-// watchFileState hashes one watched path. Missing and unreadable
-// are states, not errors: deleting a file is a change, restoring
-// it is another, and a FIFO or device is a stable error state
-// rather than a hang (non-blocking open, regular-file check — the
-// readBoundedRegular shape).
+// watchFileState is one watched path's state: its resolved
+// identity plus the content hash. The identity (v3.25.1
+// MEDIUM) is what makes a symlink repoint a change even to
+// identical bytes — the canonical target, or the link target
+// of a dangling symlink — because nested imports and package
+// pins resolve through where the link points, not only what
+// it currently reads. Missing and unreadable are states, not
+// errors: deleting a file is a change, restoring it is
+// another, and a FIFO or device is a stable error state
+// rather than a hang (non-blocking open, regular-file check —
+// the readBoundedRegular shape).
 func watchFileState(path string) string {
+	identity := ""
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		identity = resolved
+	} else if target, err := os.Readlink(path); err == nil {
+		identity = "link->" + target
+	}
 	f, err := openNonblock(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if identity != "" {
+				return "missing:" + identity
+			}
 			return "missing"
 		}
-		return "error:" + err.Error()
+		return identity + "\x00error:" + err.Error()
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return "error:" + err.Error()
+		return identity + "\x00error:" + err.Error()
 	}
 	if !info.Mode().IsRegular() {
-		return "error:not a regular file"
+		return identity + "\x00error:not a regular file"
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, watchHashCap+1))
 	if err != nil {
-		return "error:" + err.Error()
+		return identity + "\x00error:" + err.Error()
 	}
 	if n > watchHashCap {
-		return "error:too large"
+		return identity + "\x00error:too large"
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return identity + "\x00" + hex.EncodeToString(h.Sum(nil))
 }
 
 func (s *fileWatchSource) snapshotAt(now time.Time, allowDepsRetry bool) watchSnapshot {
@@ -358,14 +377,14 @@ func (s *fileWatchSource) snapshotAt(now time.Time, allowDepsRetry bool) watchSn
 		}
 		if !now.Before(s.lastDepsRetry.Add(retry)) {
 			s.lastDepsRetry = now
-			if files, _, ok := depsFilesDiag(s.ctx, s.entry); ok {
+			if files, watch, _, ok := depsFilesDiag(s.ctx, s.entry); ok {
 				// The closure is listable again (missing
 				// import created, broken import fixed):
 				// adopting it makes this snapshot differ
 				// from the baseline, which is the rerun
 				// trigger. A still-broken deps adopts
 				// nothing, so no spurious rerun.
-				s.set = unionWatchSet(files, s.baseSet()...)
+				s.set = unionWatchSet(append(files, watch...), s.baseSet()...)
 				s.depsBroken = false
 			}
 		}
@@ -383,7 +402,7 @@ func (s *fileWatchSource) snapshot(now time.Time) watchSnapshot {
 
 func (s *fileWatchSource) attempt() (watchProc, watchSnapshot, error) {
 	now := time.Now()
-	files, diags, ok := depsFilesDiag(s.ctx, s.entry)
+	files, watch, diags, ok := depsFilesDiag(s.ctx, s.entry)
 	if s.ctx.Err() != nil {
 		return nil, s.snapshotAt(now, false), errWatchInterrupted
 	}
@@ -413,7 +432,11 @@ func (s *fileWatchSource) attempt() (watchProc, watchSnapshot, error) {
 		printDiagnostics(diags)
 		return nil, s.snapshotAt(now, false), errWatchAttempt
 	}
-	s.set = unionWatchSet(files, s.baseSet()...)
+	// Canonical files plus the unresolved watch
+	// spellings (v3.25.1): a symlink import is watched
+	// under its own name, so repointing it changes the
+	// snapshot instead of leaving the stale program up.
+	s.set = unionWatchSet(append(files, watch...), s.baseSet()...)
 	s.depsBroken = false
 	// Baseline before compiling: an edit during the compile
 	// differs from it at the next poll and reruns.
@@ -459,6 +482,26 @@ func (s *fileWatchSource) attempt() (watchProc, watchSnapshot, error) {
 		proc.done <- exit
 	}()
 	return proc, baseline, nil
+}
+
+// setProcessGroupKill puts a context-bound command in its
+// own process group and makes cancellation kill the whole
+// group, not just the direct child (v3.25.1 MEDIUM): a
+// Grass program blocked in exec(), or grassc's cc link step,
+// must not outlive the timeout/interrupt that killed its
+// parent. Every CommandContext spawn in the CLI goes through
+// here; the exec runtime keeps its child in the program's
+// group so the group is the whole tree (barring a child that
+// setsid/setpgid itself away, stated in the README).
+func setProcessGroupKill(cmd *exec.Cmd) {
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		return killProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 5 * time.Second
 }
 
 // execWatchProc is a running program in its own process group

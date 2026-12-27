@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.25.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.25.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -906,7 +906,26 @@ Go 78, harness 618/618 rss). Detail: §87. Antrean
 pasca-v3.18 (registry, wasm, REPL, watch, VSCode,
 namespace modules, doc) selesai.
 
-**Yang belum:** verifikasi HP v3.25.0;
+**v3.25.1 — audit fix (4 MEDIUM + LOW):** anak
+`exec()` nggak lagi kabur dari kill watch/REPL/test
+(dulu process group sendiri, orphan ke init; sekarang
+nempel group program + PDEATHSIG, timeout kill tree
+via scan /proc); watch ngelihat repoint symlink import
+(deps ngelaporin ejaan unresolved + state snapshot
+termasuk identitas resolved); `grass doc -o` dan
+`grass build -o` nolak nimpa source di closure input
+(entry/import/hardlink); fixture test doc di-chmod
+eksplisit (umask 077 Termux nggak lagi ngeblokir
+suite). LOW: injeksi Markdown di path/komentar doc,
+signature multiline nggak lagi hilang, gate VSCode
+jadi allowlist entrypoint, duplicate JSON key ditolak
+(lock/registry/cache/LSP), baris REPL pas 65536 byte
+nggak lagi dibuang. 405 tes (321 Rust + 84 Go),
+harness 618/618. HP v3.25.1 belum terverifikasi
+(expect banner v3.25.1, Rust 321, Go 84, harness
+618/618 rss). Detail: §88.
+
+**Yang belum:** verifikasi HP v3.25.1;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan); array/map/JSON di
 target wasm (subset inti dulu, dinyatakan).

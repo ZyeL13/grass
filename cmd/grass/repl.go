@@ -754,8 +754,16 @@ func runRepl(in io.Reader, out, errOut io.Writer, interactive bool, runner replR
 		} else if len(pending) == 0 && strings.TrimSpace(line) == "" {
 			// Blank line between chunks: nothing to submit.
 		} else if !(line == "" && eof) {
+			// Chunk bytes are the joined chunk's bytes:
+			// newlines BETWEEN lines count, a trailing
+			// newline does not (v3.25.1 LOW: counting it
+			// discarded a line of exactly the 64 KiB cap,
+			// which is inside both stated bounds).
+			if len(pending) > 0 {
+				pendingBytes++
+			}
 			pending = append(pending, line)
-			pendingBytes += len(line) + 1
+			pendingBytes += len(line)
 			if pendingBytes > replMaxChunkBytes {
 				fmt.Fprintf(errOut, "grass repl: chunk over %d bytes discarded; not added\n", replMaxChunkBytes)
 				s.failed = true
@@ -938,6 +946,7 @@ func makeReplRunner(grassc, dir string, compileTimeout, runTimeout time.Duration
 		ctx, cancel := replCommandContext(compileTimeout)
 		cmd := exec.CommandContext(ctx, grassc, "compile", srcPath, "-o", binPath,
 			"--diagnostics-json", "--mode", "auto")
+		setProcessGroupKill(cmd)
 		stdout := &cappedBuffer{cap: replMaxOutputBytes}
 		stderr := &cappedBuffer{cap: 64 * 1024}
 		cmd.Stdout = stdout
@@ -965,6 +974,7 @@ func makeReplRunner(grassc, dir string, compileTimeout, runTimeout time.Duration
 		ctx, cancel = replCommandContext(runTimeout)
 		defer cancel()
 		run := exec.CommandContext(ctx, binPath)
+		setProcessGroupKill(run)
 		run.Stdin = strings.NewReader("")
 		outW := newMarkerWriter(marker, replMaxOutputBytes)
 		errW := newMarkerWriter(marker, replMaxOutputBytes)

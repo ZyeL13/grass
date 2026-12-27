@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // runGrassRepl runs `grass repl` in dir with input on stdin.
@@ -243,6 +245,20 @@ func TestReplBoundsAndTimeout(t *testing.T) {
 		out.String() != "ok\n" || !strings.Contains(errOut.String(), "line over") {
 		t.Fatalf("long line: code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
+	// A line of exactly replMaxLineBytes is inside both
+	// bounds (line and chunk) and must be submitted, not
+	// discarded by newline accounting (v3.25.1 LOW).
+	out.Reset()
+	errOut.Reset()
+	exact := "#" + strings.Repeat("x", replMaxLineBytes-1) + "\n"
+	// The exact-size line is a comment (not submitted);
+	// a bare expression of exactly the cap after it must
+	// reach the runner, proving neither was discarded.
+	exactExpr := "1" + strings.Repeat(" ", replMaxLineBytes-1) + "\n"
+	if code := runRepl(strings.NewReader(exact+exactExpr), &out, &errOut, false, okRunner); code != 0 ||
+		out.String() != "ok\n" {
+		t.Fatalf("exact-cap line: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
 	out.Reset()
 	errOut.Reset()
 	bigChunk := "fn f() {\n" + strings.Repeat("# "+strings.Repeat("x", 60)+"\n", 2000) + "}\n1 + 1\n"
@@ -353,4 +369,27 @@ func TestReplNamespacedImport(t *testing.T) {
 			t.Errorf("classify %q: want error", bad)
 		}
 	}
+}
+
+// TestReplTimeoutKillsExecChild (v3.25.1 MEDIUM): a chunk
+// blocked in exec() times out and the exec child dies with
+// the session program, not orphaned to init. The runner used
+// CommandContext's default kill (the direct child only) and
+// the exec runtime put its child in its own process group.
+func TestReplTimeoutKillsExecChild(t *testing.T) {
+	work := t.TempDir()
+	grassc := findGrasscForTest(t)
+	pidPath := filepath.Join(work, "repl-exec-child.pid")
+	runner := makeReplRunner(grassc, work, 60*time.Second, 3*time.Second)
+	src := "fn main() {\n" +
+		"    print(\"__m__\")\n" +
+		"    r := exec(\"sh\", [\"-c\", \"echo $$ > " + pidPath + "; sleep 30\"])\n" +
+		"    print(\"exec-done\")\n}\n"
+	res := runner(src, true, "__m__")
+	if !res.timedOut {
+		t.Fatalf("runner result = %+v, want timeout", res)
+	}
+	child := waitPidFile(t, pidPath)
+	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+	waitPidDead(t, child, "exec child survived REPL timeout")
 }

@@ -62,6 +62,12 @@ func TestDocOutputFile(t *testing.T) {
 	if err := os.WriteFile(out, []byte("old\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// WriteFile's mode is masked by umask (077 on Termux
+	// made this fixture 0600 and the suite red on the
+	// phone, v3.25.1): chmod to the mode under test.
+	if err := os.Chmod(out, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	code, _, stderr := runGrass(t, grass, env, "doc", entry, "-o", out)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
@@ -106,5 +112,80 @@ func TestDocErrors(t *testing.T) {
 	if len(f.fns) != 2 || len(f.fns[0].doc) != 0 ||
 		len(f.fns[1].doc) != 1 || f.fns[1].doc[0] != "attached" {
 		t.Fatalf("doc attachment wrong: %+v", f.fns)
+	}
+}
+
+// TestDocRefusesToOverwriteSource (v3.25.1 MEDIUM): `grass doc
+// main.grass -o main.grass` used to exit 0 and replace the
+// source with Markdown. The output must not be the entry, any
+// transitive import, or a hardlink to one of them; the same
+// rule covers `grass build -o <source>` (grassc refuses an
+// output inside its own input closure). Sources stay intact.
+func TestDocRefusesToOverwriteSource(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	entry := docFixture(t, work)
+	env := []string{"GRASS_GRASSC=" + grassc}
+	before, err := os.ReadFile(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(work, "math.grass")
+	libBefore, _ := os.ReadFile(lib)
+	hard := filepath.Join(work, "hard.md")
+	if err := os.Link(entry, hard); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{entry, lib, hard} {
+		code, _, stderr := runGrass(t, grass, env, "doc", entry, "-o", out)
+		if code != 1 || !strings.Contains(stderr, "refusing") {
+			t.Fatalf("doc -o %s: code=%d stderr=%q, want refusal", out, code, stderr)
+		}
+	}
+	if code, _, stderr := runGrass(t, grass, env, "build", entry, "-o", entry); code != 1 ||
+		!strings.Contains(stderr, "refusing") {
+		t.Fatalf("build -o source: code=%d stderr=%q, want refusal", code, stderr)
+	}
+	if after, _ := os.ReadFile(entry); string(after) != string(before) {
+		t.Fatalf("entry source changed:\n%s", after)
+	}
+	if after, _ := os.ReadFile(lib); string(after) != string(libBefore) {
+		t.Fatalf("import source changed:\n%s", after)
+	}
+}
+
+// TestDocMarkdownInjectionAndMultiline (v3.25.1 LOWs): paths
+// and import strings containing backticks cannot break out of
+// their code spans, comment lines cannot become headings,
+// lists or fences, and a signature split across lines is
+// documented instead of silently omitted.
+func TestDocMarkdownInjectionAndMultiline(t *testing.T) {
+	f := parseDocFile("we`ird.grass",
+		"# # Not a heading\n# - not a list\n# 1. not ordered\n# ~~~\n"+
+			"fn wide(\n    alpha,\n    beta\n) => alpha + beta\n"+
+			"fn main() { print(wide(1, 2)) }\n")
+	if len(f.fns) != 2 || f.fns[0].name != "wide" ||
+		len(f.fns[0].params) != 2 || f.fns[0].params[1] != "beta" {
+		t.Fatalf("multiline signature lost: %+v", f.fns)
+	}
+	md := renderDoc("we`ird.grass", []docFile{f})
+	for _, bad := range []string{"\n# Not a heading", "\n- not a list",
+		"\n1. not ordered", "\n~~~\n", "## `we`ird.grass`"} {
+		if strings.Contains(md, bad) {
+			t.Fatalf("markdown injection %q in:\n%s", bad, md)
+		}
+	}
+	for _, want := range []string{"`fn wide(alpha, beta)`", "we`ird.grass"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("doc missing %q:\n%s", want, md)
+		}
+	}
+	// Import paths are data too: a backtick in the path string
+	// stays inside its code span.
+	g := parseDocFile("main.grass", "import \"a`b.grass\"\nfn main() { print(1) }\n")
+	md = renderDoc("main.grass", []docFile{g})
+	if strings.Contains(md, "- `a`b.grass`") || !strings.Contains(md, "a`b.grass") {
+		t.Fatalf("import path injection:\n%s", md)
 	}
 }

@@ -133,6 +133,7 @@ func diagnoseWithGrassc(path, text string) []diagnostic {
 	ctx, cancel := context.WithTimeout(context.Background(), lspDiagnoseTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, grassc, "diagnose", path)
+	setProcessGroupKill(cmd)
 	cmd.Stdin = strings.NewReader(text)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &limitedWriter{w: &stdout, left: lspMaxDiagnoseOutput}
@@ -389,6 +390,13 @@ func (s *lspServer) sendNotification(method string, params any) {
 // notification). Every malformed shape is answered or
 // dropped per JSON-RPC, never a panic.
 func (s *lspServer) handle(body []byte) (int, bool) {
+	// Duplicate keys are a parse error, never last-wins
+	// (v3.25.1): two "method"/"id" keys must not be read
+	// as whichever came second.
+	if err := checkDuplicateJSONKeys(body); err != nil {
+		s.sendError(nil, lspErrParse, "parse error: body is not valid JSON")
+		return 0, false
+	}
 	var value any
 	if err := json.Unmarshal(body, &value); err != nil {
 		s.sendError(nil, lspErrParse, "parse error: body is not valid JSON")

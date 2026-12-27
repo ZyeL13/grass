@@ -7,6 +7,7 @@ package main
 // verified before merge, no network path.
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -251,5 +252,44 @@ func TestRegistryAddDefaultLockAndReplace(t *testing.T) {
 	code, _, stderr = runGrass(t, bin, env, "run", main)
 	if code != 1 || !strings.Contains(stderr, "pins math@2.0.0") {
 		t.Fatalf("version mismatch code=%d stderr:\n%s", code, stderr)
+	}
+}
+
+// TestDuplicateJSONKeysRefused (v3.25.1 LOW): every JSON file
+// the CLI trusts — grass.lock, the registry index, the test
+// cache — refuses duplicate object keys at any level instead
+// of silently keeping the last, matching grassc's strict
+// lock reader and the contract preview scan. An LSP message
+// with a duplicate key is a parse error, never last-wins.
+func TestDuplicateJSONKeysRefused(t *testing.T) {
+	work := t.TempDir()
+	lock := writeFile(t, work, "grass.lock",
+		`{"version":1,"version":2,"entry":"main.grass","files":[]}`+"\n")
+	if _, err := parseLockFile(lock); err == nil ||
+		!strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("lock duplicate key: err=%v", err)
+	}
+	reg := filepath.Join(work, "registry")
+	if err := os.MkdirAll(reg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, reg, "registry.json",
+		`{"version":1,"packages":[{"name":"math","name":"evil","version":"1.0.0","path":"math.grass","sha256":"`+
+			strings.Repeat("0", 64)+`"}]}`+"\n")
+	if _, _, err := loadRegistry(reg); err == nil ||
+		!strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("registry duplicate key: err=%v", err)
+	}
+	cache := writeFile(t, work, ".grass-test-cache.json",
+		`{"version":1,"grass":"`+version+`","tests":{"a.grass":"`+
+			strings.Repeat("0", 64)+`","a.grass":"`+strings.Repeat("1", 64)+`"}}`+"\n")
+	if got := loadTestCache(cache); len(got) != 0 {
+		t.Fatalf("cache duplicate key accepted: %v", got)
+	}
+	var out strings.Builder
+	s := &lspServer{out: bufio.NewWriter(&out), docs: map[string]*lspDocument{}}
+	s.handle([]byte(`{"jsonrpc":"2.0","id":1,"id":2,"method":"initialize","params":{}}`))
+	if !strings.Contains(out.String(), "parse error") {
+		t.Fatalf("lsp duplicate key: out=%q, want parse error", out.String())
 	}
 }
