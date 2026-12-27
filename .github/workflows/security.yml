@@ -3,9 +3,12 @@ name: Security
 # Static analysis (CodeQL) + dependency advisories
 # (cargo audit), separate from ci.yml so the test gate
 # stays exactly what it was. The weekly schedule is the
-# point of the split: a new RustSec advisory or CodeQL
-# query must fail against unchanged code too, not only
-# on the next push.
+# point of the split: a new RustSec advisory fails
+# against unchanged code too, not only on the next
+# push. CodeQL is advisory-only: alerts land in the
+# Security tab for triage and do not fail this
+# workflow; a green badge says the scan ran, not that
+# it found nothing.
 on:
   push:
     branches: [main]
