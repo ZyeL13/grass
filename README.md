@@ -55,7 +55,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.27.0**. Repo:
+Current version: **v3.27.1**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -1207,7 +1207,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.27.0
+ -- 🌱 --  grass 3.27.1
   / | \   growing something reliable
 
 grass test
@@ -1715,8 +1715,19 @@ is bounded by the evidence:
   exports, files without `pub` stay legacy-export-all,
   private functions never collide across files and
   shadow same-named exported imports at home only.
-  Phone v3.27.0 NOT VERIFIED (expect banner v3.27.0,
-  Rust 332, Go 86, harness 618/618 `rss`).
+  Phone v3.27.0 RED (Rust 330/332: one transient
+  loopback fetch failure in the HTTP leak gate, and
+  hardlink creation denied by Android/Termux SELinux;
+  BUILD-REPORT §93). v3.27.1 fixes both honestly: the
+  leak gate retries a transport error a bounded number
+  of times while still fetching and dropping exactly
+  1000 successful 64 KiB bodies, the test server no
+  longer dies on a transient accept error, RSS-capped
+  failures surface their stderr, and the hardlink
+  sub-cases are OUT-OF-CLAIM (loud, not skipped) only
+  where link() itself is denied. Phone v3.27.1 NOT
+  VERIFIED (expect banner v3.27.1, Rust 333, Go 86,
+  harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,

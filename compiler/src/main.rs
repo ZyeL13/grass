@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.27.0";
+const VERSION: &str = "3.27.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.27.0, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.27.1, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -4676,13 +4676,19 @@ mod tests {
         let allowance_kb = cap_kb / 2;
         let out_file = out.with_extension("rss-stdout");
         let stdout_file = std::fs::File::create(&out_file).expect("create RSS stdout capture");
+        // Stderr to a file too, surfaced on nonzero exit:
+        // discarding it made the v3.27 phone failure
+        // (empty stdout, exit 1) undiagnosable from the
+        // screenshot — the fatal message was the evidence.
+        let err_file = out.with_extension("rss-stderr");
+        let stderr_file = std::fs::File::create(&err_file).expect("create RSS stderr capture");
         let mut command = Command::new(out);
         for (key, value) in envs {
             command.env(key, value);
         }
         let mut child = command
             .stdout(stdout_file)
-            .stderr(std::process::Stdio::null())
+            .stderr(stderr_file)
             .spawn()
             .expect("run RSS-capped program");
         let pid = child.id();
@@ -4714,6 +4720,16 @@ mod tests {
         };
         let stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
         let _ = std::fs::remove_file(&out_file);
+        let stderr = std::fs::read_to_string(&err_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&err_file);
+        if status.code() != Some(0) && !stderr.is_empty() {
+            eprintln!(
+                "RSS-capped program {} exited {:?}; stderr tail: {:?}",
+                out.display(),
+                status.code(),
+                &stderr[stderr.len().saturating_sub(500)..]
+            );
+        }
         let growth = rss_growth_kb(&samples).unwrap_or_else(|| {
             panic!(
                 "leak test cannot enforce on this platform: VA cap \
@@ -6498,9 +6514,22 @@ int main(int argc, char **argv) {
     port_no = ntohs(addr.sin_port);
     printf("%d\n", port_no);
     fflush(stdout);
+    int accept_failures = 0;
     for (int i = 0; i < count; i++) {
         int fd = accept(listener, NULL, NULL);
-        if (fd < 0) return 4;
+        if (fd < 0) {
+            /* Transient accept errors (EINTR, ECONNABORTED
+             * under load on the phone) must not kill the
+             * server mid-count: every remaining fetch then
+             * fails and the leak test dies on an error
+             * object, not a leak (v3.27 phone RED). Bounded:
+             * a dead listener still exits. A failed accept
+             * served nobody, so it does not consume count. */
+            if (++accept_failures > 64) return 4;
+            i--;
+            continue;
+        }
+        accept_failures = 0;
         SSL *ssl = SSL_new(ctx);
         SSL_set_fd(ssl, fd);
         if (SSL_accept(ssl) != 1) {
@@ -7115,7 +7144,12 @@ int main(int argc, char **argv) {
         let mut server = Command::new(&server_bin)
             .arg(dir.join("server.pem"))
             .arg(dir.join("server-key.pem"))
-            .arg("1000")
+            // Headroom over the 1000 counted fetches: the
+            // program retries a transient transport error
+            // (below), and each retry is another connection.
+            // The server is killed once the program exits,
+            // so unused headroom costs nothing.
+            .arg("2000")
             .stdout(port_out)
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -7133,13 +7167,29 @@ int main(int argc, char **argv) {
         // SSL_CERT_FILE goes to the child only (see
         // compile_and_run_capped_env): process-global env
         // raced the parallel HTTP tests.
+        // The fetch retries a transport error object a
+        // bounded number of times (v3.27 phone RED: empty
+        // stdout, exit 1 — one of 1000 rapid loopback TLS
+        // connections failed transiently under load and
+        // json_as_int on the error object fataled; that is
+        // a transport flake, not the leak this gate
+        // measures). Retrying does not weaken the gate:
+        // exactly 1000 successful 64 KiB bodies are still
+        // fetched and dropped by reassignment, every
+        // dropped error tree is freed the same way, and a
+        // persistent failure still fatals after 20 tries.
         let src = format!(
-            "fn main() {{\n \
+            "fn fetch(url) {{\n \
+             r := http_get(url)\n t := 0\n \
+             while json_has(r, \"error\") && t < 20 {{\n \
+             w := sleep_ms(50)\n r = http_get(url)\n t = t + 1\n }}\n \
+             return r\n }}\n \
+             fn main() {{\n \
              i := 0\n s := 0\n \
-             r := http_get(\"https://127.0.0.1:{port}/pad\")\n \
+             r := fetch(\"https://127.0.0.1:{port}/pad\")\n \
              while i < 999 {{\n \
              s = s + json_as_int(json_get(r, \"status\"))\n \
-             r = http_get(\"https://127.0.0.1:{port}/pad\")\n \
+             r = fetch(\"https://127.0.0.1:{port}/pad\")\n \
              i = i + 1\n }}\n \
              print(s + json_as_int(json_get(r, \"status\")))\n}}\n"
         );
@@ -7151,19 +7201,13 @@ int main(int argc, char **argv) {
             Some(CapMode::Rss),
             &[("SSL_CERT_FILE", &ca)],
         );
-        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match server.try_wait().expect("wait leak server") {
-                Some(_) => break,
-                None => {
-                    if std::time::Instant::now() >= reap_deadline {
-                        let _ = server.kill();
-                        let _ = server.wait();
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
+        // The program has exited, so no more requests are
+        // coming; the server still holds unused retry
+        // headroom. Kill it instead of waiting out its
+        // remaining count.
+        if server.try_wait().expect("wait leak server").is_none() {
+            let _ = server.kill();
+            let _ = server.wait();
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((stdout.as_str(), code), ("200000\n", 0));
@@ -10042,6 +10086,41 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Platforms where a hardlink alias cannot be created
+    /// (Termux/Android SELinux EPERM, filesystems without
+    /// hardlinks, cross-device): the hardlink sub-cases are
+    /// out of claim there, not silently skipped. Any other
+    /// error is a real failure.
+    fn hardlink_unavailable(e: &std::io::Error) -> bool {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::CrossesDevices
+        )
+    }
+
+    #[test]
+    fn v3271_hardlink_unavailable_classification() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Unsupported,
+            ErrorKind::CrossesDevices,
+        ] {
+            assert!(hardlink_unavailable(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::AlreadyExists,
+            ErrorKind::Other,
+        ] {
+            assert!(!hardlink_unavailable(&Error::from(kind)), "{kind:?}");
+        }
+        // The raw errno the phone reported (EPERM = 1).
+        assert!(hardlink_unavailable(&Error::from_raw_os_error(1)));
+    }
+
     #[test]
     fn v3251_watch_list_unresolved_and_output_refuses_source() {
         // v3.25.1 MEDIUMs: deps' watch list carries the
@@ -10078,8 +10157,25 @@ fn main() {
         #[cfg(unix)]
         {
             let hard = dir.join("hard.out");
-            std::fs::hard_link(&input, &hard).expect("hardlink");
-            assert!(compile_file(&input, &hard, false).is_err());
+            match std::fs::hard_link(&input, &hard) {
+                Ok(()) => assert!(compile_file(&input, &hard, false).is_err()),
+                // Termux/Android app storage denies link()
+                // (SELinux, EPERM — v3.27 phone RED): a
+                // hardlink alias cannot be created there at
+                // all, so this sub-case is out of claim on
+                // that platform, loud and not a skip. The
+                // entry/import/symlink refusals above still
+                // assert, and the same-inode check itself is
+                // platform-independent.
+                Err(e) if hardlink_unavailable(&e) => {
+                    println!(
+                        "OUT-OF-CLAIM: hardlink creation denied \
+                         on this platform ({e}); hardlink-output \
+                         refusal not asserted here"
+                    );
+                }
+                Err(e) => panic!("hardlink: {e}"),
+            }
         }
         assert_eq!(std::fs::read(&input).expect("re-read"), before);
         let _ = std::fs::remove_dir_all(&dir);

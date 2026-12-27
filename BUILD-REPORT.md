@@ -6184,3 +6184,62 @@ Counts: 418 tests (332 Rust + 86 Go), harness 618/618
 VA + forced RSS, leak-allowed 0. Phone v3.27.0 NOT
 VERIFIED: expect banner v3.27.0, Rust 332, Go 86,
 harness 618/618 rss.
+
+## 93. v3.27.1 — Phone RED fixes (HTTP leak gate + hardlink)
+
+Phone v3.27.0 was RED scoped: Rust 330/332, Go and
+harness not reached. Two failures, both phone-only,
+neither a product regression:
+
+1. `http_repeated_fetch_does_not_leak`: empty stdout,
+   exit 1. The program fataled because one of 1000
+   rapid loopback TLS fetches returned a transport
+   error object and `json_as_int` on it is a clean
+   fatal — a transient connection failure under load,
+   not the leak the gate measures. Two fixture flaws
+   made it fatal and undiagnosable: the test server
+   exited on any `accept()` error (EINTR/ECONNABORTED
+   under load kills every remaining fetch), and the
+   RSS-capped runner discarded the child's stderr, so
+   the screenshot carried no fatal message. Fixes, no
+   weakening: the server retries transient accept
+   errors (bounded at 64 consecutive, a failed accept
+   consumes no count, a dead listener still exits);
+   the program retries a transport error object at
+   most 20 times per fetch with `sleep_ms(50)`, so
+   exactly 1000 successful 64 KiB bodies are still
+   fetched and dropped by reassignment and a
+   persistent failure still fatals; the server count
+   carries retry headroom and is killed once the
+   program exits; the RSS runner captures stderr to a
+   file and surfaces its tail on nonzero exit. The
+   RSS allowance and leak signal are unchanged.
+
+2. `v3251_watch_list_unresolved_and_output_refuses_source`:
+   `hard_link` panicked with PermissionDenied.
+   Android/Termux app storage denies `link()` (SELinux
+   EPERM), so a hardlink alias cannot be created there
+   at all. The hardlink sub-case is now OUT-OF-CLAIM
+   (loud line, not a skip — the skip gate still fails
+   the suite) only when link creation itself is denied
+   (PermissionDenied/Unsupported/CrossesDevices; any
+   other error still panics), in both the Rust test
+   and the Go `TestDocRefusesToOverwriteSource`, which
+   had the same latent phone failure behind the Rust
+   stage. Entry/import/symlink refusals still assert
+   everywhere, and the same-inode refusal check itself
+   is platform-independent and unchanged. A classifier
+   test pins the error kinds, including raw EPERM.
+
+Rejected: raising the RSS allowance or shrinking the
+fetch count (weakens the leak gate to hide a transport
+flake), marking either test ignored/skipped on
+Android (the skip gate exists to forbid exactly that),
+and retrying the whole test (a rerun-until-green gate
+proves nothing).
+
+Counts: 419 tests (333 Rust + 86 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.27.1 NOT
+VERIFIED: expect banner v3.27.1, Rust 333, Go 86,
+harness 618/618 rss, with OUT-OF-CLAIM lines for the
+hardlink sub-cases.

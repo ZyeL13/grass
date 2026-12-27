@@ -4,9 +4,12 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -133,11 +136,27 @@ func TestDocRefusesToOverwriteSource(t *testing.T) {
 	}
 	lib := filepath.Join(work, "math.grass")
 	libBefore, _ := os.ReadFile(lib)
+	outs := []string{entry, lib}
 	hard := filepath.Join(work, "hard.md")
 	if err := os.Link(entry, hard); err != nil {
-		t.Fatal(err)
+		// Termux/Android app storage denies link()
+		// (SELinux EPERM, v3.27 phone RED): a hardlink
+		// alias cannot be created there, so that sub-case
+		// is out of claim on that platform — loud, not a
+		// skip; entry/import refusals still assert.
+		if errors.Is(err, fs.ErrPermission) ||
+			errors.Is(err, syscall.EPERM) ||
+			errors.Is(err, syscall.ENOSYS) ||
+			errors.Is(err, syscall.EOPNOTSUPP) ||
+			errors.Is(err, syscall.EXDEV) {
+			t.Logf("OUT-OF-CLAIM: hardlink creation denied on this platform (%v); hardlink-output refusal not asserted here", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else {
+		outs = append(outs, hard)
 	}
-	for _, out := range []string{entry, lib, hard} {
+	for _, out := range outs {
 		code, _, stderr := runGrass(t, grass, env, "doc", entry, "-o", out)
 		if code != 1 || !strings.Contains(stderr, "refusing") {
 			t.Fatalf("doc -o %s: code=%d stderr=%q, want refusal", out, code, stderr)

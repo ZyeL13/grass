@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.27.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.27.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -985,7 +985,21 @@ file `pub`, REPL kenal chunk `pub fn`, LSP detail
 banner v3.27.0, Rust 332, Go 86, harness 618/618
 rss). Detail: §92.
 
-**Yang belum:** verifikasi HP v3.27.0;
+**v3.27.1 — phone RED fixes:** HP v3.27.0 merah
+(Rust 330/332): satu fetch loopback transient gagal di
+gate leak HTTP, dan `link()` ditolak SELinux
+Android/Termux. Fix jujur: gate leak retry transport
+error bounded tapi tetap 1000 body 64 KiB sukses yang
+di-fetch + di-drop, server tes nggak mati kena accept
+error transient, kegagalan RSS-capped nampilin
+stderr-nya, sub-case hardlink OUT-OF-CLAIM (loud,
+bukan skip) hanya di platform yang `link()`-nya
+ditolak. 419 tes (333 Rust + 86 Go), harness 618/618.
+HP v3.27.1 belum terverifikasi (expect banner
+v3.27.1, Rust 333, Go 86, harness 618/618 rss).
+Detail: §93.
+
+**Yang belum:** verifikasi HP v3.27.1;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan); array/map/JSON di
 target wasm (subset inti dulu, dinyatakan).

@@ -418,6 +418,15 @@ exports everything as before, private functions stay
 inside their file. Nothing to install. Phone v3.27.0
 NOT VERIFIED (418 tests + 618-program harness;
 expect banner v3.27.0, Rust 332, Go 86, harness
+618/618 `rss`). Phone v3.27.0 was RED (Rust 330/332);
+v3.27.1 fixes the two phone-only failures (BUILD-REPORT
+§93): the HTTP leak gate retries a transient loopback
+transport error a bounded number of times, and the
+hardlink sub-cases are OUT-OF-CLAIM where Android
+denies link() — expect an OUT-OF-CLAIM line for those
+on the phone, not a failure and not a skip. Phone
+v3.27.1 NOT VERIFIED (419 tests + 618-program harness;
+expect banner v3.27.1, Rust 333, Go 86, harness
 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
