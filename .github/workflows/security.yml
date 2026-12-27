@@ -1,0 +1,152 @@
+name: Security
+
+# Static analysis (CodeQL) + dependency advisories
+# (cargo audit), separate from ci.yml so the test gate
+# stays exactly what it was. The weekly schedule is the
+# point of the split: a new RustSec advisory or CodeQL
+# query must fail against unchanged code too, not only
+# on the next push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays 03:17 UTC. Off the hour on purpose: the
+    # top of the hour is when scheduled runs queue.
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    name: cargo audit (compiler/Cargo.lock)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Same pinned toolchain as ci.yml, so `cargo
+      # audit` dispatch and the registry config exist
+      # instead of depending on whatever the runner
+      # image happens to preinstall. No components:
+      # nothing is compiled in this job.
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-21
+        with:
+          toolchain: "1.100.1"
+
+      # Prebuilt cargo-audit, version pinned like every
+      # other action here (SHA) and tool in this repo
+      # (rust-version, Cargo.lock). Bump deliberately:
+      # a new cargo-audit can add advisory kinds, and
+      # that change should land in a reviewed commit,
+      # not silently on a Monday schedule run.
+      - name: Install cargo-audit 0.23.0
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-audit@0.23.0
+
+      # Exit code is the gate. --deny warnings makes
+      # unmaintained / unsound / notice advisories
+      # fail too, not only known vulnerabilities: the
+      # locked tree is clean on all of them today
+      # (BUILD-REPORT section 91), so a warning is a
+      # change worth a human decision, and ignoring
+      # one later takes an explicit, reviewed
+      # .cargo/audit.toml entry with a reason. The Go
+      # CLI has no equivalent step: go.mod declares
+      # zero dependencies, so there is no lockfile to
+      # audit; CodeQL below covers the Go source.
+      - name: Audit locked Rust dependencies
+        run: |
+          cargo-audit --version
+          cargo audit --file compiler/Cargo.lock --deny warnings
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      # Uploading SARIF to code scanning is the only
+      # write any job in this repo gets. actions: read
+      # is what codeql-action asks for on private
+      # repos; harmless on a public one, kept so the
+      # workflow does not break if visibility changes.
+      security-events: write
+      contents: read
+      actions: read
+    strategy:
+      # One language failing extraction must not hide
+      # the other three verdicts.
+      fail-fast: false
+      matrix:
+        include:
+          # Rust and C/C++ extract from source
+          # (build-mode none is supported for both);
+          # the five embedded C runtimes in
+          # compiler/src/*_runtime.c are the c-cpp
+          # target, not a C build system.
+          - language: rust
+            build-mode: none
+          - language: c-cpp
+            build-mode: none
+          # The workflow files themselves: unpinned
+          # actions, over-broad permissions, script
+          # injection through event fields.
+          - language: actions
+            build-mode: none
+          # Go has no none mode; it needs a real build
+          # for the extractor to observe (manual step
+          # below, because the module lives in
+          # cmd/grass, not the repo root, so autobuild
+          # would be guessing).
+          - language: go
+            build-mode: manual
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: cmd/grass/go.mod
+          cache: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
+
+      # Manual Go build for the extractor. `go vet`
+      # after `go build` so the _test.go files are
+      # type-checked (and therefore extracted) too;
+      # vet already runs as a lint in ci.yml, so a
+      # vet failure here is a real failure, not noise
+      # invented by this workflow.
+      - name: Build Go (manual, for CodeQL)
+        if: matrix.language == 'go'
+        run: |
+          cd cmd/grass
+          go build ./...
+          go vet ./...
+
+      # Alerts land in the Security tab; they do not
+      # fail this job by themselves. Extraction or
+      # upload failure does. Triage is a human step:
+      # a red X here means "no verdict", never
+      # "vulnerabilities found" and never "clean".
+      - name: Analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
