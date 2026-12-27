@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.25.1"
+const version = "3.25.2"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -244,7 +244,8 @@ func runGrasscContext(ctx context.Context, input, output, mode, policyPath, targ
 		args = append(args, "--policy", policyPath)
 	}
 	cmd := exec.CommandContext(ctx, grassc, args...)
-	if ctx != context.Background() {
+	grouped := ctx != context.Background()
+	if grouped {
 		setProcessGroupKill(cmd)
 	}
 	// JSON diagnostics come on stdout; anything else (linker chatter,
@@ -252,7 +253,7 @@ func runGrasscContext(ctx context.Context, input, output, mode, policyPath, targ
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runMaybeGroupCommand(cmd, grouped); err != nil {
 		// Non-zero exit: try the JSON first — that is the designed path.
 		var doc diagnosticsDoc
 		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
@@ -1102,13 +1103,14 @@ func depsFilesDiag(ctx context.Context, input string) ([]string, []string, []dia
 		return nil, nil, []diagnostic{{File: input, Message: err.Error()}}, false
 	}
 	cmd := exec.CommandContext(ctx, grassc, "deps", input)
-	if ctx != context.Background() {
+	grouped := ctx != context.Background()
+	if grouped {
 		setProcessGroupKill(cmd)
 	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runMaybeGroupCommand(cmd, grouped); err != nil {
 		var doc diagnosticsDoc
 		if jerr := json.Unmarshal([]byte(stdout.String()), &doc); jerr == nil && len(doc.Diagnostics) > 0 {
 			return nil, nil, doc.Diagnostics, false
@@ -1908,7 +1910,7 @@ func cmdTest(args []string) int {
 		var buf strings.Builder
 		cmd.Stdout = &limitedWriter{w: &buf, left: 64 * 1024}
 		cmd.Stderr = cmd.Stdout
-		runErr := cmd.Run()
+		runErr := runGroupCommand(cmd)
 		cancel()
 		elapsed := fmt.Sprintf("%.2fs", time.Since(start).Seconds())
 		if runErr == nil {

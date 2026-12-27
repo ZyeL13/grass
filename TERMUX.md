@@ -389,6 +389,14 @@ symlink repoints, doc/build refuse to overwrite a
 source. Phone v3.25.1 NOT VERIFIED (405 tests +
 618-program harness; expect banner v3.25.1,
 Rust 321, Go 84, harness 618/618 `rss`).
+v3.25.2 is an audit-fix release (BUILD-REPORT §89):
+watch group kills escalate until the group is empty
+(a SIGTERM-trapping depth-2 grandchild is SIGKILLed,
+not orphaned), plus doc title/param-comment and
+case-variant duplicate-JSON-key LOWs. Phone v3.25.2
+NOT VERIFIED (406 tests + 618-program harness;
+expect banner v3.25.2, Rust 321, Go 85, harness
+618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

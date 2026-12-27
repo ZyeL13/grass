@@ -623,10 +623,68 @@ func TestWatchKillReachesExecChild(t *testing.T) {
 	stopWatchBinary(t, cmd, done)
 }
 
+// TestWatchKillReachesTermTrappingGrandchild (v3.25.2
+// MEDIUM): depth-2 — the exec child's own child traps
+// SIGTERM. The leader and the exec child die on the group
+// SIGTERM, so Stop used to return on the leader's exit
+// before ever sending the group SIGKILL, orphaning the
+// grandchild to init on rerun and on watch SIGTERM alike.
+// Stop must escalate until the whole group is gone. The
+// same remainder rule covers a program that exits on its
+// own leaving a trapping grandchild behind, and a managed
+// command (test/REPL/lsp shape) whose leader exits first.
+func TestWatchKillReachesTermTrappingGrandchild(t *testing.T) {
+	work := t.TempDir()
+	grass := buildGrass(t, work)
+	grassc := findGrasscForTest(t)
+	grandPid := filepath.Join(work, "grandchild.pid")
+	spawn := "sh -c 'trap \\\"\\\" TERM; echo $$ > " + grandPid +
+		"; while true; do sleep 1; done' & sleep 30"
+	entry := writeFile(t, work, "main.grass",
+		"fn main() {\n"+
+			"    r := exec(\"sh\", [\"-c\", \""+spawn+"\"])\n"+
+			"    print(\"exec-done\")\n}\n")
+	cmd, outPath, errPath, done, _ := startWatchBinary(t, grass, grassc, work, entry)
+	grand := waitPidFile(t, grandPid)
+	t.Cleanup(func() { _ = syscall.Kill(grand, syscall.SIGKILL) })
+
+	// Rerun: the grandchild must not survive it.
+	writeFile(t, work, "main.grass", "fn main() { print(\"changed\") }\n")
+	waitWatchContent(t, outPath, errPath, "changed\n", 1)
+	waitPidDead(t, grand, "TERM-trapping grandchild survived watch rerun")
+	stopWatchBinary(t, cmd, done)
+
+	// Natural exit leaving a trapping grandchild: watch
+	// reaps the remainder instead of orphaning it.
+	if err := os.Remove(grandPid); err != nil {
+		t.Fatal(err)
+	}
+	// The outer shell waits for the pid file before
+	// exiting: without that handshake, under suite load
+	// the leader can exit and watch's group TERM can
+	// land before the grandchild is even scheduled to
+	// install its trap and write the pid.
+	writeFile(t, work, "main.grass",
+		"fn main() {\n"+
+			"    r := exec(\"sh\", [\"-c\", \"sh -c 'trap \\\"\\\" TERM; echo $$ > "+
+			grandPid+"; while true; do sleep 1; done' >/dev/null 2>&1 & "+
+			"while [ ! -s "+grandPid+" ]; do sleep 1; done; echo spawned\"])\n"+
+			"    print(\"main-done\")\n}\n")
+	cmd, outPath, errPath, done, _ = startWatchBinary(t, grass, grassc, work, entry)
+	grand = waitPidFile(t, grandPid)
+	t.Cleanup(func() { _ = syscall.Kill(grand, syscall.SIGKILL) })
+	waitWatchContent(t, outPath, errPath, "main-done\n", 1)
+	waitPidDead(t, grand, "TERM-trapping grandchild survived program exit")
+	stopWatchBinary(t, cmd, done)
+}
+
 // waitPidFile polls for a pid written by a spawned child.
+// The bound matches waitWatchContent's: under parallel
+// suite load a compile can take well past 20s on a
+// small machine, and the pid only appears after it.
 func waitPidFile(t *testing.T, path string) int {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		if raw, err := os.ReadFile(path); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
@@ -641,9 +699,11 @@ func waitPidFile(t *testing.T, path string) int {
 }
 
 // waitPidDead polls until pid is gone (ESRCH) or fails.
+// The bound covers the kill grace plus suite-load
+// scheduling delay, not just the grace itself.
 func waitPidDead(t *testing.T, pid int, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return

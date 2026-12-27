@@ -138,7 +138,7 @@ func diagnoseWithGrassc(path, text string) []diagnostic {
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &limitedWriter{w: &stdout, left: lspMaxDiagnoseOutput}
 	cmd.Stderr = &limitedWriter{w: &stderr, left: 64 * 1024}
-	runErr := cmd.Run()
+	runErr := runGroupCommand(cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		return []diagnostic{{File: path, Message: fmt.Sprintf(
 			"diagnostics timed out after %s (grassc diagnose killed); the buffer may be pathological — grass check on the saved file gives the same front-end answer without the LSP deadline",

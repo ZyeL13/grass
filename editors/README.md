@@ -57,9 +57,9 @@ comments/brackets/auto-closing/indentation, snippets).
 It is **not published to the Marketplace**. Install
 locally by packaging a `.vsix`
 (`cd editors/vscode && npx @vscode/vsce package`, then
-`code --install-extension grass-3.25.1.vsix`) or by
+`code --install-extension grass-3.25.2.vsix`) or by
 copying the folder to
-`~/.vscode/extensions/zyel.grass-3.25.1` and restarting
+`~/.vscode/extensions/zyel.grass-3.25.2` and restarting
 VS Code. Full scope and limits:
 `editors/vscode/README.md`. Note it does not start
 LSP-lite: VS Code needs client code for that, which

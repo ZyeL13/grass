@@ -951,7 +951,7 @@ func makeReplRunner(grassc, dir string, compileTimeout, runTimeout time.Duration
 		stderr := &cappedBuffer{cap: 64 * 1024}
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
-		err := cmd.Run()
+		err := runGroupCommand(cmd)
 		timedOut, interrupted := replPhaseError(ctx, err)
 		cancel()
 		if timedOut || interrupted {
@@ -980,7 +980,7 @@ func makeReplRunner(grassc, dir string, compileTimeout, runTimeout time.Duration
 		errW := newMarkerWriter(marker, replMaxOutputBytes)
 		run.Stdout = outW
 		run.Stderr = errW
-		err = run.Run()
+		err = runGroupCommand(run)
 		timedOut, interrupted = replPhaseError(ctx, err)
 		// Runtime messages name the generated file by its temp
 		// path; show the session name instead (:show prints it).

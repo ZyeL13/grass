@@ -292,4 +292,31 @@ func TestDuplicateJSONKeysRefused(t *testing.T) {
 	if !strings.Contains(out.String(), "parse error") {
 		t.Fatalf("lsp duplicate key: out=%q, want parse error", out.String())
 	}
+	// Case variants (v3.25.2 LOW): Go's struct decoder
+	// matches fields case-insensitively, so "Version" and
+	// "version" are one field read last-wins — a duplicate
+	// in every way that matters at a trust boundary.
+	for _, raw := range []string{
+		`{"version":1,"Version":2,"entry":"main.grass","files":[]}`,
+		`{"VERSION":1,"version":2,"entry":"main.grass","files":[]}`,
+		`{"version":1,"entry":"main.grass","files":[{"path":"a.grass","Path":"b.grass","sha256":"` +
+			strings.Repeat("0", 64) + `","bytes":1}]}`,
+	} {
+		if err := checkDuplicateJSONKeys([]byte(raw)); err == nil ||
+			!strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("case-variant duplicate accepted: %s (err=%v)", raw, err)
+		}
+	}
+	lock2 := writeFile(t, work, "grass2.lock",
+		`{"version":1,"Version":2,"entry":"main.grass","files":[]}`+"\n")
+	if _, err := parseLockFile(lock2); err == nil ||
+		!strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("lock case-variant duplicate key: err=%v", err)
+	}
+	// The contract preview scan is the same class.
+	if err := scanContractJSON([]byte(
+		`{"chain_id":56,"Chain_Id":1,"to":"0x0000000000000000000000000000000000000001","value_wei":"0"}`)); err == nil ||
+		!strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("contract case-variant duplicate field: err=%v", err)
+	}
 }

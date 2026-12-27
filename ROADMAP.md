@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.25.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.25.2), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -925,7 +925,22 @@ harness 618/618. HP v3.25.1 belum terverifikasi
 (expect banner v3.25.1, Rust 321, Go 84, harness
 618/618 rss). Detail: §88.
 
-**Yang belum:** verifikasi HP v3.25.1;
+**v3.25.2 — audit fix (1 MEDIUM + LOW):** kill
+process group eskalasi sampai group kosong, bukan
+cuma sampai leader mati — grandchild depth-2 yang
+trap SIGTERM sekarang kena SIGKILL, nggak orphan,
+di rerun watch, SIGTERM watch, program exit sendiri,
+dan sisa group test/REPL/LSP. LOW: newline di judul
+doc (nama file) nggak bisa injeksi heading, komentar
+di parameter list multiline nggak lagi nge-drop
+param setelahnya, duplicate JSON key case-variant
+(`Version` vs `version`) ditolak di trust boundary
+yang sama + contract preview. 406 tes (321 Rust +
+85 Go), harness 618/618. HP v3.25.2 belum
+terverifikasi (expect banner v3.25.2, Rust 321,
+Go 85, harness 618/618 rss). Detail: §89.
+
+**Yang belum:** verifikasi HP v3.25.2;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan); array/map/JSON di
 target wasm (subset inti dulu, dinyatakan).

@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 // Watch process-group fallback (v3.22) for platforms without the
@@ -21,4 +22,15 @@ func killProcessGroup(pid int, sig os.Signal) error {
 		return err
 	}
 	return proc.Signal(sig)
+}
+
+// processGroupAlive on the fallback shape can only see
+// the leader itself; children are out of reach here, as
+// stated above.
+func processGroupAlive(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return proc.Signal(syscall.Signal(0)) == nil
 }

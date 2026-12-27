@@ -47,7 +47,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.25.1**. Repo:
+Current version: **v3.25.2**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -1179,7 +1179,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.25.1
+ -- 🌱 --  grass 3.25.2
   / | \   growing something reliable
 
 grass test
@@ -1432,7 +1432,7 @@ byte-identical (encoded in memory, written via temp + rename).
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **405 automated tests** (321 Rust + 84 Go) plus a
+- **406 automated tests** (321 Rust + 85 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1664,7 +1664,17 @@ is bounded by the evidence:
   gate allowlist, duplicate-JSON-key and REPL
   exact-cap-line fixes. Phone v3.25.1 NOT VERIFIED
   (expect banner v3.25.1, Rust 321, Go 84, harness
-  618/618 `rss`).
+  618/618 `rss`). v3.25.2 closes the residual
+  watch-orphan MEDIUM (BUILD-REPORT §89): group kills
+  escalate until the group is empty, so a depth-2
+  grandchild trapping SIGTERM is SIGKILLed instead of
+  orphaned, on rerun, on watch SIGTERM, after natural
+  program exit, and after managed test/REPL/LSP
+  commands; plus doc title-newline and multiline
+  param-comment LOWs and case-variant duplicate JSON
+  keys refused at the same trust boundaries. Phone
+  v3.25.2 NOT VERIFIED (expect banner v3.25.2,
+  Rust 321, Go 85, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1834,7 +1844,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-405 automated tests (321 Rust + 84 Go) plus the 618-program proof
+406 automated tests (321 Rust + 85 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

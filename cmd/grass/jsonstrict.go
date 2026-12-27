@@ -5,6 +5,12 @@
 // grassc's strict lock reader refuses the same file. Every
 // JSON document the CLI trusts is scanned with this first:
 // duplicate keys at any level are an error, never last-wins.
+// Case variants count as duplicates (v3.25.2 LOW): Go's
+// struct decoder matches fields case-insensitively, so
+// "Version" and "version" are one field read last-wins.
+// The stated cost: map keys differing only by case (two
+// test-cache paths, say) are refused too — for the cache
+// that fails safe to a rerun, never to a forged pass.
 // (Grass programs' own json_parse keeps its documented
 // last-wins language semantics; this is about files and
 // protocol messages the tool itself acts on.)
@@ -15,7 +21,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 )
+
+// foldJSONKey is the duplicate-detection normal form:
+// case-folded, with the two extra equivalences Go's
+// struct field matching applies (long s folds to s, the
+// Kelvin sign to k — strings.ToLower already maps the
+// latter). Anything the decoder could read as the same
+// field folds to the same string here.
+func foldJSONKey(key string) string {
+	return strings.ReplaceAll(strings.ToLower(key), "ſ", "s")
+}
 
 // checkDuplicateJSONKeys reports the first duplicated
 // object key in one JSON value, or a syntax error. Depth is
@@ -60,10 +77,10 @@ func scanJSONValue(dec *json.Decoder, depth int) error {
 			if !ok {
 				return fmt.Errorf("not valid JSON: object key is not a string")
 			}
-			if seen[key] {
+			if seen[foldJSONKey(key)] {
 				return fmt.Errorf("duplicate key %q", key)
 			}
-			seen[key] = true
+			seen[foldJSONKey(key)] = true
 			if err := scanJSONValue(dec, depth+1); err != nil {
 				return err
 			}

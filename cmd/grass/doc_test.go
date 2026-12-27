@@ -188,4 +188,24 @@ func TestDocMarkdownInjectionAndMultiline(t *testing.T) {
 	if strings.Contains(md, "- `a`b.grass`") || !strings.Contains(md, "a`b.grass") {
 		t.Fatalf("import path injection:\n%s", md)
 	}
+	// Title newline (v3.25.2 LOW): a newline is legal in a
+	// filename, and the entry base name is the H1 — it must
+	// not break out into a second heading.
+	md = renderDoc("evil\n# Injected.grass", []docFile{g})
+	if strings.Contains(md, "\n# Injected") {
+		t.Fatalf("title newline injection:\n%s", md)
+	}
+	// Multiline param comments (v3.25.2 LOW): a # comment
+	// inside the parameter list documents neither itself nor
+	// a dropped parameter — params after it survive, and a
+	// ')' or ',' inside the comment does not end or split
+	// the list.
+	h := parseDocFile("x.grass",
+		"fn f(\n    alpha, # first ) param, really\n    beta # second\n) => alpha + beta\n"+
+			"fn g( # only a comment )\n    gamma\n) => gamma\n")
+	if len(h.fns) != 2 || len(h.fns[0].params) != 2 ||
+		h.fns[0].params[0] != "alpha" || h.fns[0].params[1] != "beta" ||
+		len(h.fns[1].params) != 1 || h.fns[1].params[0] != "gamma" {
+		t.Fatalf("multiline param comment dropped a param: %+v", h.fns)
+	}
 }

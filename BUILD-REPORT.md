@@ -5869,3 +5869,68 @@ chmod). Counts: 405 tests (321 Rust + 84 Go), harness
 618/618 VA + forced RSS, leak-allowed 0. Phone
 v3.25.1 NOT VERIFIED: expect banner v3.25.1, Rust 321,
 Go 84, harness 618/618 rss.
+
+## 89. v3.25.2 — Audit fixes (1 MEDIUM + LOW)
+
+Base v3.25.1 (PASS WITH WARNINGS, phone NOT
+VERIFIED). Three of four MEDIUMs closed; the
+exec-orphan fix was incomplete for watch, plus three
+LOW siblings. All fixed by mechanism class, with
+regression tests red at base first.
+
+MEDIUM, watch exec orphan depth-2: Stop sent SIGTERM
+to the process group and waited on the leader's exit
+channel. A depth-2 grandchild trapping SIGTERM
+outlived leader and exec child, the wait returned
+inside the grace, the group SIGKILL was never sent,
+and the grandchild was orphaned to init — on rerun
+and on watch SIGTERM alike. The kill now escalates
+against the group itself: SIGTERM, bounded grace,
+SIGKILL, each stage waiting bounded for the group to
+be empty (signal-0 probe on the negative pid), never
+merely for the leader to exit. An already-empty
+group is never signalled. Same class, same helper:
+a program that exits on its own leaving a trapping
+grandchild in the group has the remainder reaped by
+the loop instead of orphaned, and every managed
+command that takes its own group (test runner, REPL
+compile/run, LSP diagnose, cancellable grassc/deps)
+reaps its group remainder after the leader exits.
+The non-cancellable grassc form keeps its previous
+shape and is never group-terminated (its pid sits in
+our own group). Stated limits unchanged: a child
+that setsid/setpgid itself away escapes a group
+kill, an unkillable member is abandoned after the
+bounded final wait, and the probe-to-signal pgid
+reuse race is the usual one.
+
+LOWs: the doc H1 title is the entry base name, and a
+newline is legal in a filename — it broke out into a
+second heading; escapeDocText now collapses
+newlines like the code-span renderer already did. A
+# comment inside a multiline parameter list dropped
+every parameter after it (the strip ran to the end
+of the accumulated text, not the comment's line);
+comments are now stripped per line while
+accumulating, so a ')' or ',' inside the comment
+neither ends nor splits the list. Duplicate JSON
+keys differing only by case ("Version" vs
+"version") passed the duplicate scan while Go's
+struct decoder read them as one field, last-wins;
+the scan now folds keys (case, plus Go's long-s and
+Kelvin equivalences) at every trust boundary it
+already guarded — lock, registry, cache, LSP — and
+in the contract preview scan. Stated cost: map keys
+differing only by case are refused too; for the
+test cache that fails safe to a rerun.
+
+Tests: +1 Go (TERM-trapping depth-2 grandchild dies
+on watch rerun and after natural program exit),
+plus assertions inside existing tests (doc title
+newline, multiline param comments incl. ')'/',' in
+the comment, case-variant duplicates across
+lock/contract/scan). Counts: 406 tests (321 Rust +
+85 Go), harness 618/618 VA + forced RSS,
+leak-allowed 0. Phone v3.25.2 NOT VERIFIED: expect
+banner v3.25.2, Rust 321, Go 85, harness 618/618
+rss.

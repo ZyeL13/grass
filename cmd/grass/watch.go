@@ -43,15 +43,22 @@
 //
 // A still-running program is killed on the next change, before
 // recompiling: SIGTERM to its process group, a bounded grace,
-// then SIGKILL to the group. What is running therefore always
-// matches the last successful compile of the current source; a
-// broken edit leaves nothing running, with the error shown, rather
-// than a stale program silently serving old code. Ctrl-C stops
-// the program the same way and exits 0; SIGTERM cleans up the same
-// way and exits 143. A program that ignores SIGTERM and cannot be
-// SIGKILLed (uninterruptible sleep) is abandoned after the bounded
-// wait rather than hanging watch forever; it is reaped whenever it
-// does die, or by init after watch exits.
+// then SIGKILL to the group — escalated until the group is
+// empty, never merely until the leader exits (v3.25.2: a
+// depth-2 grandchild trapping SIGTERM outlived both and was
+// orphaned). A program that exits leaving a grandchild in the
+// group has that remainder reaped the same way. What is
+// running therefore always matches the last successful
+// compile of the current source; a broken edit leaves nothing
+// running, with the error shown, rather than a stale program
+// silently serving old code. Ctrl-C stops the program the same
+// way and exits 0; SIGTERM cleans up the same way and exits
+// 143. A program that ignores SIGTERM and cannot be SIGKILLed
+// (uninterruptible sleep) is abandoned after the bounded wait
+// rather than hanging watch forever; it is reaped whenever it
+// does die, or by init after watch exits. A child that
+// setsid/setpgid itself out of the group escapes this, as
+// stated in the README.
 package main
 
 import (
@@ -226,6 +233,11 @@ func runWatchLoop(src watchSource, debounce, grace time.Duration,
 			}
 			return 0
 		case exit := <-done:
+			// The leader exiting is not the tree being
+			// gone (v3.25.2): a grandchild left in the
+			// group is reaped with the same escalation,
+			// not orphaned to init. No remainder, no wait.
+			proc.Stop(grace)
 			proc = nil
 			switch {
 			case exit.signal != "":
@@ -504,6 +516,71 @@ func setProcessGroupKill(cmd *exec.Cmd) {
 	cmd.WaitDelay = 5 * time.Second
 }
 
+// terminateProcessGroup ends a whole process group, not
+// just its leader (v3.25.2 MEDIUM): SIGTERM to the group,
+// the grace, then SIGKILL to the group, waiting bounded
+// for the group to be empty at each stage. The old shape
+// waited on the leader's exit, so a depth-2 grandchild
+// trapping SIGTERM survived: leader and exec child died
+// on the TERM, the wait returned, and the SIGKILL was
+// never sent. An already-empty group is a no-op (and is
+// never signalled, so a reused pgid is not hit in the
+// common path; the probe-to-signal race that remains is
+// the usual one, stated). A member that cannot die
+// (uninterruptible sleep) is abandoned after the bounded
+// final wait rather than hanging the caller.
+func terminateProcessGroup(pid int, grace time.Duration) {
+	if !processGroupAlive(pid) {
+		return
+	}
+	_ = killProcessGroup(pid, syscall.SIGTERM)
+	if waitProcessGroupGone(pid, grace) {
+		return
+	}
+	_ = killProcessGroup(pid, syscall.SIGKILL)
+	waitProcessGroupGone(pid, watchKillWait)
+}
+
+// waitProcessGroupGone polls the group probe until the
+// group is empty or the bound passes.
+func waitProcessGroupGone(pid int, bound time.Duration) bool {
+	deadline := time.Now().Add(bound)
+	for {
+		if !processGroupAlive(pid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// runGroupCommand runs a setProcessGroupKill command and
+// then reaps any group remainder (v3.25.2, same class):
+// cancellation already SIGKILLs the group, but a leader
+// that exits on its own can leave a TERM-trapping
+// grandchild behind in it — test, REPL and LSP diagnose
+// must not orphan it either. No remainder, no wait.
+func runGroupCommand(cmd *exec.Cmd) error {
+	err := cmd.Run()
+	if cmd.Process != nil {
+		terminateProcessGroup(cmd.Process.Pid, watchKillGrace)
+	}
+	return err
+}
+
+// runMaybeGroupCommand is runGroupCommand for the spawns
+// that only take a process group in their cancellable
+// form: without a group of its own the child's pid is in
+// our group, and terminating "its" group would kill us.
+func runMaybeGroupCommand(cmd *exec.Cmd, grouped bool) error {
+	if !grouped {
+		return cmd.Run()
+	}
+	return runGroupCommand(cmd)
+}
+
 // execWatchProc is a running program in its own process group
 // (Linux/Android; see watch_proc_*.go for the fallback).
 type execWatchProc struct {
@@ -513,33 +590,14 @@ type execWatchProc struct {
 
 func (p *execWatchProc) Done() <-chan watchExit { return p.done }
 
-// Stop sends SIGTERM to the process group, waits the grace, then
-// SIGKILL to the group, then a bounded final wait. A program that
-// already exited is a no-op. The wait is bounded even for an
-// unkillable program: watch proceeds, and the Wait goroutine
-// reaps it whenever it does die.
+// Stop terminates the whole process group (see
+// terminateProcessGroup): SIGTERM, grace, SIGKILL, each
+// bounded by the group being empty — never by the
+// leader's exit alone (v3.25.2 MEDIUM). A program that
+// already exited with an empty group is a no-op; one
+// that left a grandchild behind has it reaped here.
 func (p *execWatchProc) Stop(grace time.Duration) {
-	select {
-	case <-p.done:
-		return
-	default:
-	}
-	pid := p.cmd.Process.Pid
-	_ = killProcessGroup(pid, syscall.SIGTERM)
-	timer := time.NewTimer(grace)
-	select {
-	case <-p.done:
-		timer.Stop()
-		return
-	case <-timer.C:
-	}
-	_ = killProcessGroup(pid, syscall.SIGKILL)
-	timer.Reset(watchKillWait)
-	select {
-	case <-p.done:
-	case <-timer.C:
-	}
-	timer.Stop()
+	terminateProcessGroup(p.cmd.Process.Pid, grace)
 }
 
 // cmdWatch returns the process exit code; deferred temp-dir

@@ -80,23 +80,31 @@ func parseDocFile(display, src string) docFile {
 			// The parameter list may span lines
 			// (v3.25.1 LOW: a multiline signature was
 			// silently omitted). Accumulate until the
-			// closing paren; a # comment inside the
-			// list is not a parameter. Real input is
-			// loader-validated before this runs, so the
-			// paren exists.
-			rest := line[strings.Index(line, "(")+1:]
+			// closing paren. A # comment inside the
+			// list runs to its line end (v3.25.2 LOW):
+			// stripping it per line keeps the params
+			// after it, and a ')' or ',' inside the
+			// comment neither ends nor splits the
+			// list. Params are identifiers, so no
+			// string can hide a #. Real input is
+			// loader-validated before this runs, so
+			// the paren exists.
+			stripComment := func(s string) string {
+				if j := strings.Index(s, "#"); j >= 0 {
+					return s[:j]
+				}
+				return s
+			}
+			rest := stripComment(line[strings.Index(line, "(")+1:])
 			for !strings.Contains(rest, ")") && i+1 < len(lines) {
 				i++
-				rest += "\n" + lines[i]
+				rest += "\n" + stripComment(lines[i])
 			}
 			if j := strings.Index(rest, ")"); j >= 0 {
 				rest = rest[:j]
 			}
 			fn := docFn{name: m[1], doc: pending}
 			for _, param := range strings.Split(rest, ",") {
-				if j := strings.Index(param, "#"); j >= 0 {
-					param = param[:j]
-				}
 				if param = strings.TrimSpace(param); param != "" && docIdentRe.MatchString(param) {
 					fn.params = append(fn.params, param)
 				}
@@ -122,6 +130,11 @@ func parseDocFile(display, src string) docFile {
 // "1. x", "~~~" or "---" must stay a paragraph, not become a
 // heading, list, fence or rule in the generated doc.
 func escapeDocText(s string) string {
+	// Newlines collapse to spaces (v3.25.2 LOW): comment
+	// lines cannot contain one, but the entry file's base
+	// name — the H1 title — can, and a raw newline there
+	// breaks out into a second heading.
+	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
 	r := strings.NewReplacer(
 		`\`, `\\`, "`", "\\`", "*", `\*`, "_", `\_`,
 		"[", `\[`, "]", `\]`, "<", `\<`, ">", `\>`, "|", `\|`,

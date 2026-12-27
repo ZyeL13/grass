@@ -244,10 +244,14 @@ func scanContractObject(dec *json.Decoder, depth int) error {
 		if secretKey(key) {
 			return fmt.Errorf("refusing: field %q looks like secret material; this tool never handles private keys, seeds or passwords — remove it and keep secrets in your wallet", key)
 		}
-		if seen[key] {
+		// Case variants are duplicates too (v3.25.2
+		// LOW): the struct decoder would read
+		// "Chain_Id" and "chain_id" as one field,
+		// last-wins.
+		if seen[foldJSONKey(key)] {
 			return fmt.Errorf("duplicate field %q", key)
 		}
-		seen[key] = true
+		seen[foldJSONKey(key)] = true
 		if err := scanContractValue(dec, depth); err != nil {
 			return err
 		}
