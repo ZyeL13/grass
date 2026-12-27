@@ -1197,6 +1197,7 @@ func declaredSymbols(text string) map[string]lspSymbol {
 	// fn parameter collection state.
 	inParams := false
 	fnName := ""
+	fnPub := false
 	fnLine := 0
 	var params []string
 
@@ -1204,11 +1205,14 @@ func declaredSymbols(text string) map[string]lspSymbol {
 		switch {
 		case inParams && tok.text == ")":
 			detail := "fn " + fnName + "(" + strings.Join(params, ", ") + ")"
+			if fnPub {
+				detail = "pub " + detail
+			}
 			add(fnName, "function", detail, fnLine)
 			for _, param := range params {
 				add(param, "parameter", param+" (parameter of fn "+fnName+")", fnLine)
 			}
-			inParams, fnName, params = false, "", nil
+			inParams, fnName, fnPub, params = false, "", false, nil
 		case inParams:
 			if tok.text != "," && tok.text != "(" && len(params) < 64 {
 				params = append(params, tok.text)
@@ -1219,10 +1223,11 @@ func declaredSymbols(text string) map[string]lspSymbol {
 			// without parens is invalid code and simply
 			// yields no symbol.
 			fnName, fnLine = tok.text, tok.line
+			fnPub = prev2.text == "pub"
 		case fnName != "" && tok.text == "(":
 			inParams, params = true, nil
 		case fnName != "":
-			fnName = "" // fn name not followed by '('
+			fnName, fnPub = "", false // fn name not followed by '('
 		case prev.text == "let" && tok.text == "mut":
 			// handled when the name arrives (prev2=let)
 		case prev.text == "mut" && prev2.text == "let" && isIdentStart(tok.text):

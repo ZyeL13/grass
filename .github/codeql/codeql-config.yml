@@ -1,0 +1,22 @@
+# CodeQL configuration for .github/workflows/security.yml.
+#
+# The default query suite is kept on purpose (no
+# `queries:` override): it is the security suite GitHub
+# maintains for each language, and widening to
+# security-and-quality would bury the first real alert
+# under style findings in a codebase that already gates
+# clippy -D warnings, go vet/gofmt, and gcc
+# -Wall -Wextra -Werror in ci.yml. Revisit once the
+# default suite has a triaged baseline.
+name: "Grass CodeQL config"
+
+# paths-ignore only takes effect for the build-mode
+# none languages (rust, c-cpp, actions); the Go job
+# extracts from its manual build instead. In CI the
+# checkout is fresh, so compiler/target does not exist
+# yet — this guards local/default-setup reuse of this
+# config, where a stale target/ full of generated
+# sources would otherwise be scanned as if authored.
+paths-ignore:
+  - compiler/target
+  - harness/__pycache__

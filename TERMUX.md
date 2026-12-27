@@ -397,6 +397,28 @@ case-variant duplicate-JSON-key LOWs. Phone v3.25.2
 NOT VERIFIED (406 tests + 618-program harness;
 expect banner v3.25.2, Rust 321, Go 85, harness
 618/618 `rss`).
+v3.26.0 adds the C runtime object cache
+(BUILD-REPORT §90): the embedded json/http/sys/
+float/clone runtimes compile once and are reused
+from `~/.cache/grass/runtime-objects-v1` (0700)
+only while source, compiler identity, driver
+environment, and every header read are unchanged;
+corruption recompiles, never a wrong link. Nothing
+to install; `GRASS_RUNTIME_CACHE=off` disables it,
+deleting the directory is always safe. First build
+of a runtime-using program populates the cache, so
+the phone suite's first compiles pay the old cost
+and later ones skip the C compile. Phone v3.26.0
+NOT VERIFIED (414 tests + 618-program harness;
+expect banner v3.26.0, Rust 329, Go 85, harness
+618/618 `rss`).
+v3.27.0 adds visibility modules (BUILD-REPORT §92):
+`pub fn` exports from its file, a file with no `pub`
+exports everything as before, private functions stay
+inside their file. Nothing to install. Phone v3.27.0
+NOT VERIFIED (418 tests + 618-program harness;
+expect banner v3.27.0, Rust 332, Go 86, harness
+618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

@@ -26,7 +26,7 @@ const docSourceCap = 32 << 20
 
 var (
 	docImportRe = regexp.MustCompile(`^\s*import\s+"([^"]*)"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*(?:#.*)?$`)
-	docFnRe     = regexp.MustCompile(`^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	docFnRe     = regexp.MustCompile(`^\s*(pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
 	docIdentRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
@@ -37,6 +37,7 @@ type docImport struct {
 
 type docFn struct {
 	name   string
+	pub    bool
 	params []string
 	doc    []string
 }
@@ -103,7 +104,7 @@ func parseDocFile(display, src string) docFile {
 			if j := strings.Index(rest, ")"); j >= 0 {
 				rest = rest[:j]
 			}
-			fn := docFn{name: m[1], doc: pending}
+			fn := docFn{name: m[2], pub: m[1] != "", doc: pending}
 			for _, param := range strings.Split(rest, ",") {
 				if param = strings.TrimSpace(param); param != "" && docIdentRe.MatchString(param) {
 					fn.params = append(fn.params, param)
@@ -119,6 +120,26 @@ func parseDocFile(display, src string) docFile {
 		// A blank line or any other code detaches the
 		// pending comment block from what follows.
 		pending, pendingStart = nil, -1
+	}
+	// Visibility (v3.27): API docs list the exported
+	// surface. A file with any `pub fn` exports only
+	// those (main, the entry point, always shows); a
+	// legacy file with no `pub` exports everything.
+	anyPub := false
+	for _, fn := range out.fns {
+		if fn.pub {
+			anyPub = true
+			break
+		}
+	}
+	if anyPub {
+		kept := out.fns[:0]
+		for _, fn := range out.fns {
+			if fn.pub || fn.name == "main" {
+				kept = append(kept, fn)
+			}
+		}
+		out.fns = kept
 	}
 	return out
 }
@@ -215,7 +236,11 @@ func renderDoc(entry string, files []docFile) string {
 		}
 		for _, fn := range f.fns {
 			fmt.Fprintf(&b, "\n### %s\n\n", docCodeSpan(fn.name))
-			fmt.Fprintf(&b, "%s\n", docCodeSpan("fn "+fn.name+"("+strings.Join(fn.params, ", ")+")"))
+			sig := "fn " + fn.name + "(" + strings.Join(fn.params, ", ") + ")"
+			if fn.pub {
+				sig = "pub " + sig
+			}
+			fmt.Fprintf(&b, "%s\n", docCodeSpan(sig))
 			if fn.name == "main" {
 				b.WriteString("\nEntry point.\n")
 			}

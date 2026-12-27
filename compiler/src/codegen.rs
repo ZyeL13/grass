@@ -37,6 +37,31 @@ use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ir::{HttpOp, IrBinOp, IrExpr, IrInstr, IrModule, IrType, JsonOp, ShapeSpec, SysOp};
+use crate::runtime_cache::{self, RuntimeSpec};
+
+/// The embedded C runtimes (v3.26.0: compiled through the
+/// runtime object cache, runtime_cache.rs). Link order is
+/// the historical one: json, http, sys, float, clone.
+static JSON_RUNTIME: RuntimeSpec = RuntimeSpec {
+    name: "json_runtime",
+    source: include_str!("json_runtime.c"),
+};
+static HTTP_RUNTIME: RuntimeSpec = RuntimeSpec {
+    name: "http_runtime",
+    source: include_str!("http_runtime.c"),
+};
+static SYS_RUNTIME: RuntimeSpec = RuntimeSpec {
+    name: "sys_runtime",
+    source: include_str!("sys_runtime.c"),
+};
+static FLOAT_RUNTIME: RuntimeSpec = RuntimeSpec {
+    name: "float_runtime",
+    source: include_str!("float_runtime.c"),
+};
+static CLONE_RUNTIME: RuntimeSpec = RuntimeSpec {
+    name: "clone_runtime",
+    source: include_str!("clone_runtime.c"),
+};
 
 fn host_isa() -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
@@ -1676,7 +1701,7 @@ fn frame_estimate(func: &crate::ir::IrFunction) -> i64 {
 }
 
 /// Lower the IR module to a Cranelift object file at `obj_path`.
-pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
+pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<Vec<&'static RuntimeSpec>, String> {
     let isa = host_isa()?;
     let call_conv = isa.default_call_conv();
     let pointer_ty = isa.pointer_type();
@@ -4620,89 +4645,115 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<(), String> {
         module.clear_context(&mut ctx);
     }
 
-    if needs.json {
-        // Embedded JSON runtime source, compiled by link()'s cc
-        // invocation and removed there. Only for json programs.
-        let runtime_path = obj_path.with_extension("json_runtime.c");
-        std::fs::write(&runtime_path, include_str!("json_runtime.c"))
-            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
-    }
-    if needs.clone {
-        // Embedded clone runtime source (v3.16), same pattern;
-        // libc only, JSON runtime alongside for JSON children.
-        let runtime_path = obj_path.with_extension("clone_runtime.c");
-        std::fs::write(&runtime_path, include_str!("clone_runtime.c"))
-            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
-    }
-    if needs.http {
-        // Embedded HTTP runtime source (v2.3), same pattern;
-        // link() adds -lssl -lcrypto when this file is present.
-        let runtime_path = obj_path.with_extension("http_runtime.c");
-        std::fs::write(&runtime_path, include_str!("http_runtime.c"))
-            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
-    }
-    if needs.sys {
-        // Embedded usable-pack runtime source (v2.4), same
-        // pattern; libc only, no new dependency.
-        let runtime_path = obj_path.with_extension("sys_runtime.c");
-        std::fs::write(&runtime_path, include_str!("sys_runtime.c"))
-            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
-    }
-    if needs.float {
-        // Embedded float runtime source (v3.10, CP5), same
-        // pattern; link() adds -lm when this file is present.
-        let runtime_path = obj_path.with_extension("float_runtime.c");
-        std::fs::write(&runtime_path, include_str!("float_runtime.c"))
-            .map_err(|e| format!("write {}: {}", runtime_path.display(), e))?;
-    }
     let product = module.finish();
     let obj_bytes = product
         .emit()
         .map_err(|e| format!("emit object file: {}", e))?;
     std::fs::write(obj_path, obj_bytes)
         .map_err(|e| format!("write {}: {}", obj_path.display(), e))?;
-    Ok(())
+    // The C runtimes this program needs, in link order. They
+    // are compiled (or reused from the object cache) by
+    // link(), which owns the cc invocation.
+    let mut runtimes: Vec<&'static RuntimeSpec> = Vec::new();
+    if needs.json {
+        runtimes.push(&JSON_RUNTIME);
+    }
+    if needs.http {
+        runtimes.push(&HTTP_RUNTIME);
+    }
+    if needs.sys {
+        runtimes.push(&SYS_RUNTIME);
+    }
+    if needs.float {
+        runtimes.push(&FLOAT_RUNTIME);
+    }
+    if needs.clone {
+        runtimes.push(&CLONE_RUNTIME);
+    }
+    Ok(runtimes)
 }
 
 /// Link an object file into an executable with the system C compiler.
 /// Bounded (v2.1.5): output goes to a temp file (no pipe to
 /// deadlock on) and the wait has a 120s deadline, so a hung
-/// linker is a named error instead of a silent infinite wait —
-/// the last unbounded subprocess wait in the compiler.
-pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
+/// linker is a named error instead of a silent infinite wait.
+/// The embedded C runtimes are compiled first, through the
+/// object cache (v3.26.0, runtime_cache.rs): a verified cached
+/// object is copied beside the program object, anything else
+/// compiles fresh. The final link always runs.
+pub fn link(
+    obj_path: &Path,
+    output: &Path,
+    runtimes: &[&'static RuntimeSpec],
+) -> Result<(), String> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let config = runtime_cache::CacheConfig::from_env();
+    // Probe the compiler identity once for every runtime in
+    // this link. A failed probe disables caching for this
+    // build only; the fresh compile names the real error.
+    let scratch_dir = obj_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let compiler = if runtimes.is_empty() || config.dir.is_none() {
+        None
+    } else {
+        runtime_cache::compiler_identity(&cc, scratch_dir)
+    };
+    let env_digest = runtime_cache::driver_env_digest(&cc);
+    let mut runtime_objects: Vec<std::path::PathBuf> = Vec::new();
+    for spec in runtimes {
+        match runtime_cache::runtime_object(
+            spec,
+            obj_path,
+            &cc,
+            &config,
+            compiler.as_deref(),
+            &env_digest,
+        ) {
+            Ok(object) => runtime_objects.push(object),
+            Err(message) => {
+                for object in &runtime_objects {
+                    let _ = std::fs::remove_file(object);
+                }
+                return Err(message);
+            }
+        }
+    }
+    let has_http_runtime = runtimes.iter().any(|spec| spec.name == "http_runtime");
+    let has_float_runtime = runtimes.iter().any(|spec| spec.name == "float_runtime");
+    let result = link_objects(
+        obj_path,
+        output,
+        &cc,
+        &runtime_objects,
+        has_float_runtime,
+        has_http_runtime,
+    );
+    for object in &runtime_objects {
+        let _ = std::fs::remove_file(object);
+    }
+    result
+}
+
+fn link_objects(
+    obj_path: &Path,
+    output: &Path,
+    cc: &str,
+    runtime_objects: &[std::path::PathBuf],
+    has_float_runtime: bool,
+    has_http_runtime: bool,
+) -> Result<(), String> {
     let log_path = obj_path.with_extension("link.log");
     let log = std::fs::File::create(&log_path)
         .map_err(|e| format!("could not create linker log {}: {}", log_path.display(), e))?;
     let log_err = log
         .try_clone()
         .map_err(|e| format!("could not clone linker log handle: {}", e))?;
-    let json_runtime = obj_path.with_extension("json_runtime.c");
-    let http_runtime = obj_path.with_extension("http_runtime.c");
-    let sys_runtime = obj_path.with_extension("sys_runtime.c");
-    let float_runtime = obj_path.with_extension("float_runtime.c");
-    let clone_runtime = obj_path.with_extension("clone_runtime.c");
-    let has_clone_runtime = clone_runtime.exists();
-    let has_json_runtime = json_runtime.exists();
-    let has_http_runtime = http_runtime.exists();
-    let has_sys_runtime = sys_runtime.exists();
-    let has_float_runtime = float_runtime.exists();
-    let mut cmd = Command::new(&cc);
+    let mut cmd = Command::new(cc);
     cmd.arg(obj_path);
-    if has_json_runtime {
-        cmd.arg(&json_runtime);
-    }
-    if has_http_runtime {
-        cmd.arg(&http_runtime);
-    }
-    if has_sys_runtime {
-        cmd.arg(&sys_runtime);
-    }
-    if has_float_runtime {
-        cmd.arg(&float_runtime);
-    }
-    if has_clone_runtime {
-        cmd.arg(&clone_runtime);
+    for object in runtime_objects {
+        cmd.arg(object);
     }
     cmd.arg("-o").arg(output);
     if has_float_runtime {
@@ -4727,21 +4778,6 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = std::fs::remove_file(&log_path);
-                    if has_json_runtime {
-                        let _ = std::fs::remove_file(&json_runtime);
-                    }
-                    if has_http_runtime {
-                        let _ = std::fs::remove_file(&http_runtime);
-                    }
-                    if has_sys_runtime {
-                        let _ = std::fs::remove_file(&sys_runtime);
-                    }
-                    if has_float_runtime {
-                        let _ = std::fs::remove_file(&float_runtime);
-                    }
-                    if has_clone_runtime {
-                        let _ = std::fs::remove_file(&clone_runtime);
-                    }
                     return Err(format!("linker '{}' timed out after 120s (killed)", cc));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4751,21 +4787,6 @@ pub fn link(obj_path: &Path, output: &Path) -> Result<(), String> {
     };
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
     let _ = std::fs::remove_file(&log_path);
-    if has_json_runtime {
-        let _ = std::fs::remove_file(&json_runtime);
-    }
-    if has_http_runtime {
-        let _ = std::fs::remove_file(&http_runtime);
-    }
-    if has_sys_runtime {
-        let _ = std::fs::remove_file(&sys_runtime);
-    }
-    if has_float_runtime {
-        let _ = std::fs::remove_file(&float_runtime);
-    }
-    if has_clone_runtime {
-        let _ = std::fs::remove_file(&clone_runtime);
-    }
     if !status.success() {
         let hint = if has_http_runtime {
             "\n(this program uses http_*: it needs the system OpenSSL; on Termux: pkg install openssl ca-certificates)"

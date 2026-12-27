@@ -503,17 +503,25 @@ func classifyReplChunk(chunk string) (replEntry, error) {
 		return first == word && strings.HasPrefix(trimmed, word) &&
 			(len(trimmed) == len(word) || !isReplIdentChar(trimmed[len(word)]))
 	}
+	// `pub fn` (v3.27) is a fn chunk too; the name sits
+	// one ident later. A bare `pub` not followed by `fn`
+	// stays a statement/expression, as in the language.
+	pubFn := leadsWith("pub") && len(idents) > 1 && idents[1] == "fn"
 	switch {
 	case leadsWith("import"):
 		return classifyReplImport(trimmed)
-	case leadsWith("fn"):
-		if len(idents) < 2 {
+	case leadsWith("fn") || pubFn:
+		nameIdx := 1
+		if pubFn {
+			nameIdx = 2
+		}
+		if len(idents) <= nameIdx {
 			return replEntry{}, fmt.Errorf("fn needs a name: fn name(args) => expr, or fn name(args) { ... }")
 		}
-		if idents[1] == "main" {
+		if idents[nameIdx] == "main" {
 			return replEntry{}, fmt.Errorf("the REPL generates fn main from your statements; define other functions and call them")
 		}
-		name := idents[1]
+		name := idents[nameIdx]
 		// A chunk holding several fn definitions is append-only:
 		// replacing one of them by name would need a real parser.
 		fnCount := 0

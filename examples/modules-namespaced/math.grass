@@ -1,5 +1,11 @@
 # Another module with a greet of its own: namespaced
 # modules do not pollute the flat namespace, so this
 # greet, text.greet and the entry file's greet coexist.
-fn greet(n) => n + 1
-fn double(x) => x * 2
+# Visibility (v3.27): this file uses `pub`, so only the
+# pub functions are exported; `twice` is private to this
+# file (math.twice(...) from main is a compile error).
+# text.grass has no `pub` at all, so it stays legacy:
+# everything in it is exported, as before.
+fn twice(x) => x * 2
+pub fn greet(n) => n + 1
+pub fn double(x) => twice(x)

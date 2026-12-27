@@ -12,7 +12,15 @@
 //!                it stays an ordinary identifier everywhere else, so
 //!                the keyword count does not move)
 //! fn_def      := "fn" "main" "(" ")" "{" statement+ "}"
-//!              | "fn" ident "(" [ident ("," ident)*] ")" ("=>" expr | "{" statement* "}")
+//!              | ["pub"] "fn" ident "(" [ident ("," ident)*] ")"
+//!                ("=>" expr | "{" statement* "}")
+//!                (v3.27: `pub` is contextual, like `as` — an
+//!                ordinary identifier everywhere else, so the
+//!                keyword count does not move. A file with no
+//!                `pub fn` exports every function (legacy); a
+//!                file with any `pub fn` exports only those,
+//!                the rest are private to the file. Visibility
+//!                is enforced by the loader, main.rs)
 //! statement   := declaration | assignment | index_assignment
 //!              | if_stmt | while_stmt | for_stmt | "break" | "continue"
 //!              | "return" expr | print_stmt
@@ -148,6 +156,11 @@ pub struct FnDef {
     /// Parameter names, in order. Empty for `main`.
     pub params: Vec<String>,
     pub body: FnBody,
+    /// Written `pub fn` (v3.27): exported from its file.
+    /// Whether a non-`pub` function is exported too depends
+    /// on the file (legacy files export everything); the
+    /// loader decides, see main.rs `is_exported`.
+    pub is_pub: bool,
     pub line: usize,
     pub column: usize,
     /// Source file this function came from (v3.8, CP3), so
@@ -994,7 +1007,33 @@ impl<'a> Parser<'a> {
                 imports.push(self.parse_import()?);
                 continue;
             }
-            let func = self.parse_fn_def(&mut seen)?;
+            // `pub fn` (v3.27): `pub` is contextual — an
+            // identifier token recognised only here, before
+            // a top-level `fn`, so `fn pub()` and a variable
+            // named `pub` keep working and the keyword count
+            // does not move. A stray `pub` not followed by
+            // `fn` names the fix instead of falling into the
+            // generic top-level error.
+            let mut is_pub = false;
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Ident(word)) if word == "pub")
+            {
+                let pub_tok = self.peek().unwrap().clone();
+                match self.tokens.get(self.pos + 1).map(|t| &t.kind) {
+                    Some(TokenKind::Fn) => {
+                        self.next(); // contextual 'pub'
+                        is_pub = true;
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            self.file,
+                            pub_tok.line,
+                            pub_tok.column,
+                            "'pub' only marks a function definition: write 'pub fn name(...) ...' to export it from this file, or remove 'pub'",
+                        ));
+                    }
+                }
+            }
+            let func = self.parse_fn_def(&mut seen, is_pub)?;
             if func.name == "main" {
                 if !is_entry {
                     return Err(Diagnostic::new(
@@ -1121,6 +1160,7 @@ impl<'a> Parser<'a> {
     fn parse_fn_def(
         &mut self,
         seen: &mut std::collections::HashSet<String>,
+        is_pub: bool,
     ) -> Result<FnDef, Diagnostic> {
         self.expect(&TokenKind::Fn, "'fn'")?;
         let name_tok = match self.next() {
@@ -1152,6 +1192,18 @@ impl<'a> Parser<'a> {
                 name_tok.line,
                 name_tok.column,
                 format!("function '{}' is already defined", name),
+            ));
+        }
+        if is_pub && name == "main" {
+            // `main` is the entry point, never an export
+            // (v3.27): in a module it is already rejected,
+            // in the entry file `pub` would claim a
+            // visibility nothing can use.
+            return Err(Diagnostic::new(
+                self.file,
+                name_tok.line,
+                name_tok.column,
+                "'pub fn main' is not allowed: 'main' is the entry point, not an exported function (write 'fn main() { ... }')",
             ));
         }
         self.expect(&TokenKind::LParen, "'(' after the function name")?;
@@ -1221,6 +1273,7 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Block(body),
+                is_pub,
                 line: name_tok.line,
                 column: name_tok.column,
                 file: self.file.to_string(),
@@ -1235,6 +1288,7 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Block(body),
+                is_pub,
                 line: name_tok.line,
                 column: name_tok.column,
                 file: self.file.to_string(),
@@ -1249,6 +1303,7 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 body: FnBody::Expr(expr),
+                is_pub,
                 line: name_tok.line,
                 column: name_tok.column,
                 file: self.file.to_string(),
@@ -2331,6 +2386,39 @@ mod tests {
                 "import \"lib.grass\" as lib\nfn main() { print(lib.double) }\n",
                 "is not a value",
             ),
+        ] {
+            let d = parse_err(src);
+            assert!(d.message.contains(want), "{src:?}: {}", d.message);
+        }
+    }
+
+    #[test]
+    fn parses_pub_fn_contextual() {
+        // v3.27: `pub fn` records is_pub; `pub` stays an
+        // ordinary identifier elsewhere (function name,
+        // variable), and the malformed shapes name the fix.
+        let prog = parse_ok(
+            "fn helper(x) => x + 1\npub fn api(x) => helper(x)\nfn pub(x) => x + 2\nfn main() {\n    pub := api(40)\n    print(pub)\n}\n",
+        );
+        let flags: Vec<(&str, bool)> = prog
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.is_pub))
+            .collect();
+        assert_eq!(flags, [("helper", false), ("api", true), ("pub", false)]);
+        for (src, want) in [
+            (
+                "pub fn main() { print(1) }\n",
+                "'pub fn main' is not allowed",
+            ),
+            ("pub x := 1\nfn main() { print(1) }\n", "'pub' only marks"),
+            (
+                "pub pub fn f(x) => x\nfn main() { print(f(1)) }\n",
+                "'pub' only marks",
+            ),
+            // Whitespace does not matter: this is still
+            // `pub fn main`.
+            ("pub\nfn main() { print(1) }\n", "'pub fn main'"),
         ] {
             let d = parse_err(src);
             assert!(d.message.contains(want), "{src:?}: {}", d.message);

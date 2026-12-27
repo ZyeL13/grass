@@ -1,6 +1,7 @@
 # Grass
 
 [![CI](https://github.com/ZyeL13/grass/actions/workflows/ci.yml/badge.svg)](https://github.com/ZyeL13/grass/actions/workflows/ci.yml)
+[![Security](https://github.com/ZyeL13/grass/actions/workflows/security.yml/badge.svg)](https://github.com/ZyeL13/grass/actions/workflows/security.yml)
 
 > **Memory safe. Developer sane. Touch grass.**
 
@@ -9,7 +10,14 @@ Rust tests, Go tests, proof harness) on GitHub Actions, in a
 clean environment that is neither the author's VM nor phone.
 The badge above is the current verdict; the run logs are the
 execution proof an auditor can check without re-running
-anything locally.
+anything locally. A separate security workflow
+(`.github/workflows/security.yml`) runs CodeQL over the Rust,
+Go, embedded C runtimes, and workflow files, plus
+`cargo audit` over the locked Rust dependencies, on every
+push and weekly — so a newly published advisory fails even
+against unchanged code. CodeQL alerts themselves land in the
+Security tab for triage; the badge says the scan ran, not
+that it found nothing.
 
 Grass is a compiled scripting language for automation that runs
 where you actually are: on your phone. It is built, tested, and
@@ -47,7 +55,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.25.2**. Repo:
+Current version: **v3.27.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -948,6 +956,26 @@ there.
   imports exactly like flat ones. Example:
   `examples/modules-namespaced/`. Design and stated
   limits in BUILD-REPORT §86.
+- Visibility (v3.27): `pub fn` exports a function from
+  its file. A file with any `pub fn` exports only
+  those — the rest are private: callable inside the
+  file, invisible to flat imports and alias members
+  (`lib.helper(...)` on a private `helper` is a clean
+  diagnostic naming the fix), and never colliding with
+  another file's functions, so a private `helper` and
+  your own `helper` coexist. An own private function
+  shadows a same-named exported import inside its own
+  file only; exported-vs-exported duplicates stay
+  errors. A file with no `pub` at all is legacy and
+  exports everything, exactly as before, so existing
+  modules need no changes. `pub` is contextual like
+  `as` (keyword count stays 81; `fn pub()` and a
+  variable named `pub` still work), `pub fn main` is
+  rejected, and `grass doc` lists only the exported
+  surface of a `pub` file. Example:
+  `examples/modules-namespaced/` (`math.grass` uses
+  `pub`, `text.grass` stays legacy). Design in
+  BUILD-REPORT §92.
 
 See `examples/usable.grass` and `examples/monitor.grass` — a
 complete CLI program (flags, config file, HTTPS call with an
@@ -1179,7 +1207,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.25.2
+ -- 🌱 --  grass 3.27.0
   / | \   growing something reliable
 
 grass test
@@ -1674,7 +1702,21 @@ is bounded by the evidence:
   param-comment LOWs and case-variant duplicate JSON
   keys refused at the same trust boundaries. Phone
   v3.25.2 NOT VERIFIED (expect banner v3.25.2,
-  Rust 321, Go 85, harness 618/618 `rss`).
+  Rust 321, Go 85, harness 618/618 `rss`). v3.26.0 adds
+  the C runtime object cache (BUILD-REPORT §90): embedded
+  runtime objects are reused only when source, compiler
+  identity, driver environment, platform, and every header
+  read are provably unchanged; corruption or mismatch
+  recompiles, writes are atomic, the cache is bounded, and
+  `GRASS_RUNTIME_CACHE=off` restores compile-every-time.
+  Phone v3.26.0 NOT VERIFIED (expect banner v3.26.0,
+  Rust 329, Go 85, harness 618/618 `rss`). v3.27.0 adds
+  visibility modules (BUILD-REPORT §92): `pub fn`
+  exports, files without `pub` stay legacy-export-all,
+  private functions never collide across files and
+  shadow same-named exported imports at home only.
+  Phone v3.27.0 NOT VERIFIED (expect banner v3.27.0,
+  Rust 332, Go 86, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1808,13 +1850,37 @@ the identity itself:
 - JSON, HTTP, the usable pack, and float printing/`%` each
   embed a small C runtime (`compiler/src/json_runtime.c`,
   `compiler/src/http_runtime.c`, `compiler/src/sys_runtime.c`,
-  `compiler/src/float_runtime.c`) compiled by the same system
-  `cc` link step, **only for programs that use them**; HTTP
-  additionally links the system OpenSSL (`-lssl -lcrypto`), with
-  the TLS context and CA bundle built once per process, and the
-  float runtime links `-lm`. Programs that use none of them
-  have no new dependency; plain float arithmetic needs no
-  runtime at all.
+  `compiler/src/float_runtime.c`, `compiler/src/clone_runtime.c`)
+  compiled by the system `cc`, **only for programs that use
+  them**; HTTP additionally links the system OpenSSL
+  (`-lssl -lcrypto`), with the TLS context and CA bundle built
+  once per process, and the float runtime links `-lm`.
+  Programs that use none of them have no new dependency; plain
+  float arithmetic needs no runtime at all. Compiled runtime
+  objects are cached (v3.26.0) under
+  `$XDG_CACHE_HOME/grass/runtime-objects-v1` (else
+  `~/.cache/grass/runtime-objects-v1`;
+  `GRASS_RUNTIME_CACHE_DIR` overrides, empty disables;
+  `GRASS_RUNTIME_CACHE=off` disables, as does a set
+  `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES`, whose
+  depfile steering the cache's own `-MF` would override): the key covers the
+  runtime source, the grassc version, the host platform, the
+  compile argv, the resolved `cc` file's contents plus its
+  `--version`/`-dumpmachine`/`-print-search-dirs` probes and
+  `cc1`/`as` subtools, and the driver environment (the same
+  list the test cache hashes), and a manifest beside each
+  object records every header the compiler read (`-MD`
+  depfile) with its hash, re-verified on every hit. Any
+  corruption or mismatch recompiles — never a wrong link —
+  writes are atomic (temp + fsync + rename), the cache is
+  bounded (64 entries, 128 MiB, oldest evicted), and every
+  cache failure degrades to compiling fresh. The honest
+  limit: the cache directory is trusted like `$HOME` (the
+  leaf is made 0700 and a symlinked leaf is refused, but a
+  writer who can already write it can plant a consistent
+  object+manifest pair), and a compiler wrapper dispatching
+  on state outside the hashed environment/probes can defeat
+  the key; disable the cache if either matters.
 
 ## Layout
 

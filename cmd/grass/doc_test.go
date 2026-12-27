@@ -209,3 +209,30 @@ func TestDocMarkdownInjectionAndMultiline(t *testing.T) {
 		t.Fatalf("multiline param comment dropped a param: %+v", h.fns)
 	}
 }
+
+// TestDocVisibility (v3.27): a file with any `pub fn` documents
+// only its exported surface (main always shows); a legacy file
+// with no `pub` documents everything.
+func TestDocVisibility(t *testing.T) {
+	lib := parseDocFile("lib.grass",
+		"fn helper(x) => x + 1\n# The API.\npub fn api(x) => helper(x)\n")
+	md := renderDoc("lib.grass", []docFile{lib})
+	if !strings.Contains(md, "### `api`") || !strings.Contains(md, "`pub fn api(x)`") {
+		t.Fatalf("pub fn missing from docs:\n%s", md)
+	}
+	if strings.Contains(md, "helper") {
+		t.Fatalf("private fn leaked into docs:\n%s", md)
+	}
+	entry := parseDocFile("main.grass",
+		"fn secret(x) => x\npub fn open(x) => secret(x)\nfn main() { print(open(1)) }\n")
+	md = renderDoc("main.grass", []docFile{entry})
+	if strings.Contains(md, "secret") || !strings.Contains(md, "### `main`") ||
+		!strings.Contains(md, "`pub fn open(x)`") {
+		t.Fatalf("entry visibility docs wrong:\n%s", md)
+	}
+	legacy := parseDocFile("leg.grass", "fn f(x) => x\nfn g(x) => x\n")
+	md = renderDoc("leg.grass", []docFile{legacy})
+	if !strings.Contains(md, "### `f`") || !strings.Contains(md, "### `g`") {
+		t.Fatalf("legacy file must document everything:\n%s", md)
+	}
+}

@@ -5934,3 +5934,253 @@ lock/contract/scan). Counts: 406 tests (321 Rust +
 leak-allowed 0. Phone v3.25.2 NOT VERIFIED: expect
 banner v3.25.2, Rust 321, Go 85, harness 618/618
 rss.
+
+## 90. v3.26.0 — C runtime object cache
+
+The embedded C runtimes (json/http/sys/float/clone) no
+longer recompile on every build. `emit_object` now
+returns the runtimes a program needs and `link` compiles
+each through `compiler/src/runtime_cache.rs`, reusing a
+cached object only when everything that decides it is
+provably unchanged. The final link always runs; programs
+using no runtime never touch the cache or probe `cc`.
+
+Key: SHA-256 over length-prefixed fields — cache format,
+grassc version, runtime name and exact embedded source,
+host OS/arch, the logical compile argv (`cc -c <name>.c
+-o <object> -MD -MF <depfile>`, no optimisation/std flag,
+the same defaults the old compile-and-link used),
+compiler identity, and driver environment. Compiler
+identity is `CC` exactly as set (absent is not
+present-empty), the resolved and canonical paths, a hash
+of the resolved file's contents, bounded `--version` /
+`-dumpmachine` / `-print-search-dirs` probe output, and
+the `cc1`/`as` subtools' contents when
+`-print-prog-name` names a hashable file; probed once
+per link, shared by every runtime in it. The driver
+environment is the same exact-name list and
+machinery-owned prefixes the Go test cache hashes
+(v3.18.1/v3.18.2), present-empty distinct from absent,
+plus the working directory when a path-bearing variable
+is relative. Headers are proven by manifest instead of
+key: the compile's `-MD` depfile lists every file read,
+and the manifest beside the object records each
+dependency's byte count and SHA-256 (the runtime source
+excluded; it is in the key), re-hashed on every hit
+along with the object's own hash, byte count, and ELF
+relocatable shape. Any corruption, truncation,
+mismatch, or missing file is a miss and a fresh compile
+— never a wrong link. The verified bytes are copied
+beside the program object before linking, so eviction
+or a racing writer cannot swap the object between check
+and link. The source compiles from a unique subdir
+under its fixed logical name, so the object's FILE
+symbol reads `json_runtime.c`, never a per-build temp
+name.
+
+Writes are atomic: unique `create_new` temp in the
+cache directory, fsync, rename, fsync the directory,
+object before manifest — a crash or racing writer can
+only leave a pair whose hashes disagree (a miss). No
+cross-process compile lock: two cold compiles may both
+do the work and both store; correctness does not need
+the lock. Bounded: 64 entries / 128 MiB enforced by an
+oldest-first sweep after each store (a hit refreshes
+the manifest mtime), objects over 32 MiB / manifests
+over 1 MiB / over 512 deps / a dep over 64 MiB are not
+cached, and foreign files are never deleted (the bound
+covers entry-pattern files). Location:
+`$GRASS_RUNTIME_CACHE_DIR` (empty disables), else
+`$XDG_CACHE_HOME/grass/runtime-objects-v1` (relative
+XDG ignored), else `~/.cache/grass/runtime-objects-v1`;
+the leaf is made 0700 and a symlinked leaf (or one that
+cannot be made private) is refused.
+`GRASS_RUNTIME_CACHE=0|off|no|false` disables, as does
+a set `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES` —
+the explicit `-MF` would otherwise silently override
+gcc's depfile steering, including its failure on an
+unwritable path (the existing Go test caught exactly
+this; with either variable set the runtime compiles
+plain, as v3.25.2 behaved). Every cache failure —
+unwritable directory, unresolvable compiler, failed
+probe, failed store — degrades to compiling fresh; a
+`cc` without `-MD` support retries plain and stays
+uncached; a real compile failure reports the compiler's
+own output and stores nothing.
+
+Honest limits, stated in the module header and README:
+the cache directory is trusted like `$HOME` (a writer
+who can already write it can plant a consistent
+object+manifest pair; the manifest hash is integrity,
+not a MAC); a compiler wrapper dispatching on state
+outside the hashed environment and probe output can
+defeat the key; subtools other than `cc1`/`as` and
+files the depfile does not list (specs/config) are
+covered only as far as identity/search-dirs/env capture
+them; non-ELF objects and non-Unix hosts are not
+cached. The identity hash reads the whole `cc` file
+each build — cheap for gcc, a real cost for a large
+clang binary, still far below a runtime C compile.
+
+Measured on the VM, `examples/json.grass` (json+float
+runtimes): cold cache 0.99s, warm 0.37s, same output.
+Tests: +8 Rust (SHA-256 known answers/streaming/field
+boundaries; key sensitivity to source/compiler/env/
+name; depfile + manifest roundtrip and corruption;
+second build hits via a counting cc wrapper, corrupt
+object/manifest and manifest-less object recompile;
+header change and compiler-file change recompile;
+disabled and symlinked cache compile fresh; eviction
+bounds entries and spares foreign files; compile
+failure reported and never cached, missing cc named),
+plus the existing Go DEPENDENCIES_OUTPUT test pinning
+the depfile-env disable. The hand-rolled SHA-256 moved
+to runtime_cache.rs (incremental) and main.rs's
+package-pin check shares it. Counts: 414 tests (329
+Rust + 85 Go), harness 618/618 VA + forced RSS,
+leak-allowed 0. Lints: cargo fmt/clippy -D warnings
+(all targets), go vet/gofmt, gcc -Wall -Wextra -Werror
+on all five runtimes. Note: the first gate run failed
+one Rust test on a 96%-full /tmp tmpfs (ld could not
+write a 17 MiB test binary; the same compile outside
+/tmp succeeded) — rerun with TMPDIR under the workspace
+was green; not a product failure. Phone v3.26.0 NOT
+VERIFIED: expect banner v3.26.0, Rust 329, Go 85,
+harness 618/618 rss.
+
+## 91. Security CI — CodeQL + cargo audit (no version bump)
+
+CI/docs only; version stays 3.26.0 and no shipped code
+changed. New `.github/workflows/security.yml`, separate
+from ci.yml so the test gate is untouched, running on
+push to main, pull requests, and weekly (Mondays 03:17
+UTC) — the schedule is the point: a newly published
+advisory or query must fail against unchanged code, not
+only on the next push. Every action is SHA-pinned with
+a version comment, as in ci.yml; the CodeQL pin
+(v4.39.7) and the install-action pin (v2) were resolved
+from the GitHub API at writing time, not copied from a
+blog. Top-level permissions are contents: read; the
+only write in the repo is the CodeQL job's
+security-events: write, needed to upload SARIF.
+
+cargo audit job: pinned Rust 1.100.1 (same step as
+ci.yml, no components — nothing compiles) plus
+prebuilt cargo-audit 0.23.0 via taiki-e/install-action,
+then `cargo audit --file compiler/Cargo.lock --deny
+warnings`. --deny warnings makes unmaintained/unsound/
+notice advisories fail too, not only vulnerabilities;
+ignoring one later requires an explicit reviewed
+`.cargo/audit.toml` entry with a reason (none exists).
+The Go CLI gets no audit step: go.mod declares zero
+dependencies, so there is no lockfile to audit; CodeQL
+covers the Go source. Run locally before committing
+(cargo-audit 0.23.0 built into the workspace, RustSec
+DB 1,695 advisories): 49 locked crate dependencies, 0
+vulnerabilities, 0 warnings, exit 0 with and without
+--deny warnings, JSON count confirmed. Honest caveat:
+the local run warned it could not update the crates.io
+index (`registry: No such file or directory`), so the
+yanked-crate check may not have run locally; the
+advisory scan itself completed. CI installs the
+toolchain first, but if the same warning appears there
+it should be read the same way — advisory verdict
+valid, yanked verdict absent — not as a clean bill on
+both.
+
+CodeQL job: matrix over rust, c-cpp, and actions in
+build-mode none (source extraction; the c-cpp target
+is the five embedded runtimes in
+compiler/src/*_runtime.c, there is no C build system)
+and go in build-mode manual (`go build ./...` + `go
+vet ./...` in cmd/grass, because the module is not at
+the repo root and Go has no none mode; vet also
+type-checks the _test.go files so they are extracted).
+fail-fast is off so one language's extraction failure
+cannot hide the other verdicts.
+`.github/codeql/codeql-config.yml` keeps the default
+query suite — widening to security-and-quality would
+bury the first real alert under style findings in a
+codebase already gating clippy/go vet/gofmt/gcc
+-Werror; revisit after a triaged baseline — and
+paths-ignores compiler/target for none-mode reuse
+outside a fresh checkout. Alerts land in the Security
+tab and do not fail the job; a red X means extraction
+or upload failed, i.e. no verdict, never "clean" and
+never "vulnerabilities found". README gained the
+Security badge with that distinction stated. If the
+repo's code-scanning default setup is enabled in
+Settings, it must be turned off for this advanced
+setup to be the one that runs; that setting cannot be
+seen or changed from here.
+
+Not verified: the workflow has never run on GitHub.
+YAML parses locally and every pin was resolved
+against the API, but the first push is the real test —
+in particular whether c-cpp none-mode extraction is
+happy with standalone runtime files and whether the
+Go manual build extracts as expected. Counts
+unchanged: 414 tests (329 Rust + 85 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. Lints: cargo
+fmt/clippy -D warnings (all targets), go vet/gofmt,
+gcc -Wall -Wextra -Werror on all five runtimes.
+
+## 92. v3.27.0 — Visibility modules
+
+`pub fn` exports a function from its file. The rule is
+opt-in per file, chosen so no existing module changes
+meaning: a file with any `pub fn` exports only those;
+a file with no `pub` at all is legacy and exports
+everything, exactly as before. `pub` is contextual,
+like `as` in v3.24 — recognised only before a top-level
+`fn`, an ordinary identifier everywhere else (`fn pub()`
+and a variable named `pub` still work), so the keyword
+count stays 81 and no editor/LSP keyword list moves.
+`pub fn main` is rejected: main is the entry point, not
+an export. A stray `pub` not followed by `fn` names the
+fix at parse time.
+
+Enforcement is the loader's, across both import forms.
+Only exported functions enter the flat namespace or an
+alias's member set. A private function is callable
+inside its own file, never collides with another file's
+functions (private `helper` in a library and `helper`
+in the entry file coexist, flat or aliased), and
+shadows a same-named exported flat import inside its
+own file only — other files still see the exported
+one. Exported-vs-exported duplicates keep the exact
+pre-v3.27 error. The entry file follows the same rule:
+a flat-imported module can call the entry's `pub`
+functions, not its private ones. Diagnostics say
+"private" with the fix (`mark it 'pub fn helper' in
+<file>`) for qualified, flat, and alias-shadowed calls,
+and the unknown-member listing names exported members
+only, never private ones. Packages follow the same
+rule through the same loader; `deps`/`lock`/`watch`
+closures, bounds, cycle detection, diagnose (LSP), and
+the wasm subset gate are unchanged, because visibility
+only decides which names a file's scope contains.
+
+Surfaces that read source lexically learned the form:
+`grass doc` lists only the exported surface of a `pub`
+file (main always shows; legacy files document
+everything) and renders `pub fn` signatures; the REPL
+classifies a `pub fn` chunk as a function definition;
+LSP symbol detail shows `pub fn`. The formatter needed
+no change (brace depth only). Example:
+`examples/modules-namespaced/` — `math.grass` now uses
+`pub` with a private `twice`, `text.grass` stays
+legacy, output unchanged.
+
+Rejected: making non-`pub` private unconditionally
+(breaks every existing module for a purity nobody
+asked for), `pub` as a real keyword (breaks `fn pub()`
+and moves every keyword list), visibility on imports
+or re-export syntax (no demand; flat imports already
+state their form), and private-by-default with an
+`export *` escape (same breakage, more syntax).
+
+Counts: 418 tests (332 Rust + 86 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.27.0 NOT
+VERIFIED: expect banner v3.27.0, Rust 332, Go 86,
+harness 618/618 rss.

@@ -24,6 +24,7 @@ mod diag;
 mod ir;
 mod lexer;
 mod rc;
+mod runtime_cache;
 mod types;
 mod wasm;
 
@@ -32,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.25.2";
+const VERSION: &str = "3.27.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.25.2, doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.27.0, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -764,78 +765,12 @@ fn verify_package_pin(pin: &PackagePin, source: &str, display: &str) -> Result<(
     Ok(())
 }
 
-/// SHA-256 (FIPS 180-4), hand-rolled: the compiler has
-/// no crypto dependency and needs exactly this to
-/// verify package pins. Pinned by known-answer tests.
+/// SHA-256 (FIPS 180-4), hand-rolled in runtime_cache.rs
+/// (shared with the C runtime object cache): the compiler
+/// has no crypto dependency and needs exactly this to verify
+/// package pins. Pinned by known-answer tests.
 fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-    h.iter().map(|word| format!("{word:08x}")).collect()
+    runtime_cache::sha256_hex(data)
 }
 
 #[cfg(test)]
@@ -939,6 +874,22 @@ fn resolved_name(file_index: usize, name: &str) -> String {
     } else {
         mangled_name(file_index, name)
     }
+}
+
+/// Visibility (v3.27): a file that marks any function
+/// `pub fn` exports only those; a file with no `pub` at
+/// all is legacy and exports everything, exactly as
+/// before v3.27, so existing modules keep working
+/// untouched. A private function is still callable
+/// inside its own file, never collides with another
+/// file's functions, and shadows a same-named exported
+/// import inside its own file only.
+fn is_exported(file: &LoadedFile, func: &ast::FnDef) -> bool {
+    func.is_pub || !file.functions.iter().any(|f| f.is_pub)
+}
+
+fn is_private(file: &LoadedFile, func: &ast::FnDef) -> bool {
+    !is_exported(file, func)
 }
 
 struct Loader {
@@ -1191,6 +1142,12 @@ struct FileScope {
     /// private module's or the entry file's function,
     /// leaking across the namespace boundary.
     defined_elsewhere: std::collections::HashMap<String, String>,
+    /// Private (non-exported, v3.27) function name -> its
+    /// file, for files this file can otherwise reach
+    /// (flat closure / direct flat imports). An
+    /// unqualified call to one must say "private", not
+    /// the generic not-imported hint.
+    private_elsewhere: Vec<(String, String)>,
 }
 
 impl FileScope {
@@ -1290,6 +1247,12 @@ fn duplicate_fn_diag(display: &str, func: &ast::FnDef, origin_display: &str) -> 
 ///   calls and `alias.fn(...)` reach the same function,
 ///   and because it sits in the flat closure its own
 ///   body keeps flat-closure resolution.
+/// - Visibility (v3.27) cuts across both forms: a file
+///   with any `pub fn` exports only those, a file with
+///   none exports everything (legacy). Private functions
+///   enter no flat namespace, are not alias members,
+///   never collide across files, and shadow a same-named
+///   exported import inside their own file only.
 fn resolve_loaded(
     loader: &mut Loader,
     mut main_fn: ast::FnDef,
@@ -1325,6 +1288,14 @@ fn resolve_loaded(
     for index in flat_order {
         let display = loader.loaded[index].display.clone();
         for func in &loader.loaded[index].functions {
+            // Only exported functions enter the flat
+            // namespace (v3.27); a private function never
+            // collides with another file's, exported or
+            // private. Legacy files export everything, so
+            // their duplicate checks are unchanged.
+            if is_private(&loader.loaded[index], func) {
+                continue;
+            }
             if let Some(origin) = flat_origin.get(&func.name) {
                 return Err(duplicate_fn_diag(&display, func, origin));
             }
@@ -1370,6 +1341,11 @@ fn resolve_loaded(
             }
             let target_display = loader.loaded[edge.target].display.clone();
             for func in &loader.loaded[edge.target].functions {
+                // A flat import brings in only the
+                // target's exported functions (v3.27).
+                if is_private(&loader.loaded[edge.target], func) {
+                    continue;
+                }
                 if let Some((_, origin)) = direct.get(&func.name) {
                     if !in_flat_closure[index] {
                         return Err(duplicate_fn_diag(&target_display, func, origin));
@@ -1387,7 +1363,16 @@ fn resolve_loaded(
         }
         for func in &loader.loaded[index].functions {
             if let Some((_, origin)) = direct.get(&func.name) {
-                if !in_flat_closure[index] {
+                if is_private(&loader.loaded[index], func) {
+                    // Own private shadows a same-named
+                    // exported import in this file only
+                    // (v3.27); other files still see the
+                    // exported one.
+                    direct.insert(
+                        func.name.clone(),
+                        (resolved_name(index, &func.name), display.clone()),
+                    );
+                } else if !in_flat_closure[index] {
                     return Err(duplicate_fn_diag(&display, func, origin));
                 }
             } else {
@@ -1434,13 +1419,48 @@ fn resolve_loaded(
             aliases.push((alias.clone(), edge.target, edge.path.clone()));
         }
         let unqualified = if in_flat_closure[index] {
-            flat_namespace.clone()
+            // Exported flat namespace, plus this file's
+            // own private functions shadowing any
+            // same-named export inside this file (v3.27).
+            let mut scope = flat_namespace.clone();
+            for func in &loader.loaded[index].functions {
+                if is_private(&loader.loaded[index], func) {
+                    scope.insert(func.name.clone(), resolved_name(index, &func.name));
+                }
+            }
+            scope
         } else {
             direct
                 .into_iter()
                 .map(|(name, (resolved, _))| (name, resolved))
                 .collect()
         };
+        // Private functions in files this file reaches
+        // flatly (v3.27), for an accurate diagnostic
+        // instead of "does not flat-import".
+        let mut private_elsewhere: Vec<(String, String)> = Vec::new();
+        let reachable: Vec<usize> = if in_flat_closure[index] {
+            (0..file_count)
+                .filter(|&i| in_flat_closure[i] && i != index)
+                .collect()
+        } else {
+            let mut targets: Vec<usize> = Vec::new();
+            for edge in &loader.loaded[index].imports {
+                if edge.alias.is_none() && !targets.contains(&edge.target) {
+                    targets.push(edge.target);
+                }
+            }
+            targets
+        };
+        for target in reachable {
+            let target_file = &loader.loaded[target];
+            for func in &target_file.functions {
+                if is_private(target_file, func) {
+                    private_elsewhere
+                        .push((func.display_name.clone(), target_file.display.clone()));
+                }
+            }
+        }
         let mut var_names = declared;
         var_names.extend(assigned);
         scopes.push(FileScope {
@@ -1448,6 +1468,7 @@ fn resolve_loaded(
             aliases,
             var_names,
             defined_elsewhere: defined_elsewhere.clone(),
+            private_elsewhere,
         });
     }
     // Rewrite bodies: entry (main + functions) first,
@@ -1608,40 +1629,73 @@ fn rewrite_expr(
                 return Err(vec![Diagnostic::new(display, line, column, hint)]);
             };
             let target_file = &loaded[target];
-            if !target_file
+            let member_fn = target_file
                 .functions
                 .iter()
-                .any(|func| func.display_name == member)
-            {
+                .find(|func| func.display_name == member);
+            if let Some(func) = member_fn {
+                if is_private(target_file, func) {
+                    // Defined but not exported (v3.27):
+                    // say private, and name the fix.
+                    return Err(vec![Diagnostic::new(
+                        display,
+                        line,
+                        column,
+                        format!(
+                            "function '{}' is private in module '{}' ({}): only 'pub fn' functions are exported from a file that uses 'pub' (call an exported function as '{}.<name>(...)', or mark it 'pub fn {}' in {})",
+                            member, alias, target_file.display, alias, member, target_file.display
+                        ),
+                    )]);
+                }
+            } else {
                 // Not re-exported? Name the file it came
-                // from so the fix is one import away.
+                // from so the fix is one import away. A
+                // private function in the dep is not
+                // re-exportable either; say so plainly.
                 let mut hint = String::new();
                 for edge in &target_file.imports {
-                    if edge.alias.is_none()
-                        && loaded[edge.target]
+                    if edge.alias.is_none() {
+                        let dep = &loaded[edge.target];
+                        if let Some(func) = dep
                             .functions
                             .iter()
-                            .any(|func| func.display_name == member)
-                    {
-                        hint = format!(
-                            " ('{}' is defined in {}, which {} flat-imports; flat imports are not re-exported through an alias — import that file directly)",
-                            member, loaded[edge.target].display, target_file.display
-                        );
-                        break;
+                            .find(|func| func.display_name == member)
+                        {
+                            hint = if is_private(dep, func) {
+                                format!(
+                                    " ('{}' is private in {}, which {} flat-imports; private functions never leave their file — mark it 'pub fn {}' there and import that file directly)",
+                                    member, dep.display, target_file.display, member
+                                )
+                            } else {
+                                format!(
+                                    " ('{}' is defined in {}, which {} flat-imports; flat imports are not re-exported through an alias — import that file directly)",
+                                    member, dep.display, target_file.display
+                                )
+                            };
+                            break;
+                        }
                     }
                 }
+                // List exported members only (v3.27):
+                // private names are not the caller's API.
                 let members: Vec<&str> = target_file
                     .functions
                     .iter()
+                    .filter(|func| is_exported(target_file, func))
                     .map(|func| func.display_name.as_str())
                     .collect();
                 let listing = if members.is_empty() {
-                    "it defines no functions".to_string()
+                    if target_file.functions.is_empty() {
+                        "it defines no functions".to_string()
+                    } else {
+                        "it exports no functions (its functions are private; mark one 'pub fn' to export it)"
+                            .to_string()
+                    }
                 } else if members.len() <= 12 {
-                    format!("it defines: {}", members.join(", "))
+                    format!("it exports: {}", members.join(", "))
                 } else {
                     format!(
-                        "it defines: {}, and {} more",
+                        "it exports: {}, and {} more",
                         members[..12].join(", "),
                         members.len() - 12
                     )
@@ -1651,7 +1705,7 @@ fn rewrite_expr(
                     line,
                     column,
                     format!(
-                        "module '{}' ({}) has no function '{}' ({}; check the spelling, or call one of those as '{}.<name>(...)'){}",
+                        "module '{}' ({}) has no exported function '{}' ({}; check the spelling, or call one of those as '{}.<name>(...)'){}",
                         alias, target_file.display, member, listing, alias, hint
                     ),
                 )]);
@@ -1692,23 +1746,48 @@ fn rewrite_expr(
                 Some(resolved) => *name = resolved.clone(),
                 None => {
                     // Defined only behind an alias? Say so,
-                    // with the qualified spelling.
+                    // with the qualified spelling — or, if
+                    // it is private there (v3.27), say that
+                    // instead of suggesting a call that
+                    // would also fail.
                     for (alias, target, path) in &scope.aliases {
-                        if loaded[*target]
+                        let target_file = &loaded[*target];
+                        if let Some(func) = target_file
                             .functions
                             .iter()
-                            .any(|func| &func.display_name == name)
+                            .find(|func| &func.display_name == name)
                         {
-                            return Err(vec![Diagnostic::new(
-                                display,
-                                *line,
-                                *column,
+                            let message = if is_private(target_file, func) {
+                                format!(
+                                    "function '{}' is private in module '{}' ({}): only 'pub fn' functions are exported from a file that uses 'pub' (mark it 'pub fn {}' in {}, then call '{}.{}(...)')",
+                                    name, alias, target_file.display, name, target_file.display, alias, name
+                                )
+                            } else {
                                 format!(
                                     "function '{}' is not in this file's flat namespace: it belongs to module '{}' (import \"{}\" as {}) — call '{}.{}(...)', or flat-import the file without 'as'",
                                     name, alias, path, alias, alias, name
-                                ),
-                            )]);
+                                )
+                            };
+                            return Err(vec![Diagnostic::new(display, *line, *column, message)]);
                         }
+                    }
+                    // Private in a file this file flat-
+                    // reaches (v3.27): name it, do not claim
+                    // the file was not imported.
+                    if let Some((_, origin)) = scope
+                        .private_elsewhere
+                        .iter()
+                        .find(|(private_name, _)| private_name == name)
+                    {
+                        return Err(vec![Diagnostic::new(
+                            display,
+                            *line,
+                            *column,
+                            format!(
+                                "function '{}' is private in {}: only 'pub fn' functions are exported from a file that uses 'pub' (call an exported function, or mark it 'pub fn {}' in {})",
+                                name, origin, name, origin
+                            ),
+                        )]);
                     }
                     if name != "main" {
                         // Defined somewhere this file cannot
@@ -2034,8 +2113,8 @@ fn compile_file_inner(
         )]);
     }
     let codegen_result = (|| -> Result<(), String> {
-        codegen::emit_object(&ir_module, &obj_path)?;
-        codegen::link(&obj_path, output)?;
+        let runtimes = codegen::emit_object(&ir_module, &obj_path)?;
+        codegen::link(&obj_path, output, &runtimes)?;
         Ok(())
     })();
     // The object file is an intermediate; never leave it behind, even
@@ -10336,7 +10415,7 @@ fn main() {
         );
         let diags = compile_file(&input, &dir.join("p2"), false).expect_err("not re-exported");
         assert!(
-            diags[0].message.contains("has no function 'f'")
+            diags[0].message.contains("has no exported function 'f'")
                 && diags[0].message.contains("not re-exported"),
             "{}",
             diags[0].message
@@ -10410,7 +10489,7 @@ fn main() {
             // Unknown member lists what the module defines.
             (
                 "import \"lib.grass\" as lib\nfn main() { print(lib.triple(21)) }\n",
-                "has no function 'triple'",
+                "has no exported function 'triple'",
             ),
             // A member called flat names the qualified form.
             (
@@ -10615,7 +10694,9 @@ fn main() {
         let diags = diagnose_source(&input, broken.to_string());
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert!(
-            diags[0].message.contains("has no function 'triple'"),
+            diags[0]
+                .message
+                .contains("has no exported function 'triple'"),
             "{}",
             diags[0].message
         );
@@ -10648,6 +10729,120 @@ fn main() {
         assert!(
             diags[0].message.contains("array literals") && diags[0].file.ends_with("lib.grass"),
             "{diags:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v327_visibility_pub_exports_and_legacy() {
+        // A file with any `pub fn` exports only those, in
+        // both import forms; its private helper stays
+        // callable inside the file and never collides
+        // with the entry file's same-named function. A
+        // legacy file with no `pub` exports everything,
+        // exactly as before.
+        let dir = test_dir("v327-visibility");
+        write_source(
+            &dir,
+            "lib.grass",
+            "fn helper(x) => x + 1\npub fn api(x) => helper(x) * 10\n",
+        );
+        write_source(&dir, "leg.grass", "fn legacy(x) => x + 2\n");
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"lib.grass\" as lib\nimport \"lib.grass\"\nimport \"leg.grass\"\nfn helper(x) => x + 1000\nfn main() {\n    print(lib.api(1))\n    print(api(2))\n    print(helper(1))\n    print(legacy(40))\n}\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("visibility compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("20\n30\n1001\n42\n", 0));
+        // Private through the alias, private through the
+        // flat import, and private named unqualified
+        // behind an alias: all say private, with the fix.
+        for (name, src) in [
+            (
+                "m2.grass",
+                "import \"lib.grass\" as lib\nfn main() { print(lib.helper(1)) }\n",
+            ),
+            (
+                "m3.grass",
+                "import \"lib.grass\"\nfn main() { print(helper(1)) }\n",
+            ),
+            (
+                "m4.grass",
+                "import \"lib.grass\" as lib\nfn main() { print(helper(1)) }\n",
+            ),
+        ] {
+            let input = write_source(&dir, name, src);
+            let diags =
+                compile_file(&input, &dir.join("px"), false).expect_err("private must fail");
+            assert!(
+                diags[0].message.contains("is private")
+                    && diags[0].message.contains("pub fn helper"),
+                "{name}: {}",
+                diags[0].message
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v327_visibility_shadow_duplicate_and_entry() {
+        // Own private shadows a same-named exported flat
+        // import inside its own file only; exported vs
+        // exported is still a duplicate error; the entry
+        // file's private function is not callable from a
+        // flat-imported module, its pub one is.
+        let dir = test_dir("v327-shadow");
+        write_source(&dir, "dep.grass", "pub fn f(x) => x + 100\n");
+        write_source(
+            &dir,
+            "mod.grass",
+            "import \"dep.grass\"\nfn f(x) => x + 1\npub fn run(x) => f(x)\n",
+        );
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"mod.grass\" as m\nimport \"dep.grass\"\nfn main() {\n    print(m.run(1))\n    print(f(1))\n}\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("shadow compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("2\n101\n", 0));
+        // Exported vs exported across flat imports: the
+        // pre-v3.27 duplicate error, unchanged.
+        write_source(&dir, "dep2.grass", "pub fn f(x) => x + 200\n");
+        let input = write_source(
+            &dir,
+            "dup.grass",
+            "import \"dep.grass\"\nimport \"dep2.grass\"\nfn main() { print(f(1)) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("pd"), false).expect_err("duplicate exported");
+        assert!(
+            diags[0].message.contains("already defined"),
+            "{}",
+            diags[0].message
+        );
+        // Entry visibility: a flat module can call the
+        // entry's pub function, not its private one.
+        write_source(&dir, "caller.grass", "fn go(x) => open(x)\n");
+        let input = write_source(
+            &dir,
+            "entry.grass",
+            "import \"caller.grass\"\nfn secret(x) => x + 1\npub fn open(x) => secret(x) * 2\nfn main() { print(go(1)) }\n",
+        );
+        let output = dir.join("prog2");
+        compile_file(&input, &output, false).expect("entry pub compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("4\n", 0));
+        write_source(&dir, "caller.grass", "fn go(x) => secret(x)\n");
+        let diags =
+            compile_file(&input, &dir.join("pe"), false).expect_err("entry private must fail");
+        assert!(
+            diags[0].message.contains("is private"),
+            "{}",
+            diags[0].message
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.25.2), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.27.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -940,7 +940,52 @@ yang sama + contract preview. 406 tes (321 Rust +
 terverifikasi (expect banner v3.25.2, Rust 321,
 Go 85, harness 618/618 rss). Detail: §89.
 
-**Yang belum:** verifikasi HP v3.25.2;
+**v3.26.0 — cache object runtime C:** runtime C
+embedded (json/http/sys/float/clone) nggak lagi
+di-compile ulang tiap build. Object di-cache di
+`$XDG_CACHE_HOME/grass/runtime-objects-v1` (fallback
+`~/.cache/...`; `GRASS_RUNTIME_CACHE_DIR` override,
+`GRASS_RUNTIME_CACHE=off` matiin). Key = hash source
+runtime + versi grassc + platform + argv compile +
+identitas `cc` (isi file resolved + probe
+`--version`/`-dumpmachine`/`-print-search-dirs` +
+subtool `cc1`/`as`) + environment driver (list yang
+sama kayak test cache). Manifest di samping object
+nyatet semua header yang dibaca compiler (depfile
+`-MD`) + hash-nya, diverifikasi ulang tiap hit;
+korupsi/mismatch = compile ulang, nggak pernah link
+salah. Tulis atomik (temp+fsync+rename, object dulu
+baru manifest), bounded 64 entry/128 MiB evict
+tertua, semua kegagalan cache degrade ke compile
+fresh. Limit jujur: direktori cache dipercaya kayak
+`$HOME` (leaf dibuat 0700, symlink ditolak, tapi
+writer yang udah bisa nulis di situ bisa nanam pair
+object+manifest konsisten), wrapper compiler yang
+dispatch dari state di luar env/probe yang di-hash
+bisa ngalahin key. 414 tes (329 Rust + 85 Go),
+harness 618/618. HP v3.26.0 belum terverifikasi
+(expect banner v3.26.0, Rust 329, Go 85, harness
+618/618 rss). Detail: §90.
+
+**v3.27.0 — visibility modules:** `pub fn` export
+dari file-nya. File dengan `pub` apa pun hanya
+export yang `pub`; sisanya private — bisa dipanggil
+di file sendiri, nggak masuk flat namespace, bukan
+member alias, nggak pernah tabrakan antar-file, dan
+shadow import exported bernama sama di file sendiri
+aja. File tanpa `pub` sama sekali = legacy, export
+semua persis kayak sebelumnya, modul lama nggak
+perlu diubah. `pub` kontekstual kayak `as` (keyword
+tetap 81, `fn pub()`/variabel `pub` tetap jalan),
+`pub fn main` ditolak, diagnostik private nyebut
+fix-nya, `grass doc` hanya list permukaan exported
+file `pub`, REPL kenal chunk `pub fn`, LSP detail
+`pub fn`. 418 tes (332 Rust + 86 Go), harness
+618/618. HP v3.27.0 belum terverifikasi (expect
+banner v3.27.0, Rust 332, Go 86, harness 618/618
+rss). Detail: §92.
+
+**Yang belum:** verifikasi HP v3.27.0;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan); array/map/JSON di
 target wasm (subset inti dulu, dinyatakan).
