@@ -369,6 +369,14 @@ fi
 if [ -n "$verbose" ]; then
     cat "$tmp_out"
 else
+    # OUT-OF-CLAIM lines from a passing Go test are summary
+    # too (v3.27.2, same rule as the Rust stage): t.Logf
+    # output is captured in the -v stream with a
+    # file:line prefix, and a sub-case that could not be
+    # asserted on this platform must be visible in the
+    # quiet gate, not only in verbose mode.
+    grep -E 'OUT-OF-CLAIM' "$tmp_out" \
+        | sed 's/^ *[A-Za-z0-9_.-]*\.go:[0-9]*: //' || true
     go_passed="$(grep -c -- '--- PASS' "$tmp_out" || true)"
     echo "ok  grass  ($go_passed passed)"
 fi

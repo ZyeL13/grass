@@ -1126,6 +1126,13 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            Some(TokenKind::Ident(word)) if word == "pub" => {
+                // `pub fn` may follow a flat import directly
+                // (v3.27.2): `pub` is the next top-level item,
+                // not a stray identifier. A stray `pub` not
+                // followed by `fn` is diagnosed by the
+                // top-level loop, which names the real fix.
+            }
             Some(TokenKind::Ident(word)) => {
                 // A bare identifier after the path is always a
                 // mistake at top level; name the namespace form.
@@ -1136,7 +1143,7 @@ impl<'a> Parser<'a> {
                     t.line,
                     t.column,
                     format!(
-                        "expected 'as <alias>' or the next 'import'/'fn' after import \"{}\" but found identifier '{}' (write import \"{}\" as {} for a namespace, or remove '{}')",
+                        "expected 'as <alias>' or the next 'import'/'fn'/'pub fn' after import \"{}\" but found identifier '{}' (write import \"{}\" as {} for a namespace, or remove '{}')",
                         path, word, path, word, word
                     ),
                 ));

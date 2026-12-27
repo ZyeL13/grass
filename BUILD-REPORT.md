@@ -6243,3 +6243,45 @@ VA + forced RSS, leak-allowed 0. Phone v3.27.1 NOT
 VERIFIED: expect banner v3.27.1, Rust 333, Go 86,
 harness 618/618 rss, with OUT-OF-CLAIM lines for the
 hardlink sub-cases.
+
+## 94. v3.27.2 — Audit MEDIUM fixes (flat-import pub + Go OUT-OF-CLAIM)
+
+Audit XU-20261228-001 (PASS WITH WARNINGS, phone
+GREEN scoped v3.27.1) confirmed two MEDIUMs:
+
+1. `C-VIS-FLAT-IMPORT-PUB`: `import "lib.grass"`
+   directly followed by `pub fn` was rejected rc1 by
+   parse_import's trailing-identifier check, with a
+   misleading alias suggestion, in entry and module
+   files alike. `pub` after an import now starts the
+   next top-level item; a stray `pub` not followed by
+   `fn` keeps the pub diagnostic that names the fix,
+   and the trailing-identifier error now lists
+   `'pub fn'` among the legal continuations.
+   Regression test covers entry + module forms and
+   the stray-pub diagnostic.
+2. `C-GO-OOC-INVISIBLE`: the Go hardlink
+   OUT-OF-CLAIM line (t.Logf, file:line prefixed in
+   the captured -v stream) was dropped by test.sh's
+   quiet filter, so a sub-case that could not be
+   asserted on the phone read as a plain green. The
+   quiet Go stage now surfaces OUT-OF-CLAIM lines
+   (prefix stripped), same rule as the Rust stage
+   since v2.2.2. The quiet-gate stub test feeds a
+   Go-style prefixed line and asserts it shows.
+
+LOWs: README stale test counts corrected to exact
+(420 = 334 Rust + 86 Go, both places); TERMUX/README/
+ROADMAP phone wording records v3.27.1 GREEN scoped
+instead of NOT VERIFIED; the security workflow header
+no longer claims CodeQL findings fail the run —
+cargo audit fails on a new advisory, CodeQL is
+advisory-only with alerts in the Security tab (the
+README already said this; the header now agrees).
+Note the workflow file changed, so pushing it needs
+the PAT route, not the App token.
+
+Counts: 420 tests (334 Rust + 86 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.27.2 NOT
+VERIFIED: expect banner v3.27.2, Rust 334, Go 86,
+harness 618/618 rss.

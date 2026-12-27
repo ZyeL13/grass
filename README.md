@@ -55,7 +55,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.27.1**. Repo:
+Current version: **v3.27.2**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -1207,7 +1207,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.27.1
+ -- 🌱 --  grass 3.27.2
   / | \   growing something reliable
 
 grass test
@@ -1460,7 +1460,7 @@ byte-identical (encoded in memory, written via temp + rename).
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **406 automated tests** (321 Rust + 85 Go) plus a
+- **420 automated tests** (334 Rust + 86 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1725,8 +1725,14 @@ is bounded by the evidence:
   longer dies on a transient accept error, RSS-capped
   failures surface their stderr, and the hardlink
   sub-cases are OUT-OF-CLAIM (loud, not skipped) only
-  where link() itself is denied. Phone v3.27.1 NOT
-  VERIFIED (expect banner v3.27.1, Rust 333, Go 86,
+  where link() itself is denied. Phone v3.27.1 GREEN
+  scoped (Rust 333, Go 86, harness 618/618 `rss`).
+  v3.27.2 fixes the audit's two MEDIUMs (BUILD-REPORT
+  §94): a flat import directly followed by `pub fn`
+  parses (entry and module alike), and a passing Go
+  test's OUT-OF-CLAIM line is visible in the quiet
+  gate, same as the Rust stage. Phone v3.27.2 NOT
+  VERIFIED (expect banner v3.27.2, Rust 334, Go 86,
   harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
@@ -1921,7 +1927,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-406 automated tests (321 Rust + 85 Go) plus the 618-program proof
+420 automated tests (334 Rust + 86 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

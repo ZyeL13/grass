@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.27.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.27.2), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -995,11 +995,18 @@ error transient, kegagalan RSS-capped nampilin
 stderr-nya, sub-case hardlink OUT-OF-CLAIM (loud,
 bukan skip) hanya di platform yang `link()`-nya
 ditolak. 419 tes (333 Rust + 86 Go), harness 618/618.
-HP v3.27.1 belum terverifikasi (expect banner
-v3.27.1, Rust 333, Go 86, harness 618/618 rss).
-Detail: §93.
+HP v3.27.1 GREEN scoped (Rust 333, Go 86, harness
+618/618 rss). Detail: §93.
 
-**Yang belum:** verifikasi HP v3.27.1;
+**v3.27.2 — audit MEDIUM fixes:** flat import langsung
+diikuti `pub fn` sekarang parse (entry + modul), dan
+baris OUT-OF-CLAIM tes Go yang pass kelihatan di quiet
+gate kayak stage Rust. 420 tes (334 Rust + 86 Go),
+harness 618/618. HP v3.27.2 belum terverifikasi
+(expect banner v3.27.2, Rust 334, Go 86, harness
+618/618 rss). Detail: §94.
+
+**Yang belum:** verifikasi HP v3.27.2;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan); array/map/JSON di
 target wasm (subset inti dulu, dinyatakan).

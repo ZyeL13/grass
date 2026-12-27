@@ -425,8 +425,12 @@ transport error a bounded number of times, and the
 hardlink sub-cases are OUT-OF-CLAIM where Android
 denies link() — expect an OUT-OF-CLAIM line for those
 on the phone, not a failure and not a skip. Phone
-v3.27.1 NOT VERIFIED (419 tests + 618-program harness;
-expect banner v3.27.1, Rust 333, Go 86, harness
+v3.27.1 GREEN scoped (419 tests, Rust 333, Go 86,
+harness 618/618 `rss`). v3.27.2 fixes flat import
+followed by `pub fn` and makes Go OUT-OF-CLAIM lines
+visible in the quiet gate (BUILD-REPORT §94). Phone
+v3.27.2 NOT VERIFIED (420 tests + 618-program harness;
+expect banner v3.27.2, Rust 334, Go 86, harness
 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on

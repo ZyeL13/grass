@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.27.1";
+const VERSION: &str = "3.27.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.27.1, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.27.2, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -10006,7 +10006,17 @@ fn main() {
              fi\n\
              exit 0\n",
         );
-        write_stub("go", "#!/bin/sh\necho '--- PASS: TestStub'\nexit 0\n");
+        // Go stage too (v3.27.2, MEDIUM C-GO-OOC-INVISIBLE):
+        // a passing Go test's t.Logf OUT-OF-CLAIM line
+        // carries a file:line prefix in the -v stream and
+        // was dropped by the quiet filter.
+        write_stub(
+            "go",
+            "#!/bin/sh\n\
+             echo '    doc_test.go:152: OUT-OF-CLAIM: hardlink creation denied on this platform'\n\
+             echo '--- PASS: TestStub'\n\
+             exit 0\n",
+        );
         write_stub(
             "python3",
             "#!/bin/sh\necho 'programs: 1  pass: 1'\nexit 0\n",
@@ -10039,6 +10049,10 @@ fn main() {
         assert!(
             stdout.contains("asserted at 2/3"),
             "quiet gate must show asserted count: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("OUT-OF-CLAIM: hardlink creation denied"),
+            "quiet gate must show Go OUT-OF-CLAIM: {stdout:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10937,6 +10951,47 @@ fn main() {
             compile_file(&input, &dir.join("pe"), false).expect_err("entry private must fail");
         assert!(
             diags[0].message.contains("is private"),
+            "{}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3272_flat_import_followed_by_pub_fn() {
+        // Audit MEDIUM C-VIS-FLAT-IMPORT-PUB: a flat import
+        // directly followed by `pub fn` was rejected by
+        // parse_import's trailing-identifier check with a
+        // misleading alias suggestion, in entry and module
+        // files alike. `pub` there starts the next
+        // top-level item; a stray `pub` keeps its own
+        // diagnostic.
+        let dir = test_dir("v3272-flat-pub");
+        write_source(&dir, "base.grass", "fn base() => 40\n");
+        write_source(
+            &dir,
+            "lib.grass",
+            "import \"base.grass\"\npub fn api() => base() + 2\n",
+        );
+        let input = write_source(
+            &dir,
+            "main.grass",
+            "import \"lib.grass\"\npub fn mine() => api()\nfn main() { print(mine()) }\n",
+        );
+        let output = dir.join("prog");
+        compile_file(&input, &output, false).expect("flat import + pub fn compile");
+        let (stdout, code) = run_binary(&output);
+        assert_eq!((stdout.as_str(), code), ("42\n", 0));
+        // Stray `pub` after an import: the pub diagnostic,
+        // not the alias suggestion.
+        let input = write_source(
+            &dir,
+            "stray.grass",
+            "import \"lib.grass\"\npub helper() => 1\nfn main() { print(api()) }\n",
+        );
+        let diags = compile_file(&input, &dir.join("ps"), false).expect_err("stray pub");
+        assert!(
+            diags[0].message.contains("'pub' only marks"),
             "{}",
             diags[0].message
         );
