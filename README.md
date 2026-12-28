@@ -33,6 +33,22 @@ before an agent is given the ability to run what it generates.**
 Everything else — the syntax, the ownership model, the refusals
 below — follows from that.
 
+That makes Grass **fast for AI agents** in the specific sense
+that matters here: a short, checkable loop between drafting a
+program and knowing whether it is safe to run. No type
+annotations to invent, diagnostics that name the file, line,
+column, and fix, error values instead of exits for the outside
+world, `grass test` skipping unchanged passes by content hash
+(v3.15), cached C runtime objects so recompiles do not repay
+the same `cc` work (v3.26), and read-only `grassc diagnose`
+behind LSP-lite for editor feedback without codegen or
+execution (v3.17). This is a secondary positioning, not a
+speed crown: Grass does not claim to be the fastest language
+for agents, ships no comparative benchmark against other
+agent-first languages, and will not trade the trust rule above
+for a shorter loop. Fast means fewer unverified steps, not
+fewer checks.
+
 ```grass
 fn main() {
     r := http_get("https://example.com/")

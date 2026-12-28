@@ -6285,3 +6285,28 @@ Counts: 420 tests (334 Rust + 86 Go), harness 618/618
 VA + forced RSS, leak-allowed 0. Phone v3.27.2 NOT
 VERIFIED: expect banner v3.27.2, Rust 334, Go 86,
 harness 618/618 rss.
+
+## 95. Positioning — fast for AI agents (secondary, honest)
+
+Docs-only, no version bump (stays v3.27.2). The README
+now states the secondary positioning explicitly: Grass
+is fast for AI agents in the sense of a short, checkable
+draft-to-verdict loop — no type annotations to invent,
+diagnostics naming file/line/column and the fix, error
+values instead of exits, `grass test` skipping unchanged
+passes by content hash (v3.15, §74), cached C runtime
+objects (v3.26, §90), and read-only `grassc diagnose`
+behind LSP-lite (v3.17, §77). It is deliberately not a
+speed crown: no claim to be the fastest language for
+agents, no comparative benchmark against other
+agent-first languages, and the trust rule (compiler
+trustworthy before an agent runs what it generates)
+stays primary. The Blood comparison that prompted this
+(2026-12-26) already shipped its concrete mechanism as
+cached tests; this section records the positioning
+sentence that mechanism earned, nothing more.
+
+Counts: 420 tests (334 Rust + 86 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.27.2 NOT
+VERIFIED: expect banner v3.27.2, Rust 334, Go 86,
+harness 618/618 rss.
