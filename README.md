@@ -71,7 +71,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.27.2**. Repo:
+Current version: **v3.29.0**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -968,7 +968,7 @@ there.
   stays an ordinary identifier everywhere else, so
   the keyword count stays 81. Loading, bounds, cycle
   detection, package pins, `deps`/`lock`/`watch`
-  closures and the wasm subset gate treat aliased
+  closures and the wasm target treat aliased
   imports exactly like flat ones. Example:
   `examples/modules-namespaced/`. Design and stated
   limits in BUILD-REPORT §86.
@@ -1047,12 +1047,11 @@ miscompile:
   suppressed but side effects repeated (file writes, HTTP,
   exec, sleep). It is an exploration tool, not a persistent
   process; see "REPL".
-- The WebAssembly target (v3.20) is a core subset, not the whole
-  language: int/bool/float/string values, functions, if/while,
-  print, and len/concat/contains/starts_with/to_string/to_float/
-  float_to_int/eprint/assert/exit_code. Arrays, maps, JSON, HTTP,
-  `for`, indexing and every other builtin are compile errors on
-  that target, naming the construct; see "WebAssembly target".
+- The WebAssembly target (v3.20 core subset, v3.29 full
+  parity) compiles the whole language: arrays, maps, JSON,
+  clone, string builtins, and the host-dependent builtins
+  through the `env` host contract; see "WebAssembly target"
+  for the contract and the stated bounds.
 - Values are 64-bit integers, f64 floats, strings, booleans,
   arrays, maps (string keys, one homogeneous value type), and
   JSON values.
@@ -1203,7 +1202,7 @@ cp compiler/target/release/grassc cmd/grass/grassc
 | `grass repl` | Interactive session (below): statements, bare expressions echo, `:help`/`:show`/`:clear`/`:quit`. Piped stdin works with no prompts. |
 | `grass watch [--interval <ms>] <file>` | Compile and run; poll the file + transitive imports by content hash and rerun on change (below). Ctrl-C stops, exit 0. |
 | `grass build <file> [-o out]` | Compile to `out` (default: file name without `.grass`). Prints `Built <path>`. |
-| `grass build --target wasm32 <file> [-o out.wasm]` | Compile the core subset (below) to a WebAssembly module (default: file name with `.wasm`). Unsupported constructs are compile errors naming them. |
+| `grass build --target wasm32 <file> [-o out.wasm]` | Compile the whole language (below) to a WebAssembly module (default: file name with `.wasm`). |
 | `grass check <file>` | Compile to a temp dir and discard it. Prints `OK: <file> compiles` or diagnostics. |
 | `grass version` | Versions of `grass` and `grassc`, plus platform and compiler path. |
 | `grass --help` | Welcome/identity frame, commands, grammar sketch. |
@@ -1223,7 +1222,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.27.2
+ -- 🌱 --  grass 3.29.0
   / | \   growing something reliable
 
 grass test
@@ -1400,83 +1399,132 @@ text, paths and import strings are escaped/fenced so they
 render as text, never markup (headings, lists, fences and
 backticks in the source cannot inject into the doc).
 
-### WebAssembly target (v3.20)
+### WebAssembly target (v3.20 core, v3.29 full parity)
 
-`grass build --target wasm32 <file.grass>` compiles a **core
-subset** to a `.wasm` module (default output: the file name with
+`grass build --target wasm32 <file.grass>` compiles the **whole
+language** to a `.wasm` module (default output: the file name with
 `.wasm`; `-o` overrides; `--target native` is the default native
 executable, and `run`/`check` reject `--target` rather than
-silently using native). Cranelift compiles WebAssembly *to*
-native code, it does not emit modules, so this backend is a small
-hand-rolled encoder in `compiler/src/wasm.rs` over the same typed
-HIR — no new dependency, no `cc`, no C runtime. Type errors are
-identical on both targets; the subset gate runs after
-typechecking and points at the unsupported construct.
+silently using native). Every construct and builtin runs with
+native semantics given a conforming host: arrays (literal, index,
+index-assign, functional `push`, `len`, `for`, print), maps
+(literal, insert-or-update, `has`/`del` in place, insertion-order
+live `for` walk, print), nested containers, `clone` deep copy
+preserving sharing, JSON (parse/stringify/kind/get/at/len/has/
+as_*/is_null, constructors, functional set/push/del, error
+ergonomics — depth cap 128, int vs float kinds distinct,
+duplicate keys last-wins at first position, `\u` + surrogate
+handling, `\u0000` rejected, malformed/beyond-i64/wrong-kind
+clean fatals with byte position or op name), string builtins
+(`trim`/`substring`/`replace`/`split`/`join`/`path_join`/`to_int`/
+`float_to_string`/`format_ms` with the native caps and fatals),
+print of arrays/maps one level and JSON in stringify form, and
+the host-dependent builtins (`args`/`env`/file I/O/`read_stdin`/
+`now_ms`/`sleep_ms`/`exec`/HTTP) through the host contract below.
+Modules/imports/visibility merge before HIR as usual. Type
+errors are identical on both targets (shared typechecker): wasm
+accepts nothing native rejects, including print of an unpinned
+or nested-container value. The one rejected shape is a function
+over 500 parameters (values ride in pairs, wasm hosts cap
+parameters at 1000), named with line and column; over 50000
+locals is likewise a named compile error.
 
-**Supported, whole program (unused functions included):**
-int/bool/float/string values (every value rides in one i64 word,
-floats as bits, strings as a pointer — so polymorphic functions
-like `fn id(x) => x` work at any of those types); declarations,
-assignment, `if`/`else`, `while`, `break`/`continue`, `return`,
-`print` of an int, bool, float or string; arithmetic and
-comparisons (int and float), short-circuit `&&`/`||`, string
-`==`/`!=`, `if` as a value, calls and recursion (imports merge
-as usual); and the builtins `len` (string only), `concat`,
-`contains`, `starts_with`, `to_string`, `to_float`,
-`float_to_int`, `eprint`, `assert`, `exit_code`.
-
-**Rejected, by name, with line and column:** arrays, maps, JSON,
-HTTP, `for`, indexing and index assignment, `push`/`has`/`del`/
-`clone`, `len` of an array, print of an array/map/JSON/unpinned
-value, and every other builtin (`env`, `args`, file I/O, `exec`,
-`substring`, `float_to_string`, …). Nothing unsupported is
-dropped or approximated.
+Cranelift compiles WebAssembly *to* native code, it does not emit
+modules, so this backend is a hand-rolled encoder in
+`compiler/src/wasm.rs` over the same typed HIR, merging a
+runtime: `compiler/src/wasm_runtime.c` is compiled once, offline
+(`scripts/build-wasm-runtime.sh`, clang `--target=wasm32
+-nostdlib`), embedded as base64 text in
+`wasm_runtime_blob.rs` (every tracked file stays UTF-8; the
+encoder decodes the exact bytes in a const fn), and at build
+time the encoder parses it, tree-shakes it to the entry points
+the program uses plus their call graph, remaps indices, and merges
+it with the user functions. Building a `.wasm` therefore needs
+no clang, `cc`, or new dependency — on the phone either. Values
+are `(word, tag)` pairs mirroring the native shape tag, so
+polymorphic dispatch (`clone`, container elements) reads the
+tag, never the word: an int whose bits look like a heap pointer
+clones as an int.
 
 **Host contract.** The module exports `memory` and `main`
-(`() -> ()`) and imports only what the program uses, from module
-`env`: `print_int(i64)`, `print_bool(i32)`, `print_float(f64)`,
-`print_string(ptr, len)`, `eprint_string(ptr, len)`,
+(`() -> ()`), plus `grass_alloc(size) -> ptr` when (and only
+when) a host import that allocates is present. It imports only
+what the program uses, from module `env`: `print_int(i64)`,
+`print_bool(i32)`, `print_float(f64)`, `print_string(ptr, len)`,
+`eprint_string(ptr, len) -> i64` (byte length),
 `assert_fail(msg_ptr, msg_len, loc_ptr, loc_len)`,
-`exit_code(i64)` (already clamped to 0..=255; the host must not
-return), and `fmod(f64, f64) -> f64` (only when float `%` is
-used — wasm has no fmod instruction). Print imports add the
-newline, like native `print`; float formatting is the host's
-job. There is no WASI: no files, env, args, clock or network.
-`examples/wasm-host.mjs` is a Node host providing the whole
-contract, including the native shortest-round-trip float format:
+`exit_code(i64)` (already clamped to 0..=255; must not return),
+`fmod(f64, f64) -> f64` (float `%` only), `fatal(ptr, len)`
+(clean fatal message, newline included; must not return — this
+is how native fatals mirror instead of bare traps),
+`format_float(f64) -> ptr` and `parse_float(ptr, len) -> f64`
+(native float text conversion; the returned string is
+length-prefixed and allocated via `grass_alloc`), and
+`host_call(op_ptr, op_len, req_ptr, req_len) -> ptr` for the
+host-dependent builtins: the request is JSON text, the response
+is length-prefixed JSON text allocated via `grass_alloc` and
+parsed by the module's own JSON parser, with the native
+`{"ok": ...}` / `{"error": ...}` / `{"status": n, "body": s}`
+shapes. Validation that native does before touching the host
+(empty paths, caps, exec argv bounds, HTTP URL/header rules)
+happens in the module, so error values match even with a minimal
+host; a malformed host response is a clean fatal naming the
+contract violation. `grass_alloc` may only be called from inside
+`host_call`/`format_float` callbacks, after `main` has started.
+Print imports add the newline, like native `print`. There is no
+WASI; files/env/args/clock/network come from the host contract.
+`examples/wasm-host.mjs` is a Node host implementing the whole
+contract for real (fs with the native caps, `exec` argv-only
+without a shell, HTTPS via curl with redirect/header bounds,
+native shortest-round-trip float format); its stated limits
+(Node-decoded argv/env, exec descendant kill, curl error-text
+mapping, header cap enforced after receipt) are in that file's
+header.
 
 ```bash
 grass build --target wasm32 examples/wasm.grass
-node examples/wasm-host.mjs wasm.wasm
+node examples/wasm-host.mjs wasm.wasm one two
 # 610
 # grass-wasm
 # 3.75
 # true
+# [3, 1, 2, 4]
+# ana=10
+# budi=7
+# {"tags":["wasm","grass"],"n":2}
+# [3, 1, 2]
+# [a, b, c]
+# [one, two]
 ```
 
 Strings are length-prefixed in linear memory (i32 byte length,
-then the UTF-8 bytes; `len` counts bytes, as native). Literals
-sit in a data segment from offset 1024, deduplicated;
-`concat`/`to_string` results come from a bump allocator over the
-exported memory (grown on demand) and are never freed — the
-instance's lifetime bounds them, the same trade-off native
-interning states. Differences from native, stated: a `concat`
-result over 16 MiB traps instead of printing a message and
-exiting 1; integer division/remainder by zero traps (as native),
-and wasm also traps `i64::MIN / -1` where ARM64 native wraps;
-recursion depth is the host's stack, so overflow traps instead
-of native's clean `grass: recursion too deep` message. The
-module uses `i64.trunc_sat_f64_s` and `memory.copy`, so the host
-needs WebAssembly 2.0 (Node, current browsers, wasmtime). A
-rejected or unwritable build leaves any existing output
-byte-identical (encoded in memory, written via temp + rename).
+then the UTF-8 bytes; `len` counts bytes, as native); literals
+are deduplicated in a data segment. Bounds, stated: allocation
+is a bump allocator that never frees (instance lifetime bounds
+it, the native interning trade-off); when the runtime is merged
+its shadow stack is the first 1 MiB of memory (a core-only
+program keeps the small layout, literals at 1024, one page);
+clone nesting is capped at 8192 levels with the native recursion
+message past it; user recursion depth is the host's stack, so
+overflow traps instead of native's clean `grass: recursion too
+deep`; integer division/remainder by zero traps, as native, and
+wasm also traps `i64::MIN / -1` where ARM64 native wraps; the
+hash index seed is fixed for deterministic output (native seeds
+from `/dev/urandom`), so crafted keys can degrade map/JSON
+lookups toward quadratic — correctness and insertion order
+unaffected. The module uses multi-value returns,
+`i64.trunc_sat_f64_s` and `memory.copy`, so the host needs
+WebAssembly 2.0 (Node, current browsers, wasmtime). Output is
+deterministic: same source, same bytes. A rejected or
+unwritable build leaves any existing output byte-identical
+(encoded in memory, written via temp + rename).
 
 ## Status and evidence
 
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **420 automated tests** (334 Rust + 86 Go) plus a
+- **424 automated tests** (337 Rust + 87 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1749,7 +1797,21 @@ is bounded by the evidence:
   test's OUT-OF-CLAIM line is visible in the quiet
   gate, same as the Rust stage. Phone v3.27.2 NOT
   VERIFIED (expect banner v3.27.2, Rust 334, Go 86,
-  harness 618/618 `rss`).
+  harness 618/618 `rss`). v3.28.0 wires the VS Code
+  extension's LSP client (BUILD-REPORT §96): a
+  dependency-free hand-rolled JSON-RPC client in
+  `editors/vscode/extension.js` starts `grass lsp`
+  for diagnostics, hover and completion, only in a
+  trusted workspace and never through a shell. Phone
+  v3.28.0 NOT VERIFIED (expect banner v3.28.0, Rust
+  334, Go 87, harness 618/618 `rss`). v3.29.0 brings the
+  wasm32 target to full parity (BUILD-REPORT §97): every
+  construct and builtin compiles and runs with native
+  semantics given a conforming host, via tagged-pair
+  values and a tree-shaken embedded runtime merged by the
+  encoder; the Node host implements the whole contract.
+  Phone v3.29.0 NOT VERIFIED (expect banner v3.29.0, Rust
+  337, Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -1876,10 +1938,14 @@ the identity itself:
   compiler binary. Its generated code is ~1.5–2x slower than LLVM
   `-O2` but compiles 5–10x faster — the right trade for a first
   version on a phone. LLVM is a later opt-in backend, not a
-  dependency. The wasm32 target (v3.20) is a second, small
-  backend: a hand-rolled module encoder (`compiler/src/wasm.rs`)
-  over the same HIR for the core subset, because Cranelift
-  compiles wasm to native rather than emitting it.
+  dependency. The wasm32 target is a second backend: a
+  hand-rolled module encoder (`compiler/src/wasm.rs`) over
+  the same HIR, merging a tree-shaken embedded runtime
+  (`compiler/src/wasm_runtime.c`, compiled offline and
+  embedded as base64 text in `wasm_runtime_blob.rs`),
+  because Cranelift compiles wasm to native rather than
+  emitting it. Building a `.wasm` needs
+  no clang or `cc`.
 - JSON, HTTP, the usable pack, and float printing/`%` each
   embed a small C runtime (`compiler/src/json_runtime.c`,
   `compiler/src/http_runtime.c`, `compiler/src/sys_runtime.c`,
@@ -1943,7 +2009,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-420 automated tests (334 Rust + 86 Go) plus the 618-program proof
+424 automated tests (337 Rust + 87 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

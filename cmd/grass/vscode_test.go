@@ -106,9 +106,11 @@ func TestVSCodeGrammarCoversLexerKeywords(t *testing.T) {
 	}
 }
 
-// TestVSCodeExtensionManifest — package.json must be
-// declarative-only (no main, no dependencies: nothing
-// runs on install), its version must equal the CLI
+// TestVSCodeExtensionManifest — package.json must
+// declare exactly the allowlisted surface (v3.28.0:
+// main + activation + trust capabilities + commands +
+// configuration for the LSP client, still no
+// dependencies), its version must equal the CLI
 // version, every contributed path must exist, the
 // language configuration must state # comments and
 // the three bracket pairs, and snippets must be
@@ -121,15 +123,16 @@ func TestVSCodeExtensionManifest(t *testing.T) {
 	// "capabilities" and any future field must fail the
 	// gate until a human adds it here deliberately.
 	allowedTop := map[string]bool{
+		"activationEvents": true, "capabilities": true,
 		"categories": true, "contributes": true,
 		"description": true, "displayName": true,
 		"engines": true, "keywords": true, "license": true,
-		"name": true, "publisher": true, "repository": true,
-		"version": true,
+		"main": true, "name": true, "publisher": true,
+		"repository": true, "version": true,
 	}
 	for field := range pkg {
 		if !allowedTop[field] {
-			t.Errorf("package.json has unlisted field %q; the extension is declarative-only (allowlist it deliberately or remove it)", field)
+			t.Errorf("package.json has unlisted field %q; allowlist it deliberately or remove it", field)
 		}
 	}
 	if pkg["version"] != version {
@@ -143,13 +146,14 @@ func TestVSCodeExtensionManifest(t *testing.T) {
 		t.Fatalf("package.json contributes missing or not an object")
 	}
 	// Same allowlist discipline inside contributes:
-	// commands/menus/views/debuggers/themes/task
-	// definitions are behaviour, not highlighting.
+	// menus/views/debuggers/themes/task definitions
+	// are behaviour beyond the LSP client surface.
 	for field := range contributes {
 		switch field {
-		case "languages", "grammars", "snippets":
+		case "languages", "grammars", "snippets",
+			"commands", "configuration":
 		default:
-			t.Errorf("contributes has unlisted field %q; the extension is declarative-only", field)
+			t.Errorf("contributes has unlisted field %q; allowlist it deliberately or remove it", field)
 		}
 	}
 	// Every contributed path must exist on disk, so a
@@ -263,5 +267,94 @@ func TestVSCodeExtensionManifest(t *testing.T) {
 		if len(body) == 0 {
 			t.Errorf("snippet %q has an empty body", name)
 		}
+	}
+}
+
+// TestVSCodeLspClientWiring (v3.28.0) — the extension
+// ships a dependency-free LSP client: main points at
+// extension.js, activation is onLanguage:grass, the
+// server command settings are restricted in
+// untrusted workspaces, and extension.js contains
+// the trust guard, the no-shell spawn, and every
+// method grass lsp advertises. Static gate only: no
+// editor is launched, so live VS Code behaviour is
+// not claimed here (the framing helpers are exercised
+// under node when available in development).
+func TestVSCodeLspClientWiring(t *testing.T) {
+	pkg, _ := readVSCodeJSON(t, "package.json")
+	if pkg["main"] != "./extension.js" {
+		t.Errorf("main = %v, want ./extension.js", pkg["main"])
+	}
+	if _, ok := pkg["dependencies"]; ok {
+		t.Errorf("dependencies declared; the LSP client is dependency-free")
+	}
+	events, _ := pkg["activationEvents"].([]any)
+	if len(events) != 1 || events[0] != "onLanguage:grass" {
+		t.Errorf("activationEvents = %v, want [onLanguage:grass]", events)
+	}
+	caps, _ := pkg["capabilities"].(map[string]any)
+	untrusted, _ := caps["untrustedWorkspaces"].(map[string]any)
+	if untrusted["supported"] != "limited" {
+		t.Errorf("untrustedWorkspaces.supported = %v, want limited", untrusted["supported"])
+	}
+	restricted, _ := untrusted["restrictedConfigurations"].([]any)
+	restrictedSet := map[string]bool{}
+	for _, r := range restricted {
+		if s, ok := r.(string); ok {
+			restrictedSet[s] = true
+		}
+	}
+	for _, want := range []string{"grass.lsp.command", "grass.lsp.args"} {
+		if !restrictedSet[want] {
+			t.Errorf("restrictedConfigurations missing %q", want)
+		}
+	}
+	contributes, _ := pkg["contributes"].(map[string]any)
+	commands, _ := contributes["commands"].([]any)
+	foundRestart := false
+	for _, c := range commands {
+		if cmd, _ := c.(map[string]any); cmd["command"] == "grass.restartLsp" {
+			foundRestart = true
+		}
+	}
+	if !foundRestart {
+		t.Errorf("contributes.commands missing grass.restartLsp")
+	}
+	conf, _ := contributes["configuration"].(map[string]any)
+	props, _ := conf["properties"].(map[string]any)
+	for _, want := range []string{
+		"grass.lsp.enabled", "grass.lsp.command", "grass.lsp.args",
+	} {
+		if _, ok := props[want]; !ok {
+			t.Errorf("configuration properties missing %q", want)
+		}
+	}
+	src, err := os.ReadFile(filepath.Join(vscodeDir, "extension.js"))
+	if err != nil {
+		t.Fatalf("read extension.js: %v", err)
+	}
+	for _, want := range []string{
+		"vscode.workspace.isTrusted",
+		"shell: false",
+		`"initialize"`,
+		`"initialized"`,
+		`"shutdown"`,
+		"textDocument/didOpen",
+		"textDocument/didChange",
+		"textDocument/didClose",
+		"textDocument/publishDiagnostics",
+		"textDocument/hover",
+		"textDocument/completion",
+		"grass.restartLsp",
+		"registerHoverProvider",
+		"registerCompletionItemProvider",
+		"createDiagnosticCollection",
+	} {
+		if !strings.Contains(string(src), want) {
+			t.Errorf("extension.js missing %q", want)
+		}
+	}
+	if strings.Contains(string(src), "shell: true") {
+		t.Errorf("extension.js spawns through a shell")
 	}
 }

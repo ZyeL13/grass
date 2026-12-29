@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   grassc compile <input.grass> -o <output> [--diagnostics-json]
-//!     [--target native|wasm32]  (wasm32: core subset, wasm.rs)
+//!     [--target native|wasm32]  (wasm32: full parity, wasm.rs)
 //!   grassc deps <input.grass>  (JSON list of merged files, CP8)
 //!   grassc diagnose <input.grass>  (source on stdin, JSON
 //!     diagnostics on stdout; read-only check, v3.17 LSP-lite)
@@ -10,8 +10,8 @@
 //!   grassc --help
 //!
 //! The compiler does one job: source file in, native executable out
-//! (or, with `--target wasm32`, a WebAssembly module for the core
-//! subset in wasm.rs).
+//! (or, with `--target wasm32`, a WebAssembly module for the
+//! whole language in wasm.rs).
 //! It never talks to the network, never spawns a server, and never
 //! asks the user anything — the Go CLI (`grass`) owns all interaction.
 //! Errors are reported as diagnostics (file, line, message) and the
@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.27.2";
+const VERSION: &str = "3.29.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.27.2, visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -67,9 +67,9 @@ fn usage() -> String {
     )
 }
 
-/// Output target (v3.20): native executable (default, the whole
-/// language) or a WebAssembly module for the core subset
-/// (wasm.rs). The front half — load, typecheck — is shared.
+/// Output target: native executable (default) or a
+/// WebAssembly module (wasm.rs, full parity since v3.29).
+/// The front half — load, typecheck — is shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     Native,
@@ -2067,14 +2067,16 @@ fn compile_file_inner(
     // 3. Typecheck to HIR (types.rs: inference + mutability).
     let hir_module = types::typecheck(&display, &program)?;
     if target == Target::Wasm32 {
-        // 4w. WebAssembly subset (v3.20, wasm.rs): the AST gate
-        // names unsupported constructs with line/column, the
-        // encoder consumes the same HIR. No RC/IR/Cranelift, no
-        // C runtime, no cc: the module is encoded in memory and
+        // 4w. WebAssembly full parity (v3.29, wasm.rs): the
+        // AST gate rejects only the parameter-pair host
+        // limit, the encoder consumes the same HIR and merges
+        // the embedded runtime. No RC/IR/Cranelift, no cc
+        // (and no clang: the runtime blob is embedded): the
+        // module is encoded in memory and
         // written via a temp file + rename, so a rejected or
         // unwritable build leaves any existing output untouched
         // (rename replaces a symlink itself, never its target).
-        wasm::check_subset(&program)?;
+        wasm::check_program(&program)?;
         let bytes = wasm::emit(&display, &hir_module)?;
         let tmp_path = object_path_for(output);
         let write_result =
@@ -10790,10 +10792,9 @@ fn main() {
     #[test]
     fn v324_namespace_diagnose_and_wasm_gate() {
         // diagnose (the LSP path) resolves aliases over an
-        // unsaved buffer, and the wasm subset gate treats
-        // a qualified call like a call: the supported
-        // subset compiles, an unsupported construct inside
-        // a namespaced module is rejected by name.
+        // unsaved buffer, and wasm (full parity since v3.29)
+        // compiles a qualified call and a container
+        // construct inside a namespaced module alike.
         let dir = test_dir("v324-diag-wasm");
         write_source(&dir, "lib.grass", "fn double(x) => x * 2\n");
         let input = write_source(&dir, "main.grass", "fn main() { print(nope) }\n");
@@ -10810,7 +10811,7 @@ fn main() {
             "{}",
             diags[0].message
         );
-        // Wasm: qualified call in the subset compiles.
+        // Wasm: qualified call compiles.
         let input = write_source(&dir, "wasm.grass", clean);
         let output = dir.join("prog.wasm");
         compile_file_target(
@@ -10825,21 +10826,17 @@ fn main() {
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(&bytes[..4], b"\0asm", "wasm magic");
         // Wasm: an array literal inside the namespaced
-        // module is gated by name, in that file.
+        // module compiles too (v3.29 full parity).
         write_source(&dir, "lib.grass", "fn double(x) => [x, x]\n");
-        let diags = compile_file_target(
+        compile_file_target(
             &input,
-            &dir.join("bad.wasm"),
+            &dir.join("arr.wasm"),
             false,
             rc::Mode::Auto,
             rc::Policy::default(),
             Target::Wasm32,
         )
-        .expect_err("wasm subset gate");
-        assert!(
-            diags[0].message.contains("array literals") && diags[0].file.ends_with("lib.grass"),
-            "{diags:?}"
-        );
+        .expect("wasm array in namespaced module");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

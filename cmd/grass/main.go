@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.27.2"
+const version = "3.29.0"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -88,8 +88,8 @@ func usageBody(t theme) string {
   grass build <file.grass> [-o out]
       compile to a native executable
   grass build --target wasm32 <file.grass>
-      compile the core subset to .wasm
-      (int/bool/float/string; see README)
+      compile the whole language to .wasm
+      (full parity; see README)
   grass check <file.grass>
       check only; leave no binary behind
   grass fmt [--check] <file-or-dir>...
@@ -1007,7 +1007,7 @@ func cmdBuild(args []string) int {
 func cmdCheck(args []string) int {
 	args = parseStyleFlags(args)
 	if hasTargetFlag(args) {
-		fmt.Fprint(os.Stderr, "grass: 'check' does not take --target (it checks the native compile; use 'grass build --target wasm32' for the wasm subset)\n")
+		fmt.Fprint(os.Stderr, "grass: 'check' does not take --target (it checks the native compile; use 'grass build --target wasm32' for wasm)\n")
 		return 2
 	}
 	args, mode, _ := parseModeFlags(args)

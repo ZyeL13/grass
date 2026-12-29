@@ -47,25 +47,26 @@ cp editors/nano/grass.nanorc ~/.config/nano/
 echo 'include "~/.config/nano/grass.nanorc"' >> ~/.nanorc
 ```
 
-## VS Code (declarative only)
+## VS Code
 
-`editors/vscode/` is a VS Code extension with no
-extension code: no `main`, no TypeScript, no
-dependencies — only contributions (`.grass` language,
-TextMate grammar, language configuration with `#`
-comments/brackets/auto-closing/indentation, snippets).
-It is **not published to the Marketplace**. Install
-locally by packaging a `.vsix`
-(`cd editors/vscode && npx @vscode/vsce package`, then
-`code --install-extension grass-3.27.2.vsix`) or by
-copying the folder to
-`~/.vscode/extensions/zyel.grass-3.25.2` and restarting
+`editors/vscode/` is a VS Code extension:
+contributions (`.grass` language, TextMate grammar,
+language configuration with `#`
+comments/brackets/auto-closing/indentation, snippets)
+plus, since v3.28.0, a dependency-free LSP client
+(`extension.js`, hand-rolled JSON-RPC, no TypeScript,
+no build step) that starts `grass lsp` for
+diagnostics, hover and completion — only in a trusted
+workspace, never through a shell, with
+`grass.lsp.command`/`grass.lsp.args` declared
+restricted configurations. It is **not published to
+the Marketplace**. Install locally by packaging a
+`.vsix` (`cd editors/vscode && npx @vscode/vsce
+package`, then `code --install-extension
+grass-3.29.0.vsix`) or by copying the folder to
+`~/.vscode/extensions/zyel.grass-3.29.0` and restarting
 VS Code. Full scope and limits:
-`editors/vscode/README.md`. Note it does not start
-LSP-lite: VS Code needs client code for that, which
-this extension deliberately does not ship — use a
-generic LSP client extension pointed at `grass lsp`
-(below).
+`editors/vscode/README.md`.
 
 ## Formatter
 

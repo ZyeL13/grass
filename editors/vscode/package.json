@@ -1,7 +1,21 @@
 {
+    "activationEvents": [
+        "onLanguage:grass"
+    ],
+    "capabilities": {
+        "untrustedWorkspaces": {
+            "supported": "limited",
+            "description": "Highlighting and snippets work, but the grass lsp server is only started in a trusted workspace because its command comes from settings.",
+            "restrictedConfigurations": [
+                "grass.lsp.command",
+                "grass.lsp.args"
+            ]
+        }
+    },
     "categories": [
         "Programming Languages",
-        "Snippets"
+        "Snippets",
+        "Linters"
     ],
     "contributes": {
         "grammars": [
@@ -29,9 +43,40 @@
                 "language": "grass",
                 "path": "./snippets/grass.json"
             }
-        ]
+        ],
+        "commands": [
+            {
+                "command": "grass.restartLsp",
+                "title": "Grass: Restart Language Server"
+            }
+        ],
+        "configuration": {
+            "title": "Grass",
+            "properties": {
+                "grass.lsp.enabled": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Start `grass lsp` for diagnostics, hover and completion in trusted workspaces."
+                },
+                "grass.lsp.command": {
+                    "type": "string",
+                    "default": "grass",
+                    "description": "Command that runs the Grass language server. Only honoured in trusted workspaces."
+                },
+                "grass.lsp.args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "default": [
+                        "lsp"
+                    ],
+                    "description": "Arguments for the Grass language server command. Only honoured in trusted workspaces."
+                }
+            }
+        }
     },
-    "description": "Syntax highlighting, snippets and language configuration for the Grass programming language (.grass). Declarative only: no extension code runs. LSP-lite (grass lsp) needs a generic LSP client extension; see README.md in this folder.",
+    "description": "Syntax highlighting, snippets, language configuration and LSP client (diagnostics, hover, completion via `grass lsp`) for the Grass programming language (.grass). No dependencies; the client only starts the server in a trusted workspace.",
     "displayName": "Grass",
     "engines": {
         "vscode": "^1.75.0"
@@ -43,11 +88,12 @@
         "automation"
     ],
     "license": "MIT",
+    "main": "./extension.js",
     "name": "grass",
     "publisher": "zyel",
     "repository": {
         "type": "git",
         "url": "https://github.com/ZyeL13/grass"
     },
-    "version": "3.27.2"
+    "version": "3.29.0"
 }

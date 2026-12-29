@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -557,8 +558,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.27.2") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.27.2", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 3.29.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 3.29.0", code, stdout)
 	}
 }
 
@@ -621,7 +622,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.27.2\n", rule + "\n",
+			"grass.\n", "Native toolchain v3.29.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -634,8 +635,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.27.2" ||
-			lines[1] != "grassc 3.27.2" ||
+		if len(lines) != 4 || lines[0] != "grass 3.29.0" ||
+			lines[1] != "grassc 3.29.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -1567,10 +1568,11 @@ func TestBuildWasmTarget(t *testing.T) {
 	}
 }
 
-// TestBuildWasmRejects (v3.20): an unknown target, --target on
-// run/check, and a program outside the wasm subset all fail
-// clearly; the subset rejection names the construct and leaves
-// a pre-existing output byte-identical.
+// TestBuildWasmRejects (v3.20, parity v3.29): an unknown
+// target, --target on run/check, and a program past the
+// wasm parameter-pair limit all fail clearly; the limit
+// rejection names it and leaves a pre-existing output
+// byte-identical. Arrays compile (full parity).
 func TestBuildWasmRejects(t *testing.T) {
 	work := t.TempDir()
 	grass := buildGrass(t, work)
@@ -1593,14 +1595,25 @@ func TestBuildWasmRejects(t *testing.T) {
 	}
 	arrays := writeFile(t, work, "arrays.grass",
 		"fn main() {\n    a := [1, 2, 3]\n    print(a[0])\n}\n")
-	out := writeFile(t, work, "arrays.wasm", "previous bytes")
 	code, _, stderr = runGrass(t, grass, env,
-		"build", "--target", "wasm32", arrays, "-o", out)
-	if code != 1 || !strings.Contains(stderr, "wasm32 target does not support array literals") {
-		t.Fatalf("array program code=%d stderr=%q", code, stderr)
+		"build", "--target", "wasm32", arrays, "-o", filepath.Join(work, "arrays.wasm"))
+	if code != 0 {
+		t.Fatalf("array program must compile (full parity) code=%d stderr=%q", code, stderr)
 	}
-	if !strings.Contains(stderr, "arrays.grass:2:") {
-		t.Fatalf("diagnostic must point at the array literal: %q", stderr)
+	params := make([]string, 501)
+	for i := range params {
+		params[i] = "p" + strconv.Itoa(i)
+	}
+	wide := writeFile(t, work, "wide.grass",
+		"fn wide("+strings.Join(params, ", ")+") => 1\nfn main() { print(1) }\n")
+	out := writeFile(t, work, "wide.wasm", "previous bytes")
+	code, _, stderr = runGrass(t, grass, env,
+		"build", "--target", "wasm32", wide, "-o", out)
+	if code != 1 || !strings.Contains(stderr, "501 parameters") {
+		t.Fatalf("wide program code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stderr, "wide.grass:1:") {
+		t.Fatalf("diagnostic must point at the function: %q", stderr)
 	}
 	data, err := os.ReadFile(out)
 	if err != nil || string(data) != "previous bytes" {

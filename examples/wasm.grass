@@ -1,12 +1,13 @@
-# WebAssembly target (v3.20): the core subset — int, bool,
-# float and string values, functions, if/while, print, and
-# len/concat/contains/starts_with/to_string/to_float/
-# float_to_int/eprint/assert/exit_code. Arrays, maps, JSON,
-# HTTP and the other builtins stay native-only and are compile
-# errors on this target, naming the construct.
+# WebAssembly target (v3.29): full parity — every Grass
+# construct and builtin compiles to wasm32 and runs with
+# native semantics given a conforming host. Arrays, maps,
+# JSON, clone, string builtins, and the host-dependent
+# builtins (args/env/files/exec/HTTP) all work through the
+# env host contract; examples/wasm-host.mjs is a Node host
+# implementing the whole contract.
 #
 #   grass build --target wasm32 examples/wasm.grass
-#   node examples/wasm-host.mjs wasm.wasm
+#   node examples/wasm-host.mjs wasm.wasm one two
 fn fib(n) => if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 
 fn main() {
@@ -14,4 +15,15 @@ fn main() {
     print(concat("grass", "-wasm"))
     print(1.5 + 2.25)
     print(fib(10) == 55)
+    xs := [3, 1, 2]
+    print(push(xs, 4))
+    scores := {"ana": 10, "budi": 7}
+    for name in scores {
+        print(concat(name, concat("=", to_string(scores[name]))))
+    }
+    doc := json_parse("{\"tags\": [\"wasm\", \"grass\"], \"n\": 2}")
+    print(json_stringify(doc))
+    print(clone(xs))
+    print(split("a,b,c", ","))
+    print(args())
 }

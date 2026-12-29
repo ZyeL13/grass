@@ -431,7 +431,17 @@ followed by `pub fn` and makes Go OUT-OF-CLAIM lines
 visible in the quiet gate (BUILD-REPORT §94). Phone
 v3.27.2 NOT VERIFIED (420 tests + 618-program harness;
 expect banner v3.27.2, Rust 334, Go 86, harness
-618/618 `rss`).
+618/618 `rss`). v3.28.0 adds the VS Code LSP client
+(BUILD-REPORT §96); nothing to install on the phone.
+Phone v3.28.0 NOT VERIFIED (421 tests + 618-program
+harness; expect banner v3.28.0, Rust 334, Go 87,
+harness 618/618 `rss`). v3.29.0 brings the wasm32
+target to full parity (BUILD-REPORT §97): building a
+.wasm on the phone still needs no clang/cc (the runtime
+is an embedded blob merged by the encoder); running one
+needs a host such as Node. Phone v3.29.0 NOT VERIFIED
+(424 tests + 618-program harness; expect banner
+v3.29.0, Rust 337, Go 87, harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

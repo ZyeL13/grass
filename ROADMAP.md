@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.27.2), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.29.0), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1006,10 +1006,30 @@ harness 618/618. HP v3.27.2 belum terverifikasi
 (expect banner v3.27.2, Rust 334, Go 86, harness
 618/618 rss). Detail: §94.
 
-**Yang belum:** verifikasi HP v3.27.2;
+**v3.28.0 — VSCode LSP client:** extension sekarang
+punya client LSP dependency-free (`extension.js`,
+JSON-RPC manual) yang start `grass lsp` buat
+diagnostics/hover/completion, cuma di trusted
+workspace, tanpa shell. 421 tes (334 Rust + 87 Go),
+harness 618/618. HP v3.28.0 belum terverifikasi
+(expect banner v3.28.0, Rust 334, Go 87, harness
+618/618 rss). Detail: §96.
+
+**v3.29.0 — WASM full parity:** target wasm32 sekarang
+compile seluruh bahasa (array/map/JSON/clone/string +
+host-dependent builtins lewat kontrak `env` yang
+diperluas), bukan subset inti lagi. Nilai `(word, tag)`,
+runtime C freestanding di-compile offline jadi blob
+embedded, di-tree-shake + di-merge encoder; build .wasm
+di HP tetap tanpa clang/cc. Node host implement kontrak
+penuh (fs/exec/HTTP curl) dengan limit dinyatakan. 424
+tes (337 Rust + 87 Go), harness 618/618. HP v3.29.0
+belum terverifikasi (expect banner v3.29.0, Rust 337,
+Go 87, harness 618/618 rss). Detail: §97.
+
+**Yang belum:** verifikasi HP v3.29.0;
 optimasi elisi retain/release (belum perlu);
-hapus elemen array JSON (belum diputuskan); array/map/JSON di
-target wasm (subset inti dulu, dinyatakan).
+hapus elemen array JSON (belum diputuskan).
 
 ## 6. Grass IR & Lowering (`compiler/src/ir.rs`) — ⚠️ Separuh
 

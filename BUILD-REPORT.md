@@ -6310,3 +6310,211 @@ Counts: 420 tests (334 Rust + 86 Go), harness 618/618
 VA + forced RSS, leak-allowed 0. Phone v3.27.2 NOT
 VERIFIED: expect banner v3.27.2, Rust 334, Go 86,
 harness 618/618 rss.
+
+## 96. v3.28.0 — VSCode LSP client wiring
+
+The VS Code extension stops being declarative-only.
+`editors/vscode/extension.js` is a dependency-free
+plain-CommonJS LSP client (hand-rolled Content-Length
+JSON-RPC, no vscode-languageclient npm tree, no
+TypeScript, no build step) that activates on
+`onLanguage:grass`, starts `grass lsp`, and forwards
+exactly the server's advertised surface: full-sync
+didOpen/didChange/didClose, publishDiagnostics into a
+diagnostic collection, hover, completion. Settings
+`grass.lsp.enabled` (default true),
+`grass.lsp.command` (default "grass") and
+`grass.lsp.args` (default ["lsp"]); a
+`grass.restartLsp` command and config changes restart
+the server. Trust boundary: because the command comes
+from settings, the client only spawns it when
+`vscode.workspace.isTrusted`, package.json declares
+`grass.lsp.command`/`grass.lsp.args` as
+restrictedConfigurations under a limited
+untrustedWorkspaces capability, and the child is
+spawned with `shell: false`. Framing is bounded
+(8 KiB header, 16 MiB message), requests time out at
+30 s, a crashed server is reported once and never
+auto-restarted in a loop, and shutdown is best-effort
+bounded so deactivation cannot hang. Server
+notifications beyond publishDiagnostics are ignored,
+never acted on. Not published to the Marketplace;
+install stays local (.vsix or copy), as before.
+
+Gates: new Go test `TestVSCodeLspClientWiring` pins
+main/activation/trust/commands/configuration and the
+client's method surface; `TestVSCodeExtensionManifest`
+allowlist updated deliberately (main, activationEvents,
+capabilities, commands, configuration — dependencies
+still refused). The framing helpers were exercised
+under node (split chunk + coalesced messages +
+oversize refusal) and `node --check` passes; live
+VS Code behaviour is NOT claimed as tested — no editor
+was launched.
+
+Counts: 421 tests (334 Rust + 87 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.28.0 NOT
+VERIFIED: expect banner v3.28.0, Rust 334, Go 87,
+harness 618/618 rss.
+
+## 97. v3.29.0 — WASM full parity
+
+The wasm32 target stops being a core subset: every Grass
+construct and builtin compiles and runs with native
+semantics given a conforming host. Arrays/maps (literal,
+index, index-assign, functional push, has/del in place,
+insertion-order live for-walk, one-level print), nested
+containers, clone deep copy preserving sharing through a
+memo, JSON whole (parse/stringify/kind/get/at/len/has/
+as_*/is_null, constructors, functional set/push/del,
+is_error/error_message/with_context/expect_ok; depth cap
+128, int vs float kinds distinct, duplicate keys
+last-wins at first position, \u + surrogate pairs,
+\u0000 rejected, malformed/beyond-i64/wrong-kind clean
+fatals with byte position or op name), string/sys
+builtins (trim/substring/replace/split/join/path_join/
+to_int/float_to_string/format_ms with native caps and
+fatals), and the host-dependent builtins (args/env/file
+I/O/read_stdin/now_ms/sleep_ms/exec/HTTP) through the
+expanded env contract. The shared typechecker runs
+first, so wasm accepts nothing native rejects (unpinned
+or nested-container print stays a type error); the AST
+gate (`check_program`, was `check_subset`) now rejects
+only a function over 500 parameters, named with line and
+column, and the HIR scan backstop stays total.
+
+Design: values are `(word, tag)` pairs mirroring the
+native shape tag (-1 scalar/string, 0/2 array, 1/3 map,
+>= 4 JSON), through parameters, returns, elements and
+map values, so polymorphic dispatch reads the tag, never
+the word — `clone(1048576)` returns the int, not a
+misread container. The runtime is freestanding C
+(`compiler/src/wasm_runtime.c`, ~2.6k lines) compiled
+once offline to `compiler/src/wasm_runtime.wasm`
+(85,151 bytes, sha256
+5fc7d530cf940565df9249b23cb2fd97085958961256cc02fb5be393416a1623
+with the VM's clang 23.1.8; regeneration is
+`scripts/build-wasm-runtime.sh` and reproduced the
+embedded bytes exactly). At program-build time the
+encoder (`compiler/src/wasm.rs`) parses the blob,
+tree-shakes it from the entry points the program uses
+through the call graph, remaps function/type/global
+indices, and merges it with the user functions — so
+building a `.wasm` on the phone needs no clang/cc/new
+dependency, imports stay only-what-used in a fixed
+order, and output is deterministic (pinned by test).
+A core-only program keeps the small layout (literals at
+1024, one page, no runtime); a runtime program puts the
+1 MiB shadow stack first, then runtime data, literals,
+and the bump heap, with an exported `main` wrapper that
+initialises the heap. The blob is auditable through its
+source + regeneration script; the encoder rejects any
+runtime shape it does not understand (tables,
+call_indirect, passive data, unknown imports) with an
+internal diagnostic instead of guessing.
+
+Host contract: exports `memory` + `main`, plus
+`grass_alloc` only when a host import that allocates is
+present. Imports only what is used: the v3.20 set plus
+`fatal(ptr, len)` (clean fatal, must not return),
+`format_float`/`parse_float` (native float text
+conversion), and `host_call(op, request_json) ->
+length-prefixed response_json` parsed by the module's
+own JSON parser with the native ok/error/status shapes.
+Native pre-host validation (empty paths, caps, exec
+argv bounds, HTTP URL/header rules) runs in the module,
+so error values match even with a minimal host; a
+malformed host response is a clean fatal naming the
+contract violation. `examples/wasm-host.mjs` implements
+the whole contract for real: fs with native caps and
+atomic-ish write (temp + fsync + rename, permission
+preservation, symlink rules), exec argv-only via
+spawnSync with timeout/caps/UTF-8 checks, HTTPS via
+curl with manual redirects (downgrade refused, auth
+stripped cross-origin, method rules, 30 s/4 MiB/64 KiB
+bounds), args from argv after the wasm path, env,
+stdin, clock, synchronous sleep. Its stated limits are
+in the file header: Node-decoded argv/env and list_dir
+names (invalid UTF-8 becomes U+FFFD where native reads
+"" or errors), exec timeout kills the direct child only
+(native kills the tree), curl error texts mapped where
+they correspond (unmapped reports the curl exit), the
+header cap enforced after receipt, errno texts from a
+table (unmapped reports the code name).
+
+Bounds, stated: bump allocator never frees (instance
+lifetime); shadow stack 1 MiB; clone nesting cap 8192
+with the native message past it; user recursion is the
+host stack (overflow traps, not the native clean
+message); div/rem by zero traps as native, `i64::MIN /
+-1` traps where ARM64 wraps; fixed hash seed
+(deterministic output; crafted keys can degrade lookups
+toward quadratic, correctness/order unaffected);
+>500 parameters or >50000 locals is a named compile
+error; WebAssembly 2.0 host required. No parity gap is
+known beyond these bounds and the Node-host limits
+above; JSON parse keeps native's exact caps (the 16 MiB
+string/key cap binds construction, as native).
+
+Tests: wasm.rs grows from 4 to 7 tests — gate accepts
+the full surface (501-parameter rejection, unpinned
+print still a type error), core execution output
+byte-identical to v3.28, containers (live map walk
+a/c/d, clone sharing), JSON (round-trip, constructors,
+error ergonomics, fatal messages), strings + host ops
+in a temp dir (args/env/files/list/mkdir/remove/exec/
+non-https HTTP error shape/stdin), clone dispatch never
+confusing scalars, imports-only-what-used incl.
+tree-shaking (`print([1, 2])` imports exactly
+print_string + fatal, no grass_alloc) and determinism.
+Node absence (phone) keeps the stated structural
+fallback. The v3.24 namespace test now expects the
+array-in-namespaced-module program to compile.
+`examples/wasm.grass` exercises the new surface and was
+run under the Node host (610 / grass-wasm / 3.75 / true
+/ [3, 1, 2, 4] / ana=10 / budi=7 / JSON / clone / split
+/ args).
+
+Gates: cargo fmt --check, clippy --all-targets
+-D warnings, go vet + gofmt, gcc -Wall -Wextra -Werror
+-fsyntax-only over every `compiler/src/*_runtime.c`
+(the wasm runtime guards its wasm-only attributes/
+builtins for the native syntax check), git diff
+--check, node --check on the host, ./scripts/test.sh
+green, forced-RSS harness 618/618.
+
+Counts: 424 tests (337 Rust + 87 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.29.0 NOT
+VERIFIED: expect banner v3.29.0, Rust 337, Go 87,
+harness 618/618 rss.
+
+## 98. Runtime blob as text — no binary tracked files
+
+The v3.29.0 snapshot push failed: the push path is UTF-8
+text only and `compiler/src/wasm_runtime.wasm` (85,151
+bytes) is binary. Fix, no version bump (still v3.29.0):
+the compiled runtime is stored as base64 text in
+`compiler/src/wasm_runtime_blob.rs` (a generated `.rs`
+const, fixed 76-column lines, header pins the decoded
+length and sha256
+5fc7d530cf940565df9249b23cb2fd97085958961256cc02fb5be393416a1623),
+`compiler/src/wasm.rs` decodes it back to the exact bytes
+in a const fn at Rust compile time (wrong length or
+alphabet fails the compiler build, never a program
+build), and the binary file is deleted.
+`scripts/build-wasm-runtime.sh` now compiles to a temp
+module and encodes deterministically via python3;
+rerunning it reproduced the embedded bytes exactly
+before the binary was removed. Every tracked file in
+the repo is UTF-8 text again (188 files checked).
+
+Determinism verified end to end: `examples/wasm.grass`
+compiled with `--target wasm32` before and after the
+change is byte-identical (30,087 bytes, sha256
+c664b267923c352c17527cf08162581d3976ed0c49def6be51483a337e6848a9).
+The existing wasm test now also pins the decoded blob
+length and wasm magic. No semantics, counts, or phone
+expectation change: 424 tests (337 Rust + 87 Go),
+harness 618/618 VA + forced RSS, leak-allowed 0. Phone
+v3.29.0 NOT VERIFIED: expect banner v3.29.0, Rust 337,
+Go 87, harness 618/618 rss.
