@@ -6518,3 +6518,40 @@ expectation change: 424 tests (337 Rust + 87 Go),
 harness 618/618 VA + forced RSS, leak-allowed 0. Phone
 v3.29.0 NOT VERIFIED: expect banner v3.29.0, Rust 337,
 Go 87, harness 618/618 rss.
+
+## 99. v3.29.1 — CI flake: process-global env race
+
+CI run 52441542558 (HEAD 051e8ad, v3.29.0) failed one
+Rust test, Security green: 336 passed, 1 failed,
+`runtime_cache::tests::header_change_and_compiler_change_recompile`
+asserted compile count 1 after the second build and got
+2. Diagnosis from the job log via the GitHub API: the
+second build recompiled instead of hitting the cache.
+
+Root cause is a test-process race, not a cache bug. The
+runtime-cache key hashes the driver environment, GRASS_*
+variables included (§90), so an environment change
+between builds legitimately changes the key and misses.
+`usable_rc_loop_does_not_leak` set GRASS_TEST_DIR on the
+shared test process and removed it afterwards; when that
+toggle landed between the cache test's two builds, the
+key changed and the count went to 2. Local and phone
+runs passed by timing; the CI runner's scheduling hit
+the window. The same class was already known from the
+v3.2.0 HTTP gate flake, which is why
+`compile_and_run_capped_env` exists.
+
+Fix by mechanism class, no weakening: GRASS_TEST_DIR now
+goes to the child only through
+`compile_and_run_capped_env`, and a new gate test
+(`no_process_global_env_mutation_in_compiler_sources`)
+scans `compiler/src/*.rs` and fails on any env set/remove
+call, so the class cannot return. The gate was red at
+base, naming both calls in main.rs, and green after.
+No production code changed; the cache key still hashes
+the full driver environment.
+
+Counts: 425 tests (338 Rust + 87 Go), harness 618/618
+VA + forced RSS, leak-allowed 0. Phone v3.29.1 NOT
+VERIFIED: expect banner v3.29.1, Rust 338, Go 87,
+harness 618/618 rss.

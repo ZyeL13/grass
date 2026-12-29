@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.29.0";
+const VERSION: &str = "3.29.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.29.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.1, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9067,13 +9067,47 @@ fn main() {
     }
 
     #[test]
+    fn no_process_global_env_mutation_in_compiler_sources() {
+        // CI 52441542558 (v3.29.0): the runtime-cache header
+        // test recompiled on its second build (count 2, want
+        // 1). The cache key hashes the driver environment,
+        // GRASS_* included, and a parallel test toggled a
+        // GRASS_* variable on this process between the two
+        // builds, so the key legitimately changed. Process
+        // env is shared by every parallel test; a child that
+        // needs a variable gets it child-only (Command::env /
+        // compile_and_run_capped_env), never through this
+        // process. This gate keeps the class out.
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let needles = [concat!("env::", "set_var"), concat!("env::", "remove_var")];
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("compiler src dir") {
+            let path = entry.expect("src entry").path();
+            if path.extension().map(|e| e == "rs").unwrap_or(false) {
+                let text = std::fs::read_to_string(&path).expect("read src");
+                for needle in needles {
+                    if text.contains(needle) {
+                        offenders.push(format!("{}: {needle}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "process-global env mutation races parallel tests: {offenders:?}"
+        );
+    }
+
+    #[test]
     fn usable_rc_loop_does_not_leak() {
         // args array + read_file JSON tree + concat/trim/env
         // strings in a loop, RSS-capped: exact RC for the new
         // containers, interning for the new strings.
         let dir = test_dir("usable-leak");
         std::fs::write(dir.join("state.txt"), "x".repeat(4096)).expect("state");
-        std::env::set_var("GRASS_TEST_DIR", &dir);
+        // GRASS_TEST_DIR goes to the child only: setting it on
+        // this process raced the runtime-cache tests, whose
+        // cache key hashes GRASS_* env (CI 52441542558).
         let src = "fn main() {\n \
              i := 0\n s := 0\n \
              while i < 20000 {\n \
@@ -9082,9 +9116,13 @@ fn main() {
              s = s + len(a) + len(trim(\"  pad  \")) + \
              len(json_as_string(json_get(r, \"content\")))\n \
              i = i + 1\n }\n print(s)\n}\n";
-        let (stdout, code) =
-            compile_and_run_capped_mode("usable-leak-run", src, 32768, Some(CapMode::Rss));
-        std::env::remove_var("GRASS_TEST_DIR");
+        let (stdout, code) = compile_and_run_capped_env(
+            "usable-leak-run",
+            src,
+            32768,
+            Some(CapMode::Rss),
+            &[("GRASS_TEST_DIR", &dir)],
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((stdout.as_str(), code), ("81980000\n", 0));
     }

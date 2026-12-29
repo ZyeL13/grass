@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.29.0), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.29.1), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1027,7 +1027,16 @@ tes (337 Rust + 87 Go), harness 618/618. HP v3.29.0
 belum terverifikasi (expect banner v3.29.0, Rust 337,
 Go 87, harness 618/618 rss). Detail: §97.
 
-**Yang belum:** verifikasi HP v3.29.0;
+**v3.29.1 — CI flake fix:** run 52441542558 gagal satu
+tes runtime-cache karena tes paralel mengubah env
+GRASS_* di proses bersama, mengubah cache key di antara
+dua build. Env sekarang child-only dan ada gate yang
+melarang mutasi env global di source compiler. 425 tes
+(338 Rust + 87 Go), harness 618/618. HP v3.29.1 belum
+terverifikasi (expect banner v3.29.1, Rust 338, Go 87,
+harness 618/618 rss). Detail: §99.
+
+**Yang belum:** verifikasi HP v3.29.1;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

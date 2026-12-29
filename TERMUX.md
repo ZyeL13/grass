@@ -442,6 +442,12 @@ is an embedded blob merged by the encoder); running one
 needs a host such as Node. Phone v3.29.0 NOT VERIFIED
 (424 tests + 618-program harness; expect banner
 v3.29.0, Rust 337, Go 87, harness 618/618 `rss`).
+v3.29.1 fixes a CI-only test flake (BUILD-REPORT §99):
+process-global env mutation in a parallel test changed
+the runtime-cache key between builds; child-only env
+now, plus a gate. Phone v3.29.1 NOT VERIFIED (425 tests
++ 618-program harness; expect banner v3.29.1, Rust 338,
+Go 87, harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the
