@@ -3102,6 +3102,17 @@ fn main() {
             assert_eq!(stderr.lines().count(), 1, "trap one line: {stderr}");
             assert!(!stderr.contains("    at "), "trap stacktrace: {stderr}");
         }
+        // A corrupt module is labelled the module's
+        // failure, not a trap and not the host's, still
+        // one line with no stacktrace.
+        if let Some((_, stderr, code)) = run_in_node(&dir, "corrupt", b"not a wasm module") {
+            assert_eq!(code, 1, "corrupt exit: {stderr}");
+            assert!(
+                stderr.starts_with("grass: wasm module:"),
+                "corrupt line: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 1, "corrupt one line: {stderr}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

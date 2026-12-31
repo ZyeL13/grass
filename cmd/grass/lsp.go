@@ -106,11 +106,14 @@ const (
 // stderr — stdout is the protocol channel and must
 // carry nothing but framed messages.
 func cmdLSP(args []string) int {
+	// Ignore SIGPIPE before even the usage write: a
+	// closed stderr pipe must yield exit 2, not death
+	// by signal (audit LOW).
+	ignoreBrokenPipe()
 	if len(args) != 0 {
 		fmt.Fprint(os.Stderr, "usage: grass lsp  (Language Server Protocol over stdio; no arguments)\n")
 		return 2
 	}
-	ignoreBrokenPipe()
 	return runLSP(os.Stdin, os.Stdout, diagnoseWithGrassc)
 }
 
@@ -258,6 +261,10 @@ func (s *lspServer) readMessage() ([]byte, *lspReadError) {
 			strings.HasSuffix(string(header), "\n\n") {
 			break
 		}
+	}
+	if !utf8.Valid(header) {
+		return nil, &lspReadError{code: lspErrParse, fatal: true,
+			message: "LSP header is not valid UTF-8"}
 	}
 	length := -1
 	for _, line := range strings.Split(string(header), "\n") {
@@ -411,6 +418,15 @@ func (s *lspServer) sendNotification(method string, params any) {
 // notification). Every malformed shape is answered or
 // dropped per JSON-RPC, never a panic.
 func (s *lspServer) handle(body []byte) (int, bool) {
+	// Invalid UTF-8 is a parse error, never silently
+	// replaced and echoed back in a method/id/uri
+	// (audit LOW): Go's json decoder would substitute
+	// U+FFFD and the server would answer about a
+	// string the client never sent.
+	if !utf8.Valid(body) {
+		s.sendError(nil, lspErrParse, "parse error: body is not valid UTF-8")
+		return 0, false
+	}
 	// Duplicate keys are a parse error, never last-wins
 	// (v3.25.1): two "method"/"id" keys must not be read
 	// as whichever came second.
@@ -442,10 +458,10 @@ func (s *lspServer) handle(body []byte) (int, bool) {
 	}
 	if !idOK {
 		s.sendError(nil, lspErrInvalidRequest,
-			"invalid request: id must be a string, number or null")
+			"invalid request: id must be a string, integer or null")
 		return 0, false
 	}
-	if v, present := obj["jsonrpc"]; present && v != "2.0" {
+	if v, present := obj["jsonrpc"]; !present || v != "2.0" {
 		if hasID {
 			s.sendError(id, lspErrInvalidRequest,
 				`invalid request: jsonrpc must be "2.0"`)
@@ -537,7 +553,7 @@ func (s *lspServer) handle(body []byte) (int, bool) {
 	return 0, false
 }
 
-// validLSPID: string, number or null, per JSON-RPC.
+// validLSPID: string, integer or null (LSP RequestId).
 func validLSPID(raw json.RawMessage) bool {
 	s := strings.TrimSpace(string(raw))
 	if s == "null" {
@@ -550,7 +566,15 @@ func validLSPID(raw json.RawMessage) bool {
 	var num json.Number
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
-	return dec.Decode(&num) == nil
+	if dec.Decode(&num) != nil {
+		return false
+	}
+	// LSP request ids are integers or strings; a
+	// fractional or out-of-range number id is invalid,
+	// not echoed back as a float the client cannot
+	// match exactly.
+	_, err := num.Int64()
+	return err == nil
 }
 
 func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage) {
@@ -578,32 +602,101 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 			"invalid params: initialize params.capabilities must be an object")
 		return
 	}
-	for field, check := range map[string]func(any) bool{
-		"processId": func(v any) bool {
-			_, isNum := v.(float64)
-			return v == nil || isNum
-		},
-		"rootUri": func(v any) bool {
+	// Known InitializeParams fields must carry their
+	// declared types, in a fixed order so the error is
+	// deterministic. Unknown fields are extensions and
+	// pass; a known field with a wrong shape does not
+	// (residual leniency, audit LOW: a fractional or
+	// negative processId, a workspace folder without
+	// uri/name, a mistyped clientInfo/locale/token, a
+	// non-object capability group and a rootUri that is
+	// not a URI were all accepted before).
+	isInt := func(v any) bool {
+		f, ok := v.(float64)
+		return ok && f == float64(int64(f))
+	}
+	isURI := func(v any) bool {
+		s, ok := v.(string)
+		if !ok || s == "" {
+			return false
+		}
+		u, err := url.Parse(s)
+		return err == nil && u.Scheme != ""
+	}
+	for _, field := range []struct {
+		name  string
+		check func(any) bool
+	}{
+		{"processId", func(v any) bool {
+			return v == nil || (isInt(v) && v.(float64) > 0 && v.(float64) <= 2147483647)
+		}},
+		{"rootUri", func(v any) bool { return v == nil || isURI(v) }},
+		{"rootPath", func(v any) bool {
 			_, isStr := v.(string)
 			return v == nil || isStr
-		},
-		"rootPath": func(v any) bool {
+		}},
+		{"workspaceFolders", func(v any) bool {
+			if v == nil {
+				return true
+			}
+			folders, isArr := v.([]any)
+			if !isArr {
+				return false
+			}
+			for _, folder := range folders {
+				obj, isObj := folder.(map[string]any)
+				if !isObj || !isURI(obj["uri"]) {
+					return false
+				}
+				if _, isStr := obj["name"].(string); !isStr {
+					return false
+				}
+			}
+			return true
+		}},
+		{"clientInfo", func(v any) bool {
+			obj, isObj := v.(map[string]any)
+			if !isObj {
+				return false
+			}
+			if _, isStr := obj["name"].(string); !isStr {
+				return false
+			}
+			if version, present := obj["version"]; present {
+				_, isStr := version.(string)
+				return isStr
+			}
+			return true
+		}},
+		{"locale", func(v any) bool {
 			_, isStr := v.(string)
-			return v == nil || isStr
-		},
-		"workspaceFolders": func(v any) bool {
-			_, isArr := v.([]any)
-			return v == nil || isArr
-		},
-		"trace": func(v any) bool {
+			return isStr
+		}},
+		{"workDoneToken", func(v any) bool {
+			_, isStr := v.(string)
+			return isStr || isInt(v)
+		}},
+		{"trace", func(v any) bool {
 			s, isStr := v.(string)
 			return isStr && (s == "off" || s == "messages" || s == "verbose")
-		},
+		}},
 	} {
-		if v, present := obj[field]; present && !check(v) {
+		if v, present := obj[field.name]; present && !field.check(v) {
 			s.sendError(id, lspErrInvalidParams,
-				"invalid params: initialize params."+field+" has the wrong type")
+				"invalid params: initialize params."+field.name+" has the wrong type")
 			return
+		}
+	}
+	// Capability groups, when present, are objects
+	// (experimental is explicitly any-shaped).
+	caps := obj["capabilities"].(map[string]any)
+	for _, group := range []string{"workspace", "textDocument", "window", "general"} {
+		if v, present := caps[group]; present {
+			if _, isObj := v.(map[string]any); !isObj {
+				s.sendError(id, lspErrInvalidParams,
+					"invalid params: initialize params.capabilities."+group+" must be an object")
+				return
+			}
 		}
 	}
 	s.initialized = true

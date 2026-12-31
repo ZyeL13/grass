@@ -454,7 +454,12 @@ mutation name however reached, LSP broken-pipe survival
 wasm trap report in the Node host. Phone v3.29.2 NOT
 VERIFIED (425 tests + 618-program harness; expect
 banner v3.29.2, Rust 338, Go 87, harness 618/618
-`rss`).
+`rss`). v3.29.3 closes the v3.29.2 residual
+findings (BUILD-REPORT §101): env gate by primitive,
+LSP usage/UTF-8/initialize strictness, wasm host
+failure labels. Phone v3.29.3 NOT VERIFIED (425 tests
++ 618-program harness; expect banner v3.29.3, Rust
+338, Go 87, harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

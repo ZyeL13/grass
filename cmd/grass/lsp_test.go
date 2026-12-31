@@ -419,6 +419,34 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 		map[string]any{"capabilities": map[string]any{}, "processId": "me"}))...)
 	strict = append(strict, lspFrameRaw(
 		`{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"capabilities":{}}}`)...)
+	// Residual leniency (v3.29.3): fractional/negative
+	// processId, malformed workspaceFolders/clientInfo/
+	// locale/workDoneToken, a non-object capability
+	// group and a non-URI rootUri are all rejected.
+	for id, params := range map[int]map[string]any{
+		26: {"capabilities": map[string]any{}, "processId": 1.5},
+		27: {"capabilities": map[string]any{}, "processId": -3},
+		28: {"capabilities": map[string]any{}, "workspaceFolders": []any{123}},
+		29: {"capabilities": map[string]any{}, "workspaceFolders": []any{
+			map[string]any{"uri": "file:///x"}}},
+		30: {"capabilities": map[string]any{}, "clientInfo": map[string]any{"version": 1}},
+		31: {"capabilities": map[string]any{}, "locale": 5},
+		32: {"capabilities": map[string]any{}, "workDoneToken": 1.5},
+		33: {"capabilities": map[string]any{"textDocument": 5}},
+		34: {"capabilities": map[string]any{}, "rootUri": "not a uri"},
+	} {
+		strict = append(strict, lspFrame(t, lspRequest(id, "initialize", params))...)
+	}
+	// A fractional id and a missing jsonrpc field are
+	// invalid requests; invalid UTF-8 is a parse error
+	// and is never echoed back as U+FFFD.
+	strict = append(strict, lspFrameRaw(
+		`{"jsonrpc":"2.0","id":35.5,"method":"initialize","params":{"capabilities":{}}}`)...)
+	strict = append(strict, lspFrameRaw(
+		`{"id":36,"method":"initialize","params":{"capabilities":{}}}`)...)
+	badUTF8 := []byte("{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"init\xffialize\"}")
+	strict = append(strict, []byte(fmt.Sprintf("Content-Length: %d\r\n\r\n", len(badUTF8)))...)
+	strict = append(strict, badUTF8...)
 	strict = append(strict, lspInit(t)...)
 	strict = append(strict, lspFrame(t, lspRequest(25, "shutdown", nil))...)
 	strict = append(strict, lspFrame(t, lspNotify("exit", nil))...)
@@ -426,9 +454,19 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("strict initialize exit code %d, want 0", code)
 	}
-	for _, id := range []float64{21, 22, 23, 24} {
+	for _, id := range []float64{21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34} {
 		if got := lspErrorCode(t, lspByID(msgs, id)); got != lspErrInvalidParams {
 			t.Fatalf("initialize id %v code %v, want %d", id, got, lspErrInvalidParams)
+		}
+	}
+	if got := lspErrorCode(t, lspByID(msgs, 36)); got != lspErrInvalidRequest {
+		t.Fatalf("missing jsonrpc code %v, want %d", got, lspErrInvalidRequest)
+	}
+	for _, m := range msgs {
+		if errObj, ok := m["error"].(map[string]any); ok {
+			if msg, _ := errObj["message"].(string); strings.ContainsRune(msg, '\uFFFD') {
+				t.Fatalf("invalid UTF-8 echoed back: %q", msg)
+			}
 		}
 	}
 	if m := lspByID(msgs, 1); m == nil || m["result"] == nil {

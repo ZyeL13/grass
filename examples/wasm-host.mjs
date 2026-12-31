@@ -638,11 +638,20 @@ try {
   ({ instance } = await WebAssembly.instantiate(bytes, { env }));
   instance.exports.main();
 } catch (err) {
-  const message = err && err.message ? err.message : String(err);
-  if (err instanceof WebAssembly.RuntimeError) {
-    process.stderr.write(`grass: wasm trap: ${message}\n`);
-  } else {
-    process.stderr.write(`grass: wasm host: ${message}\n`);
-  }
+  // One line, labelled by whose failure it is: a trap
+  // is the program's, a compile/link error is the
+  // module's, anything else (unreadable file, host
+  // bug) is the host's. The message is flattened and
+  // capped so it can never become a stacktrace.
+  const raw = err && err.message ? err.message : String(err);
+  const message = raw.replace(/\s+/g, " ").trim().slice(0, 500);
+  const label =
+    err instanceof WebAssembly.RuntimeError
+      ? "trap"
+      : err instanceof WebAssembly.CompileError ||
+          err instanceof WebAssembly.LinkError
+        ? "module"
+        : "host";
+  process.stderr.write(`grass: wasm ${label}: ${message}\n`);
   process.exit(1);
 }

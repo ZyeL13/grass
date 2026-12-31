@@ -6599,3 +6599,61 @@ Counts unchanged: 425 tests (338 Rust + 87 Go), harness
 618/618 VA + forced RSS, leak-allowed 0. Phone v3.29.2
 NOT VERIFIED: expect banner v3.29.2, Rust 338, Go 87,
 harness 618/618 rss.
+
+## 101. v3.29.3 — v3.29.2 residual fix: env gate primitives, LSP, wasm labels
+
+The v3.29.2 fix-round audit (PASS WITH WARNINGS) left
+one residual MEDIUM and three LOWs plus an INFO. All
+fixed by mechanism class, no weakening:
+
+- MEDIUM residual `ENV-GATE-SPELLING-BYPASS`
+  (deliberate obfuscation): a hex-escaped symbol name
+  in the renaming attribute and code included from a
+  non-.rs file both mutated process env past the gate,
+  which scanned only compiler/src/**/*.rs without
+  decoding escapes. The gate now decodes string
+  escapes (hex, unicode, octal, line continuation)
+  before scanning, scans every file under compiler/
+  at any extension (build script included; C sources
+  exact-token only, since their prose would trip the
+  stripped scan and a C file cannot be pulled into
+  the test process), and bans the obfuscation
+  primitives themselves however the name is encoded:
+  the inclusion macro (one exact allowlisted embedded
+  blob), module-path / symbol-renaming / library-link
+  attributes including through a conditional wrapper,
+  dynamic symbol lookup, function-pointer
+  reinterpretation and inline assembly macros. None
+  has a legitimate use in this compiler. The gate
+  test pins every audit spelling plus the primitives
+  as samples and keeps ordinary env reads, a C
+  preprocessor line and the allowlisted inclusion
+  clean.
+- LOW LSP usage stderr SIGPIPE: `grass lsp` with an
+  argument wrote usage to stderr before ignoring
+  SIGPIPE, so a closed stderr killed it by signal
+  instead of exit 2. The ignore now runs first.
+- LOW invalid UTF-8 echoed: Go's json decoder
+  substituted U+FFFD for invalid bytes and the server
+  answered about a string the client never sent.
+  Header and body must now be valid UTF-8; invalid
+  input is a parse error, never echoed.
+- LOW strict-initialize residual leniency: known
+  InitializeParams fields are now fully validated in
+  deterministic order (positive integer processId,
+  URI rootUri, workspaceFolders entries with uri and
+  name, clientInfo, locale, workDoneToken, trace,
+  object capability groups), request ids must be
+  integers or strings, and the jsonrpc field must be
+  present and "2.0". A rejected initialize still
+  leaves the server uninitialized.
+- INFO wasm prefix label: the Node host now labels
+  failures by owner — `grass: wasm trap:` (program),
+  `grass: wasm module:` (compile/link), `grass: wasm
+  host:` (unreadable file / host) — one flattened,
+  capped line, never a stacktrace.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go),
+harness 618/618 VA + forced RSS, leak-allowed 0.
+Phone v3.29.3 NOT VERIFIED: expect banner v3.29.3,
+Rust 338, Go 87, harness 618/618 rss.

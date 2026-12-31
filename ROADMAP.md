@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.29.2), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.29.3), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1045,7 +1045,18 @@ harness 618/618. HP v3.29.2 belum terverifikasi (expect
 banner v3.29.2, Rust 338, Go 87, harness 618/618 rss).
 Detail: §100.
 
-**Yang belum:** verifikasi HP v3.29.2;
+**v3.29.3 — residual audit fix:** gate env decode
+string escapes, scan semua file di compiler/, dan
+melarang primitive obfuscation-nya sendiri; LSP usage
+selamat dari stderr tertutup, invalid UTF-8 jadi parse
+error tanpa echo, validasi initialize lengkap untuk
+field dikenal; host Node wasm melabeli kegagalan
+trap/module/host. 425 tes (338 Rust + 87 Go), harness
+618/618. HP v3.29.3 belum terverifikasi (expect banner
+v3.29.3, Rust 338, Go 87, harness 618/618 rss).
+Detail: §101.
+
+**Yang belum:** verifikasi HP v3.29.3;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

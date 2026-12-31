@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.29.2";
+const VERSION: &str = "3.29.3";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.29.2, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.3, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9092,11 +9092,127 @@ fn main() {
         // deliberately strict (a longer identifier merely
         // containing a banned name also fails); renaming
         // such an identifier is cheaper than a hole here.
-        // Needles are reversed so this test's
-        // own source stays clean under its own gate.
-        fn offenders_in(text: &str) -> Vec<String> {
+        //
+        // v3.29.3 (residual MEDIUM): deliberate
+        // obfuscation still slipped past — a symbol name
+        // spelled with string escapes in the renaming
+        // attribute, and code pulled in from a non-Rust
+        // file by the inclusion macro, which the old
+        // .rs-only scan never read. The gate now decodes
+        // string escapes before scanning, scans every
+        // file under compiler/ (any extension, build
+        // script included), and bans the obfuscation
+        // primitives themselves however the name is
+        // encoded: the inclusion macro (one exact
+        // allowlisted blob), module-path and symbol
+        // renaming attributes, dynamic symbol lookup,
+        // function-pointer reinterpretation and inline
+        // assembly. None has a legitimate use in this
+        // compiler, so banning the primitive closes the
+        // encoded-name class instead of chasing spellings.
+        // Needles are reversed so this test's own source
+        // stays clean under its own gate.
+        fn decode_escapes(text: &str) -> String {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = String::with_capacity(text.len());
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] != '\\' || i + 1 >= chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                let next = chars[i + 1];
+                let hex = |from: usize, count: usize| -> Option<u32> {
+                    let mut value = 0u32;
+                    for k in 0..count {
+                        value = value * 16 + chars.get(from + k)?.to_digit(16)?;
+                    }
+                    Some(value)
+                };
+                match next {
+                    'x' => match hex(i + 2, 2) {
+                        Some(v) => {
+                            out.push(char::from_u32(v).unwrap_or(' '));
+                            i += 4;
+                        }
+                        None => {
+                            out.push(' ');
+                            i += 2;
+                        }
+                    },
+                    'u' if chars.get(i + 2) == Some(&'{') => {
+                        let mut j = i + 3;
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        while let Some(d) = chars.get(j).and_then(|c| c.to_digit(16)) {
+                            value = value.saturating_mul(16).saturating_add(d);
+                            digits += 1;
+                            j += 1;
+                        }
+                        if digits > 0 && chars.get(j) == Some(&'}') {
+                            out.push(char::from_u32(value).unwrap_or(' '));
+                            i = j + 1;
+                        } else {
+                            out.push(' ');
+                            i += 2;
+                        }
+                    }
+                    'u' => match hex(i + 2, 4) {
+                        Some(v) => {
+                            out.push(char::from_u32(v).unwrap_or(' '));
+                            i += 6;
+                        }
+                        None => {
+                            out.push(' ');
+                            i += 2;
+                        }
+                    },
+                    'U' => match hex(i + 2, 8) {
+                        Some(v) => {
+                            out.push(char::from_u32(v).unwrap_or(' '));
+                            i += 10;
+                        }
+                        None => {
+                            out.push(' ');
+                            i += 2;
+                        }
+                    },
+                    '0'..='7' => {
+                        let mut value = 0u32;
+                        let mut j = i + 1;
+                        while j < chars.len() && j < i + 4 {
+                            match chars[j].to_digit(8) {
+                                Some(d) => {
+                                    value = value * 8 + d;
+                                    j += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        out.push(char::from_u32(value).unwrap_or(' '));
+                        i = j;
+                    }
+                    '\n' => {
+                        // Rust string line continuation: the
+                        // newline and leading whitespace vanish.
+                        i += 2;
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        i += 2;
+                    }
+                }
+            }
+            out
+        }
+        fn offenders_in(text: &str, stripped_scan: bool) -> Vec<String> {
             // Reversed at runtime: written forwards, the
             // needles would trip this gate on its own file.
+            let unrev = |s: &str| -> String { s.chars().rev().collect() };
             let banned: Vec<String> = [
                 "rav_tes",
                 "rav_evomer",
@@ -9106,23 +9222,89 @@ fn main() {
                 "vneraelc",
             ]
             .iter()
-            .map(|s| s.chars().rev().collect())
+            .map(|s| unrev(s))
             .collect();
-            let stripped: String = text
+            // Obfuscation primitives, banned as exact
+            // identifier tokens however the target name is
+            // encoded (see the v3.29.3 note above).
+            let primitives: Vec<String> = [
+                "eman_knil",
+                "mysld",
+                "nepold",
+                "sserddAcorPteG",
+                "etumsnart",
+            ]
+            .iter()
+            .map(|s| unrev(s))
+            .collect();
+            let decoded = decode_escapes(text);
+            let stripped: String = decoded
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            banned
-                .into_iter()
+            let tokens: Vec<&str> = decoded
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .collect();
+            let mut offenders: Vec<String> = banned
+                .iter()
                 .filter(|name| {
-                    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .any(|token| token == name)
-                        || stripped.contains(name.as_str())
+                    tokens.iter().any(|token| token == name)
+                        || (stripped_scan && stripped.contains(name.as_str()))
                 })
-                .collect()
+                .cloned()
+                .collect();
+            for primitive in &primitives {
+                if tokens.iter().any(|token| token == primitive) {
+                    offenders.push(primitive.clone());
+                }
+            }
+            // The inclusion macro, except the one exact
+            // embedded-runtime blob: any other inclusion
+            // can pull unscanned code from any path or
+            // extension. (A C preprocessor line is not
+            // this macro: no bang follows the word.)
+            let allowed = unrev(")\"sr.bolb_emitnur_msaw\"(!edulcni");
+            let compact: String = decoded.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut rest = compact.as_str();
+            while let Some(at) = rest.find(&unrev("!edulcni")) {
+                let tail = &rest[at..];
+                if !tail.starts_with(&allowed) {
+                    offenders.push(unrev("!edulcni"));
+                    break;
+                }
+                rest = &tail[allowed.len()..];
+            }
+            // Module-path, symbol-renaming and library-link
+            // attributes, including through a conditional
+            // attribute wrapper.
+            for attr in ["=htap[#", "(htap[#", "=knil[#", "(knil[#"] {
+                let attr = unrev(attr);
+                if compact.contains(&attr) {
+                    offenders.push(attr);
+                }
+            }
+            if compact.contains(&unrev("rtta_gfc[#")) {
+                for attr in ["=htap", "=eman_knil", "=knil"] {
+                    let attr = unrev(attr);
+                    if compact.contains(&attr) {
+                        offenders.push(attr);
+                    }
+                }
+            }
+            // Inline assembly macros (the bare word is
+            // not banned: the wasm magic bytes spell it).
+            for mac in ["(!msa", "(!msa_labolg"] {
+                let mac = unrev(mac);
+                if compact.contains(&mac) {
+                    offenders.push(mac);
+                }
+            }
+            offenders
         }
-        // Every spelling the audit used, plus the C names,
-        // must trip the gate; ordinary env reads must not.
+        // Every spelling the audits used, plus the C
+        // names and the obfuscation primitives, must trip
+        // the gate; ordinary env reads, a C preprocessor
+        // line and the one allowlisted inclusion must not.
         for sample in [
             ")v ,k(rav_tes::vne::dts",
             ")v ,k(rav_tes ;*::vne::dts esu",
@@ -9132,35 +9314,70 @@ fn main() {
             "} ;23i >- )(vnetes nf { \"C\" nretxe",
             ";)\"vnetesnu\"(mysld = f tel",
             ";)\"rav_\" ,\"tes\"(!tacnoc = n tel",
+            "} ;)(f nf { \"C\" nretxe ]\"67x\\e6x\\56x\\47x\\56x\\37x\\\" = eman_knil[#",
+            "} ;)(f nf { \"C\" nretxe ]\"vnete}37{u\\\" = eman_knil[#",
+            ";)\"txt.live\"(!edulcni",
+            ";))\"txt.li\",\"ve\"(!tacnoc(!edulcni",
+            ";live dom ]\"txt.live\" = htap[#",
+            ";live dom ])\"txt.live\" = htap ,xinu(rtta_gfc[#",
+            ";)\"vnete37x\\\"b ,h(mysld = f tel",
+            ";)p(etumsnart = )(nf :f tel",
+            "} )\"pon\"(!msa { efasnu",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
-                !offenders_in(&sample).is_empty(),
+                !offenders_in(&sample, true).is_empty(),
                 "gate missed spelling: {sample}"
             );
         }
-        assert!(offenders_in("std::env::var(k); std::env::var_os(k); cmd.env(k, v);").is_empty());
+        assert!(offenders_in(
+            "std::env::var(k); std::env::var_os(k); cmd.env(k, v);",
+            true
+        )
+        .is_empty());
+        assert!(offenders_in("#include <stdio.h>\n", false).is_empty());
+        let allowed_sample: String = ")\"sr.bolb_emitnur_msaw\"(!edulcni".chars().rev().collect();
+        assert!(
+            offenders_in(&allowed_sample, true).is_empty(),
+            "allowlisted inclusion must stay clean"
+        );
 
         fn scan(
             dir: &Path,
             offenders: &mut Vec<String>,
-            offenders_in: &dyn Fn(&str) -> Vec<String>,
+            offenders_in: &dyn Fn(&str, bool) -> Vec<String>,
         ) {
-            for entry in std::fs::read_dir(dir).expect("compiler src dir") {
-                let path = entry.expect("src entry").path();
+            for entry in std::fs::read_dir(dir).expect("compiler dir") {
+                let path = entry.expect("compiler entry").path();
                 if path.is_dir() {
-                    scan(&path, offenders, offenders_in);
-                } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
-                    let text = std::fs::read_to_string(&path).expect("read src");
-                    for name in offenders_in(&text) {
+                    // Build output is not source.
+                    if path.file_name().map(|n| n != "target").unwrap_or(true) {
+                        scan(&path, offenders, offenders_in);
+                    }
+                } else {
+                    // Every extension: included or linked
+                    // code does not have to be a .rs file.
+                    let bytes = std::fs::read(&path).expect("read compiler file");
+                    let text = String::from_utf8_lossy(&bytes);
+                    // C sources get the exact-token scan
+                    // only: their prose would trip the
+                    // stripped
+                    // scan, and a C file cannot be pulled
+                    // into the test process (the inclusion
+                    // macro is banned above).
+                    let is_c = matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("c") | Some("h")
+                    );
+                    for name in offenders_in(&text, !is_c) {
                         offenders.push(format!("{}: {name}", path.display()));
                     }
                 }
             }
         }
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let compiler_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut offenders = Vec::new();
-        scan(&src_dir, &mut offenders, &offenders_in);
+        scan(compiler_dir, &mut offenders, &offenders_in);
         assert!(
             offenders.is_empty(),
             "process-global env mutation races parallel tests: {offenders:?}"
