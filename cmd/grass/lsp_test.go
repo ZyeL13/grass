@@ -434,6 +434,12 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 		32: {"capabilities": map[string]any{}, "workDoneToken": 1.5},
 		33: {"capabilities": map[string]any{"textDocument": 5}},
 		34: {"capabilities": map[string]any{}, "rootUri": "not a uri"},
+		// Cap-depth (v3.29.4): known capability
+		// subfields carry their declared shapes.
+		38: {"capabilities": map[string]any{"textDocument": map[string]any{"hover": 5}}},
+		39: {"capabilities": map[string]any{"workspace": map[string]any{"applyEdit": "yes"}}},
+		40: {"capabilities": map[string]any{"general": map[string]any{"positionEncodings": []any{5}}}},
+		41: {"capabilities": map[string]any{"window": map[string]any{"showMessage": true}}},
 	} {
 		strict = append(strict, lspFrame(t, lspRequest(id, "initialize", params))...)
 	}
@@ -447,6 +453,12 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 	badUTF8 := []byte("{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"init\xffialize\"}")
 	strict = append(strict, []byte(fmt.Sprintf("Content-Length: %d\r\n\r\n", len(badUTF8)))...)
 	strict = append(strict, badUTF8...)
+	// Nesting past the JSON scan depth cap is a parse
+	// error, never a stack grown without limit, and
+	// the server keeps serving afterwards.
+	deep := `{"jsonrpc":"2.0","id":42,"method":"initialize","params":` +
+		strings.Repeat("[", 600) + strings.Repeat("]", 600) + `}`
+	strict = append(strict, lspFrameRaw(deep)...)
 	strict = append(strict, lspInit(t)...)
 	strict = append(strict, lspFrame(t, lspRequest(25, "shutdown", nil))...)
 	strict = append(strict, lspFrame(t, lspNotify("exit", nil))...)
@@ -454,7 +466,7 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("strict initialize exit code %d, want 0", code)
 	}
-	for _, id := range []float64{21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34} {
+	for _, id := range []float64{21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 38, 39, 40, 41} {
 		if got := lspErrorCode(t, lspByID(msgs, id)); got != lspErrInvalidParams {
 			t.Fatalf("initialize id %v code %v, want %d", id, got, lspErrInvalidParams)
 		}

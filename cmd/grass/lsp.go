@@ -688,13 +688,93 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 		}
 	}
 	// Capability groups, when present, are objects
-	// (experimental is explicitly any-shaped).
+	// (experimental is explicitly any-shaped), and
+	// their known subfields carry their declared
+	// shapes one level down (audit LOW cap-depth:
+	// textDocument.hover as a number was accepted
+	// because only the group itself was checked).
+	// Unknown subfields are extensions and pass.
 	caps := obj["capabilities"].(map[string]any)
-	for _, group := range []string{"workspace", "textDocument", "window", "general"} {
-		if v, present := caps[group]; present {
-			if _, isObj := v.(map[string]any); !isObj {
+	type capField struct {
+		name string
+		kind byte // 'o' object, 'b' bool, 'a' string array
+	}
+	capGroups := []struct {
+		group  string
+		fields []capField
+	}{
+		{"workspace", []capField{
+			{"applyEdit", 'b'}, {"workspaceEdit", 'o'},
+			{"didChangeConfiguration", 'o'}, {"didChangeWatchedFiles", 'o'},
+			{"symbol", 'o'}, {"executeCommand", 'o'},
+			{"workspaceFolders", 'b'}, {"configuration", 'b'},
+			{"semanticTokens", 'o'}, {"codeLens", 'o'},
+			{"fileOperations", 'o'}, {"inlineValue", 'o'},
+			{"inlayHint", 'o'}, {"diagnostics", 'o'},
+			{"textDocumentContent", 'o'},
+		}},
+		{"textDocument", []capField{
+			{"synchronization", 'o'}, {"completion", 'o'},
+			{"hover", 'o'}, {"signatureHelp", 'o'},
+			{"references", 'o'}, {"documentHighlight", 'o'},
+			{"documentSymbol", 'o'}, {"formatting", 'o'},
+			{"rangeFormatting", 'o'}, {"onTypeFormatting", 'o'},
+			{"declaration", 'o'}, {"definition", 'o'},
+			{"typeDefinition", 'o'}, {"implementation", 'o'},
+			{"codeAction", 'o'}, {"codeLens", 'o'},
+			{"documentLink", 'o'}, {"colorProvider", 'o'},
+			{"rename", 'o'}, {"publishDiagnostics", 'o'},
+			{"foldingRange", 'o'}, {"selectionRange", 'o'},
+			{"prepareCallHierarchy", 'o'}, {"semanticTokens", 'o'},
+			{"linkedEditingRange", 'o'}, {"willSaveWaitUntil", 'o'},
+			{"moniker", 'o'}, {"typeHierarchy", 'o'},
+			{"inlineValue", 'o'}, {"inlayHint", 'o'},
+			{"diagnostic", 'o'}, {"inlineCompletion", 'o'},
+		}},
+		{"window", []capField{
+			{"workDoneProgress", 'b'}, {"showMessage", 'o'},
+			{"showDocument", 'o'},
+		}},
+		{"general", []capField{
+			{"staleRequestSupport", 'o'}, {"regularExpressions", 'o'},
+			{"markdown", 'o'}, {"positionEncodings", 'a'},
+		}},
+	}
+	for _, group := range capGroups {
+		v, present := caps[group.group]
+		if !present {
+			continue
+		}
+		groupObj, isObj := v.(map[string]any)
+		if !isObj {
+			s.sendError(id, lspErrInvalidParams,
+				"invalid params: initialize params.capabilities."+group.group+" must be an object")
+			return
+		}
+		for _, field := range group.fields {
+			fv, present := groupObj[field.name]
+			if !present {
+				continue
+			}
+			ok := false
+			switch field.kind {
+			case 'o':
+				_, ok = fv.(map[string]any)
+			case 'b':
+				_, ok = fv.(bool)
+			case 'a':
+				if arr, isArr := fv.([]any); isArr {
+					ok = true
+					for _, item := range arr {
+						if _, isStr := item.(string); !isStr {
+							ok = false
+						}
+					}
+				}
+			}
+			if !ok {
 				s.sendError(id, lspErrInvalidParams,
-					"invalid params: initialize params.capabilities."+group+" must be an object")
+					"invalid params: initialize params.capabilities."+group.group+"."+field.name+" has the wrong type")
 				return
 			}
 		}

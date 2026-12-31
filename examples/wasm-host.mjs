@@ -645,8 +645,12 @@ try {
   // capped so it can never become a stacktrace.
   const raw = err && err.message ? err.message : String(err);
   const message = raw.replace(/\s+/g, " ").trim().slice(0, 500);
+  // A stack overflow surfaces as a RangeError, not a
+  // RuntimeError, but it is still the program's trap
+  // (unbounded recursion), not a host failure.
   const label =
-    err instanceof WebAssembly.RuntimeError
+    err instanceof WebAssembly.RuntimeError ||
+    (err instanceof RangeError && /call stack/i.test(raw))
       ? "trap"
       : err instanceof WebAssembly.CompileError ||
           err instanceof WebAssembly.LinkError

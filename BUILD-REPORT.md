@@ -6657,3 +6657,63 @@ Counts unchanged: 425 tests (338 Rust + 87 Go),
 harness 618/618 VA + forced RSS, leak-allowed 0.
 Phone v3.29.3 NOT VERIFIED: expect banner v3.29.3,
 Rust 338, Go 87, harness 618/618 rss.
+
+## 102. v3.29.4 — v3.29.3 fix-round: env-gate siblings, LSP cap-depth, wasm label
+
+The v3.29.3 fix-round audit (PASS WITH WARNINGS,
+phone GREEN scoped: Rust 338, Go 87, harness
+618/618 rss) left four MEDIUM env-gate siblings,
+two LOWs and an INFO. All fixed by mechanism
+class, no weakening:
+
+- MEDIUM `ENV-GATE-TARGET-DIR-SKIP`: the scan
+  skipped any directory named target, so a module
+  under compiler/src/target/ was never read. Only
+  the top-level build directory is skipped now; a
+  nested namesake is scanned (verified red with a
+  planted module, then removed). Symlinked
+  directories are scanned once, so a symlink loop
+  cannot hang the gate.
+- MEDIUM `ENV-GATE-COMMENT-AND-DELIMITER`: a
+  comment wedged between a macro name and its bang
+  or an attribute name and its value, and the
+  brace/bracket macro delimiters, slipped the
+  compact patterns. Comments are now stripped
+  string-aware (Rust block comments nest, C char
+  literals respected) before scanning, and the
+  assembly macros are matched with every delimiter.
+- MEDIUM `ENV-GATE-PRIMITIVE-SIBLINGS`: versioned
+  and namespace dynamic lookup, the Windows loader
+  spellings, copy reinterpretation, the raw
+  environment pointer and changing the process
+  directory were not banned. They are now, as
+  exact tokens however reached.
+- MEDIUM `ENV-GATE-C-STRIPPED-EXEMPTION`: C
+  sources were exempt from the stripped scan, so a
+  token-pasting macro could assemble a banned name
+  there. With comments stripped first, prose can
+  no longer trip the stripped scan in any
+  language, so C is stripped-scanned like
+  everything else; comment prose about the
+  environment stays clean in both languages.
+- LOW LSP cap-depth: known capability subfields
+  now carry their declared shapes one level down
+  (object/bool/string-array per group, unknown
+  subfields still pass as extensions), and nesting
+  past the JSON scan depth cap is pinned as a
+  parse error with the server still serving.
+- LOW wasm stack-overflow label: unbounded
+  recursion surfaces as a RangeError, which the
+  Node host labelled a host failure; it is the
+  program's trap and is labelled so, one line.
+- INFO non-LSP CLI SIGPIPE: report/usage commands
+  now ignore SIGPIPE and exit with their normal
+  code on a closed pipe. Commands running a user
+  program on the inherited stdout keep the default
+  disposition the child inherits.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go),
+harness 618/618 VA + forced RSS, leak-allowed 0.
+Phone v3.29.3 GREEN scoped (audit screenshot).
+Phone v3.29.4 NOT VERIFIED: expect banner v3.29.4,
+Rust 338, Go 87, harness 618/618 rss.

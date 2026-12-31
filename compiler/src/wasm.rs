@@ -3102,6 +3102,19 @@ fn main() {
             assert_eq!(stderr.lines().count(), 1, "trap one line: {stderr}");
             assert!(!stderr.contains("    at "), "trap stacktrace: {stderr}");
         }
+        // Unbounded recursion overflows the host stack
+        // as a RangeError; the host still labels it the
+        // program's trap, one line, exit 1.
+        let bytes = compile_wasm("fn f(n) => f(n + 1)\nfn main() { print(f(0) + 1) }")
+            .expect("recursion compiles");
+        if let Some((_stdout, stderr, code)) = run_in_node(&dir, "overflow", &bytes) {
+            assert_eq!(code, 1, "overflow exit: {stderr}");
+            assert!(
+                stderr.starts_with("grass: wasm trap:"),
+                "overflow line: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 1, "overflow one line: {stderr}");
+        }
         // A corrupt module is labelled the module's
         // failure, not a trap and not the host's, still
         // one line with no stacktrace.

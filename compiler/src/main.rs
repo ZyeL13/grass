@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.29.3";
+const VERSION: &str = "3.29.4";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.29.3, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.4, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9110,6 +9110,27 @@ fn main() {
         // assembly. None has a legitimate use in this
         // compiler, so banning the primitive closes the
         // encoded-name class instead of chasing spellings.
+        //
+        // v3.29.4 (four MEDIUM siblings): the scan
+        // skipped any directory named target, so a
+        // module under src/target/ was never read; a
+        // comment wedged between a macro name and its
+        // bang (or an attribute name and its value),
+        // and the brace/bracket macro delimiters,
+        // slipped the compact patterns; sibling
+        // primitives (versioned/namespace dynamic
+        // lookup, the Windows loader, copy
+        // reinterpretation, the raw environment
+        // pointer, changing the process directory)
+        // were not banned; and C sources were exempt
+        // from the stripped scan, so a token-pasting
+        // macro could assemble a banned name there.
+        // The scan now skips only the top-level build
+        // directory, strips comments (string-aware)
+        // before scanning so prose cannot trip the
+        // stripped scan in any language, accepts every
+        // macro delimiter, bans the sibling primitives,
+        // and stripped-scans C like everything else.
         // Needles are reversed so this test's own source
         // stays clean under its own gate.
         fn decode_escapes(text: &str) -> String {
@@ -9209,7 +9230,115 @@ fn main() {
             }
             out
         }
-        fn offenders_in(text: &str, stripped_scan: bool) -> Vec<String> {
+        // Remove line/block comments, string-aware, so
+        // prose mentioning the environment cannot trip
+        // the stripped scan (the old reason C sources
+        // were exempt) and a comment wedged inside a
+        // macro or attribute spelling cannot hide it.
+        // A comment becomes one space: token separation
+        // is preserved, and the compact/stripped scans
+        // remove that space again. Rust block comments
+        // nest; C block comments do not.
+        fn strip_comments(text: &str, rust: bool) -> String {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = String::with_capacity(text.len());
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                let next = chars.get(i + 1).copied();
+                if c == '/' && next == Some('/') {
+                    out.push(' ');
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '/' && next == Some('*') {
+                    out.push(' ');
+                    let mut depth = 1usize;
+                    i += 2;
+                    while i < chars.len() && depth > 0 {
+                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') && rust {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                // Raw string: r, r#", r##" ... matching
+                // hashes. Only when the r starts a token
+                // (not the tail of an identifier).
+                if rust
+                    && c == 'r'
+                    && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+                {
+                    let mut j = i + 1;
+                    while chars.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'"') {
+                        let hashes = j - i - 1;
+                        let start = i;
+                        i = j + 1;
+                        while i < chars.len() {
+                            if chars[i] == '"'
+                                && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#'))
+                            {
+                                i += 1 + hashes;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        out.extend(&chars[start..i]);
+                        continue;
+                    }
+                }
+                if c == '"' {
+                    out.push(c);
+                    i += 1;
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        if chars[i] == '\\' && i + 1 < chars.len() {
+                            out.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        if chars[i - 1] == '"' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Char literal (not a lifetime): 'x', '\n',
+                // '\''. A lifetime has no closing quote
+                // in that window and falls through. C has
+                // no lifetimes, and its '"' char literal
+                // must not open string mode.
+                if c == '\'' {
+                    let is_char = match next {
+                        Some('\\') => chars.get(i + 3) == Some(&'\''),
+                        Some(_) => chars.get(i + 2) == Some(&'\''),
+                        None => false,
+                    };
+                    if is_char {
+                        let end = if next == Some('\\') { i + 4 } else { i + 3 };
+                        out.extend(&chars[i..end.min(chars.len())]);
+                        i = end;
+                        continue;
+                    }
+                }
+                out.push(c);
+                i += 1;
+            }
+            out
+        }
+        fn offenders_in(text: &str, rust: bool) -> Vec<String> {
             // Reversed at runtime: written forwards, the
             // needles would trip this gate on its own file.
             let unrev = |s: &str| -> String { s.chars().rev().collect() };
@@ -9220,6 +9349,12 @@ fn main() {
                 "vnetesnu",
                 "vnetup",
                 "vneraelc",
+                // Changing the process directory races
+                // parallel tests the same way (the cache
+                // key covers the working directory).
+                "rid_tnerruc_tes",
+                "vnetup_",
+                "s_vnetup_",
             ]
             .iter()
             .map(|s| unrev(s))
@@ -9233,11 +9368,24 @@ fn main() {
                 "nepold",
                 "sserddAcorPteG",
                 "etumsnart",
+                // Siblings (v3.29.4): versioned and
+                // namespace dynamic lookup, the Windows
+                // loader spellings, copy reinterpretation
+                // and the raw environment pointer.
+                "mysvld",
+                "nepomld",
+                "AyrarbiLdaoL",
+                "WyrarbiLdaoL",
+                "AxEyrarbiLdaoL",
+                "WxEyrarbiLdaoL",
+                "ypoc_etumsnart",
+                "norivne",
+                "norivne__",
             ]
             .iter()
             .map(|s| unrev(s))
             .collect();
-            let decoded = decode_escapes(text);
+            let decoded = decode_escapes(&strip_comments(text, rust));
             let stripped: String = decoded
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -9248,8 +9396,7 @@ fn main() {
             let mut offenders: Vec<String> = banned
                 .iter()
                 .filter(|name| {
-                    tokens.iter().any(|token| token == name)
-                        || (stripped_scan && stripped.contains(name.as_str()))
+                    tokens.iter().any(|token| token == name) || stripped.contains(name.as_str())
                 })
                 .cloned()
                 .collect();
@@ -9284,19 +9431,35 @@ fn main() {
                 }
             }
             if compact.contains(&unrev("rtta_gfc[#")) {
-                for attr in ["=htap", "=eman_knil", "=knil"] {
+                for attr in ["=htap", "(htap", "=eman_knil", "=knil", "(knil"] {
                     let attr = unrev(attr);
                     if compact.contains(&attr) {
                         offenders.push(attr);
                     }
                 }
             }
-            // Inline assembly macros (the bare word is
-            // not banned: the wasm magic bytes spell it).
-            for mac in ["(!msa", "(!msa_labolg"] {
+            // Inline assembly macros, every delimiter
+            // (the bare word is not banned: the wasm
+            // magic bytes spell it). Comments are
+            // already stripped, so a comment between the
+            // name and the bang cannot hide it either;
+            // the same holds for the inclusion macro
+            // above, whose search needs no delimiter.
+            for mac in ["!msa", "!msa_labolg"] {
                 let mac = unrev(mac);
-                if compact.contains(&mac) {
-                    offenders.push(mac);
+                let mut rest = compact.as_str();
+                while let Some(at) = rest.find(&mac) {
+                    let tail = &rest[at + mac.len()..];
+                    let boundary = at == 0
+                        || !rest[..at]
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if boundary && tail.starts_with(['(', '{', '[']) {
+                        offenders.push(mac.clone());
+                        break;
+                    }
+                    rest = tail;
                 }
             }
             offenders
@@ -9323,6 +9486,23 @@ fn main() {
             ";)\"vnete37x\\\"b ,h(mysld = f tel",
             ";)p(etumsnart = )(nf :f tel",
             "} )\"pon\"(!msa { efasnu",
+            // v3.29.4 siblings: comment-wedged and
+            // brace/bracket macro spellings, sibling
+            // primitives, the raw environment pointer
+            // and changing the process directory.
+            ";)\"txt.live\"(!/*x*/edulcni",
+            "}\"txt.live\"{!edulcni",
+            "]\"txt.live\"[!edulcni",
+            ";x dom ]\"live\"=/*x*/htap[#",
+            "} }{!msa { efasnu",
+            "} ][!msa { efasnu",
+            "}{!msa_labolg",
+            ";)n ,h(mysvld = f tel",
+            ";)f ,p ,sn(nepomld = h tel",
+            ";)p(AyrarbiLdaoL = h tel",
+            ";)p&(ypoc_etumsnart = f tel",
+            "} ;8u tum* :norivne citats { \"C\" nretxe",
+            ";)p(rid_tnerruc_tes::vne::dts",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
@@ -9336,6 +9516,29 @@ fn main() {
         )
         .is_empty());
         assert!(offenders_in("#include <stdio.h>\n", false).is_empty());
+        // C token-pasting assembling a banned name is
+        // caught by the stripped scan now that C is no
+        // longer exempt; comment prose about the
+        // environment stays clean in both languages
+        // because comments are stripped first.
+        let c_paste: String = ";)1,\"V\",\"K\"()vne,tes(TAC\nb##a )b,a(TAC enifed#"
+            .chars()
+            .rev()
+            .collect();
+        assert!(
+            !offenders_in(&c_paste, false).is_empty(),
+            "gate missed C token paste: {c_paste}"
+        );
+        for clean in [
+            ";x tni /* selbairav tnemnorivne tes */",
+            "}{ )(f nf\nselbairav tnemnorivne tes //",
+        ] {
+            let clean: String = clean.chars().rev().collect();
+            assert!(
+                offenders_in(&clean, false).is_empty() && offenders_in(&clean, true).is_empty(),
+                "comment prose tripped the gate: {clean}"
+            );
+        }
         let allowed_sample: String = ")\"sr.bolb_emitnur_msaw\"(!edulcni".chars().rev().collect();
         assert!(
             offenders_in(&allowed_sample, true).is_empty(),
@@ -9343,33 +9546,41 @@ fn main() {
         );
 
         fn scan(
+            root: &Path,
             dir: &Path,
+            visited: &mut std::collections::HashSet<std::path::PathBuf>,
             offenders: &mut Vec<String>,
             offenders_in: &dyn Fn(&str, bool) -> Vec<String>,
         ) {
+            // A symlinked directory is scanned (code can
+            // hide behind one) but never twice, so a
+            // symlink loop cannot hang the gate.
+            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !visited.insert(canonical) {
+                return;
+            }
             for entry in std::fs::read_dir(dir).expect("compiler dir") {
                 let path = entry.expect("compiler entry").path();
                 if path.is_dir() {
-                    // Build output is not source.
-                    if path.file_name().map(|n| n != "target").unwrap_or(true) {
-                        scan(&path, offenders, offenders_in);
+                    // Only the top-level build output is
+                    // not source; a nested directory that
+                    // happens to share its name is source
+                    // and is scanned (v3.29.4 MEDIUM).
+                    if !(dir == root && path.file_name().map(|n| n == "target").unwrap_or(false)) {
+                        scan(root, &path, visited, offenders, offenders_in);
                     }
                 } else {
                     // Every extension: included or linked
-                    // code does not have to be a .rs file.
+                    // code does not have to be a .rs file,
+                    // and every language gets the stripped
+                    // scan (comments are stripped first,
+                    // so prose cannot trip it; a C
+                    // token-pasting macro assembling a
+                    // banned name still does).
                     let bytes = std::fs::read(&path).expect("read compiler file");
                     let text = String::from_utf8_lossy(&bytes);
-                    // C sources get the exact-token scan
-                    // only: their prose would trip the
-                    // stripped
-                    // scan, and a C file cannot be pulled
-                    // into the test process (the inclusion
-                    // macro is banned above).
-                    let is_c = matches!(
-                        path.extension().and_then(|e| e.to_str()),
-                        Some("c") | Some("h")
-                    );
-                    for name in offenders_in(&text, !is_c) {
+                    let rust = path.extension().and_then(|e| e.to_str()) == Some("rs");
+                    for name in offenders_in(&text, rust) {
                         offenders.push(format!("{}: {name}", path.display()));
                     }
                 }
@@ -9377,7 +9588,14 @@ fn main() {
         }
         let compiler_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut offenders = Vec::new();
-        scan(compiler_dir, &mut offenders, &offenders_in);
+        let mut visited = std::collections::HashSet::new();
+        scan(
+            compiler_dir,
+            compiler_dir,
+            &mut visited,
+            &mut offenders,
+            &offenders_in,
+        );
         assert!(
             offenders.is_empty(),
             "process-global env mutation races parallel tests: {offenders:?}"

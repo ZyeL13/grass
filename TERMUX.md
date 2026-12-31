@@ -457,9 +457,16 @@ banner v3.29.2, Rust 338, Go 87, harness 618/618
 `rss`). v3.29.3 closes the v3.29.2 residual
 findings (BUILD-REPORT §101): env gate by primitive,
 LSP usage/UTF-8/initialize strictness, wasm host
-failure labels. Phone v3.29.3 NOT VERIFIED (425 tests
-+ 618-program harness; expect banner v3.29.3, Rust
-338, Go 87, harness 618/618 `rss`).
+failure labels. Phone v3.29.3 GREEN scoped (Rust
+338, Go 87, harness 618/618 `rss`). v3.29.4 closes
+the v3.29.3 fix-round findings (BUILD-REPORT §102):
+env-gate siblings (nested target scan, comment
+stripping, macro delimiters, sibling primitives, C
+stripped scan), LSP capability depth, wasm
+stack-overflow trap label, CLI closed-pipe exit.
+Phone v3.29.4 NOT VERIFIED (425 tests + 618-program
+harness; expect banner v3.29.4, Rust 338, Go 87,
+harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

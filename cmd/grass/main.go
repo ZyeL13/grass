@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "3.29.3"
+const version = "3.29.4"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {
@@ -2053,8 +2053,20 @@ func run(args []string) int {
 		args = args[1:]
 	}
 	if len(args) < 1 {
+		ignoreBrokenPipe()
 		fmt.Fprint(os.Stderr, usageFor(stderrTheme()))
 		return 2
+	}
+	// A closed stdout/stderr pipe must not kill the CLI
+	// by SIGPIPE (audit INFO): report commands exit
+	// with their normal code instead. Commands that run
+	// a user program on the inherited stdout keep the
+	// default disposition, which the child inherits —
+	// the program's own pipe semantics are its own.
+	switch args[0] {
+	case "run", "watch", "repl":
+	default:
+		ignoreBrokenPipe()
 	}
 	switch args[0] {
 	case "run":
