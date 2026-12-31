@@ -626,6 +626,23 @@ const env = {
   },
 };
 
-const bytes = fs.readFileSync(wasmPath);
-({ instance } = await WebAssembly.instantiate(bytes, { env }));
-instance.exports.main();
+// A trap (integer division by zero, stack overflow,
+// unreachable) is a program outcome, not a host bug:
+// report it as one clean line and exit 1, never a Node
+// stacktrace. The same holds for a module that cannot
+// be read or instantiated. Grass-level fatals and
+// assert failures exit through their imports above and
+// never reach this handler.
+try {
+  const bytes = fs.readFileSync(wasmPath);
+  ({ instance } = await WebAssembly.instantiate(bytes, { env }));
+  instance.exports.main();
+} catch (err) {
+  const message = err && err.message ? err.message : String(err);
+  if (err instanceof WebAssembly.RuntimeError) {
+    process.stderr.write(`grass: wasm trap: ${message}\n`);
+  } else {
+    process.stderr.write(`grass: wasm host: ${message}\n`);
+  }
+  process.exit(1);
+}

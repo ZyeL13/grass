@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.29.1";
+const VERSION: &str = "3.29.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.29.1, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.2, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9078,20 +9078,89 @@ fn main() {
         // needs a variable gets it child-only (Command::env /
         // compile_and_run_capped_env), never through this
         // process. This gate keeps the class out.
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let needles = [concat!("env::", "set_var"), concat!("env::", "remove_var")];
-        let mut offenders = Vec::new();
-        for entry in std::fs::read_dir(&src_dir).expect("compiler src dir") {
-            let path = entry.expect("src entry").path();
-            if path.extension().map(|e| e == "rs").unwrap_or(false) {
-                let text = std::fs::read_to_string(&path).expect("read src");
-                for needle in needles {
-                    if text.contains(needle) {
-                        offenders.push(format!("{}: {needle}", path.display()));
+        //
+        // v3.29.2 (audit MEDIUM): the first gate banned one
+        // spelling (a qualified path), so a glob or aliased
+        // import reintroduced the race past it. The ban is
+        // now on the mutation names themselves, however
+        // they are reached: exact identifier tokens catch
+        // qualified, glob, aliased, renamed and spaced
+        // paths plus the C library spellings an extern
+        // block would declare, and a punctuation-stripped
+        // scan catches a name assembled from string pieces
+        // for a dynamic lookup. The stripped scan is
+        // deliberately strict (a longer identifier merely
+        // containing a banned name also fails); renaming
+        // such an identifier is cheaper than a hole here.
+        // Needles are reversed so this test's
+        // own source stays clean under its own gate.
+        fn offenders_in(text: &str) -> Vec<String> {
+            // Reversed at runtime: written forwards, the
+            // needles would trip this gate on its own file.
+            let banned: Vec<String> = [
+                "rav_tes",
+                "rav_evomer",
+                "vnetes",
+                "vnetesnu",
+                "vnetup",
+                "vneraelc",
+            ]
+            .iter()
+            .map(|s| s.chars().rev().collect())
+            .collect();
+            let stripped: String = text
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            banned
+                .into_iter()
+                .filter(|name| {
+                    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|token| token == name)
+                        || stripped.contains(name.as_str())
+                })
+                .collect()
+        }
+        // Every spelling the audit used, plus the C names,
+        // must trip the gate; ordinary env reads must not.
+        for sample in [
+            ")v ,k(rav_tes::vne::dts",
+            ")v ,k(rav_tes ;*::vne::dts esu",
+            ")k(rav_evomer::e ;e sa vne::dts esu",
+            ")v ,k(vs ;vs sa rav_tes::vne::dts esu",
+            ")v ,k( rav_tes :: vne :: dts",
+            "} ;23i >- )(vnetes nf { \"C\" nretxe",
+            ";)\"vnetesnu\"(mysld = f tel",
+            ";)\"rav_\" ,\"tes\"(!tacnoc = n tel",
+        ] {
+            let sample: String = sample.chars().rev().collect();
+            assert!(
+                !offenders_in(&sample).is_empty(),
+                "gate missed spelling: {sample}"
+            );
+        }
+        assert!(offenders_in("std::env::var(k); std::env::var_os(k); cmd.env(k, v);").is_empty());
+
+        fn scan(
+            dir: &Path,
+            offenders: &mut Vec<String>,
+            offenders_in: &dyn Fn(&str) -> Vec<String>,
+        ) {
+            for entry in std::fs::read_dir(dir).expect("compiler src dir") {
+                let path = entry.expect("src entry").path();
+                if path.is_dir() {
+                    scan(&path, offenders, offenders_in);
+                } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
+                    let text = std::fs::read_to_string(&path).expect("read src");
+                    for name in offenders_in(&text) {
+                        offenders.push(format!("{}: {name}", path.display()));
                     }
                 }
             }
         }
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        scan(&src_dir, &mut offenders, &offenders_in);
         assert!(
             offenders.is_empty(),
             "process-global env mutation races parallel tests: {offenders:?}"

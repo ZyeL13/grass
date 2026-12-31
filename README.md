@@ -71,7 +71,7 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.29.1**. Repo:
+Current version: **v3.29.2**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
@@ -1222,7 +1222,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.29.1
+ -- 🌱 --  grass 3.29.2
   / | \   growing something reliable
 
 grass test
@@ -1819,7 +1819,14 @@ is bounded by the evidence:
   and a gate bans process-global env mutation in the
   compiler sources. Phone v3.29.1 NOT VERIFIED (expect
   banner v3.29.1, Rust 338, Go 87, harness 618/618
-  `rss`).
+  `rss`). v3.29.2 closes the v3.29.1 audit findings
+  (BUILD-REPORT §100): the env gate bans the mutation
+  names however reached (glob/alias/renamed/C spellings),
+  the LSP server and VS Code client survive a broken
+  pipe cleanly, initialize is strict, and the Node wasm
+  host reports a trap as one line, never a stacktrace.
+  Phone v3.29.2 NOT VERIFIED (expect banner v3.29.2,
+  Rust 338, Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,

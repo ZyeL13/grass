@@ -6555,3 +6555,47 @@ Counts: 425 tests (338 Rust + 87 Go), harness 618/618
 VA + forced RSS, leak-allowed 0. Phone v3.29.1 NOT
 VERIFIED: expect banner v3.29.1, Rust 338, Go 87,
 harness 618/618 rss.
+
+## 100. v3.29.2 — v3.29.1 audit fix: env gate, LSP, wasm host
+
+The v3.29.1 audit (XU-20261229-002, PASS WITH WARNINGS)
+left one MEDIUM and three LOWs. All fixed by mechanism
+class, no weakening:
+
+- MEDIUM `ENV-GATE-SPELLING-BYPASS`: the §99 gate banned
+  one qualified spelling, so a glob or aliased import
+  reintroduced the process-global env race past it. The
+  gate now bans the mutation names themselves however
+  reached: exact identifier tokens catch qualified,
+  glob, aliased, renamed and spaced paths plus the C
+  library spellings an extern block would declare, and
+  a punctuation-stripped scan catches a name assembled
+  from string pieces for a dynamic lookup. The scan is
+  recursive over compiler/src and deliberately strict
+  (a longer identifier containing a banned name also
+  fails). The gate test pins every bypass spelling as a
+  sample and confirms ordinary env reads stay clean.
+- LOW LSP SIGPIPE death: a dead client could kill
+  `grass lsp` by SIGPIPE on the next stdout write
+  instead of the lifecycle exit code. The server now
+  ignores SIGPIPE (Linux/Android), records the first
+  write failure, and exits 1 cleanly; the VS Code
+  client handles stdin EPIPE through its failure path
+  instead of letting an unhandled 'error' event take
+  the extension host down.
+- LOW LSP lenient initialize: params and the
+  capabilities object are now required, known fields
+  must carry their declared types, and a null request
+  id is rejected. A rejected initialize leaves the
+  server uninitialized, so a corrected one still works.
+- LOW Node host trap stacktrace: a wasm trap (integer
+  division by zero, stack overflow) or an unreadable /
+  uninstantiable module now reports one clean
+  `grass: wasm trap:` / `grass: wasm host:` line and
+  exits 1, never a Node stacktrace. Grass-level fatals
+  and assert failures still exit through their imports.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. Phone v3.29.2
+NOT VERIFIED: expect banner v3.29.2, Rust 338, Go 87,
+harness 618/618 rss.

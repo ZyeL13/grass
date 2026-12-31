@@ -167,6 +167,19 @@ class LspClient {
     child.on("error", (err) => {
       this.fail("grass lsp failed to run: " + err.message);
     });
+    // A dead server turns the next stdin write into an
+    // EPIPE 'error' event; unhandled, it would take the
+    // extension host down with it. Report it through
+    // the same failure path as a crash (stop() clears
+    // this.child first, so a deliberate stop stays
+    // silent).
+    child.stdin.on("error", (err) => {
+      if (this.child === child && !this.stopped) {
+        this.fail("grass lsp pipe broke: " + err.message);
+      }
+    });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.on("exit", (code, signal) => {
       const wasRunning = this.child === child;
       if (wasRunning) this.child = null;

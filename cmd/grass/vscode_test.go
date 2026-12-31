@@ -349,6 +349,7 @@ func TestVSCodeLspClientWiring(t *testing.T) {
 		"registerHoverProvider",
 		"registerCompletionItemProvider",
 		"createDiagnosticCollection",
+		"child.stdin.on(\"error\"",
 	} {
 		if !strings.Contains(string(src), want) {
 			t.Errorf("extension.js missing %q", want)

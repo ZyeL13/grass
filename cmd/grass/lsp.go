@@ -110,6 +110,7 @@ func cmdLSP(args []string) int {
 		fmt.Fprint(os.Stderr, "usage: grass lsp  (Language Server Protocol over stdio; no arguments)\n")
 		return 2
 	}
+	ignoreBrokenPipe()
 	return runLSP(os.Stdin, os.Stdout, diagnoseWithGrassc)
 }
 
@@ -182,6 +183,11 @@ type lspServer struct {
 	docs        map[string]*lspDocument
 	initialized bool
 	shutdown    bool
+	// First stdout write failure (broken pipe: the
+	// client is gone). Once set, sends are no-ops and
+	// runLSP exits 1 instead of serving a dead peer or
+	// dying by SIGPIPE.
+	writeErr error
 }
 
 // runLSP serves until exit/EOF and returns the process
@@ -200,19 +206,22 @@ func runLSP(in io.Reader, out io.Writer, diagnose diagnoseFunc) int {
 		body, readErr := s.readMessage()
 		if readErr != nil {
 			if readErr.eof {
-				if s.shutdown {
+				if s.shutdown && s.writeErr == nil {
 					return 0
 				}
 				return 1
 			}
 			s.sendError(nil, readErr.code, readErr.message)
-			if readErr.fatal {
+			if readErr.fatal || s.writeErr != nil {
 				return 1
 			}
 			continue
 		}
 		if code, done := s.handle(body); done {
 			return code
+		}
+		if s.writeErr != nil {
+			return 1
 		}
 	}
 }
@@ -338,17 +347,29 @@ func parseContentLength(value string) (int, error) {
 	return int(n), nil
 }
 
-// send frames one JSON value. Write failures are
-// ignored: the peer is gone, and the next read will
-// see EOF and end the loop with the lifecycle code.
+// send frames one JSON value. The first write failure
+// is recorded (the peer is gone: broken pipe) and
+// later sends are no-ops; runLSP then exits 1 cleanly
+// rather than dying by SIGPIPE or serving a dead peer.
 func (s *lspServer) send(v any) {
+	if s.writeErr != nil {
+		return
+	}
 	body, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	fmt.Fprintf(s.out, "Content-Length: %d\r\n\r\n", len(body))
-	s.out.Write(body)
-	s.out.Flush()
+	if _, err := fmt.Fprintf(s.out, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
+		s.writeErr = err
+		return
+	}
+	if _, err := s.out.Write(body); err != nil {
+		s.writeErr = err
+		return
+	}
+	if err := s.out.Flush(); err != nil {
+		s.writeErr = err
+	}
 }
 
 func (s *lspServer) sendResult(id json.RawMessage, result any) {
@@ -533,11 +554,55 @@ func validLSPID(raw json.RawMessage) bool {
 }
 
 func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage) {
-	if len(params) > 0 {
-		var obj map[string]any
-		if err := json.Unmarshal(params, &obj); err != nil || obj == nil {
+	// Strict initialize (audit LOW): params and the
+	// capabilities object are required by the protocol,
+	// known fields must carry their declared types, and
+	// the request id must be a string or number. A
+	// lenient accept here would let a broken client
+	// believe it negotiated a session it never described.
+	// A rejected initialize leaves the server
+	// uninitialized, so a corrected one still works.
+	if strings.TrimSpace(string(id)) == "null" {
+		s.sendError(id, lspErrInvalidRequest,
+			"invalid request: initialize id must be a string or number")
+		return
+	}
+	var obj map[string]any
+	if len(params) == 0 || json.Unmarshal(params, &obj) != nil || obj == nil {
+		s.sendError(id, lspErrInvalidParams,
+			"invalid params: initialize params must be an object with a capabilities object")
+		return
+	}
+	if caps, ok := obj["capabilities"].(map[string]any); !ok || caps == nil {
+		s.sendError(id, lspErrInvalidParams,
+			"invalid params: initialize params.capabilities must be an object")
+		return
+	}
+	for field, check := range map[string]func(any) bool{
+		"processId": func(v any) bool {
+			_, isNum := v.(float64)
+			return v == nil || isNum
+		},
+		"rootUri": func(v any) bool {
+			_, isStr := v.(string)
+			return v == nil || isStr
+		},
+		"rootPath": func(v any) bool {
+			_, isStr := v.(string)
+			return v == nil || isStr
+		},
+		"workspaceFolders": func(v any) bool {
+			_, isArr := v.([]any)
+			return v == nil || isArr
+		},
+		"trace": func(v any) bool {
+			s, isStr := v.(string)
+			return isStr && (s == "off" || s == "messages" || s == "verbose")
+		},
+	} {
+		if v, present := obj[field]; present && !check(v) {
 			s.sendError(id, lspErrInvalidParams,
-				"invalid params: initialize params must be an object")
+				"invalid params: initialize params."+field+" has the wrong type")
 			return
 		}
 	}

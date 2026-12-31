@@ -73,6 +73,13 @@ func runLSPBytes(t *testing.T, input []byte, diagnose diagnoseFunc) (int, []map[
 	return code, parseLSPFrames(t, out.Bytes())
 }
 
+// errWriter fails every write, like a broken pipe.
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) {
+	return 0, fmt.Errorf("write: broken pipe")
+}
+
 func lspRequest(id int, method string, params any) map[string]any {
 	m := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
@@ -396,6 +403,44 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 	}
 	if code, msgs := runLSPBytes(t, nil, diagnose); code != 1 || len(msgs) != 0 {
 		t.Fatalf("immediate EOF code %d msgs %v, want 1/none", code, msgs)
+	}
+
+	// Strict initialize: missing params, missing or
+	// mistyped capabilities, mistyped known fields and
+	// a null id are all rejected, and none of them
+	// initializes the server — a corrected initialize
+	// afterwards still works.
+	var strict []byte
+	strict = append(strict, lspFrame(t, lspRequest(21, "initialize", nil))...)
+	strict = append(strict, lspFrame(t, lspRequest(22, "initialize", map[string]any{}))...)
+	strict = append(strict, lspFrame(t, lspRequest(23, "initialize",
+		map[string]any{"capabilities": "yes"}))...)
+	strict = append(strict, lspFrame(t, lspRequest(24, "initialize",
+		map[string]any{"capabilities": map[string]any{}, "processId": "me"}))...)
+	strict = append(strict, lspFrameRaw(
+		`{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"capabilities":{}}}`)...)
+	strict = append(strict, lspInit(t)...)
+	strict = append(strict, lspFrame(t, lspRequest(25, "shutdown", nil))...)
+	strict = append(strict, lspFrame(t, lspNotify("exit", nil))...)
+	code, msgs = runLSPBytes(t, strict, diagnose)
+	if code != 0 {
+		t.Fatalf("strict initialize exit code %d, want 0", code)
+	}
+	for _, id := range []float64{21, 22, 23, 24} {
+		if got := lspErrorCode(t, lspByID(msgs, id)); got != lspErrInvalidParams {
+			t.Fatalf("initialize id %v code %v, want %d", id, got, lspErrInvalidParams)
+		}
+	}
+	if m := lspByID(msgs, 1); m == nil || m["result"] == nil {
+		t.Fatalf("corrected initialize after rejections failed: %v", msgs)
+	}
+
+	// Broken pipe: a writer that always fails ends the
+	// server with code 1, promptly, instead of serving
+	// a dead peer (cmdLSP also ignores SIGPIPE so the
+	// real stdout path returns EPIPE the same way).
+	if code := runLSP(bytes.NewReader(lspInit(t)), errWriter{}, diagnose); code != 1 {
+		t.Fatalf("broken pipe exit code %d, want 1", code)
 	}
 
 	// Fatal framing: one error, exit 1, no hang.

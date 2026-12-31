@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.29.1), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.29.2), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1036,7 +1036,16 @@ melarang mutasi env global di source compiler. 425 tes
 terverifikasi (expect banner v3.29.1, Rust 338, Go 87,
 harness 618/618 rss). Detail: §99.
 
-**Yang belum:** verifikasi HP v3.29.1;
+**v3.29.2 — audit fix:** gate env sekarang melarang
+nama mutasinya however reached (glob/alias/renamed/C),
+LSP server + client VS Code selamat dari broken pipe,
+initialize strict, host Node wasm melaporkan trap satu
+baris tanpa stacktrace. 425 tes (338 Rust + 87 Go),
+harness 618/618. HP v3.29.2 belum terverifikasi (expect
+banner v3.29.2, Rust 338, Go 87, harness 618/618 rss).
+Detail: §100.
+
+**Yang belum:** verifikasi HP v3.29.2;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

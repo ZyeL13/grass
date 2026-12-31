@@ -3089,6 +3089,19 @@ fn main() {
             assert_eq!(stderr, "grass: index 5 out of bounds (array length 1)\n");
             assert_eq!(code, 1);
         }
+        // Integer division by zero traps in wasm: the
+        // Node host reports one clean line, exit 1, and
+        // never a stacktrace.
+        let bytes = compile_wasm("fn main() { x := 0 print(1 / x) }").expect("div compiles");
+        if let Some((_stdout, stderr, code)) = run_in_node(&dir, "trap", &bytes) {
+            assert_eq!(code, 1, "trap exit: {stderr}");
+            assert!(
+                stderr.starts_with("grass: wasm trap:"),
+                "trap line: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 1, "trap one line: {stderr}");
+            assert!(!stderr.contains("    at "), "trap stacktrace: {stderr}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
