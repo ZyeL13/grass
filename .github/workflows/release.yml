@@ -8,11 +8,14 @@ name: Release
 # checks out nothing and executes no repository code, it only
 # verifies and uploads the artifact the build job produced.
 # An existing release is never clobbered: re-running a tag
-# fails instead of mutating published assets. npm itself is
-# published manually afterwards, after filling
-# npm/pinned-hashes.json from the release SHA256SUMS, so
-# `npx grass-lang` never points at assets that are not there
-# yet and never trusts a same-origin checksum alone.
+# fails instead of mutating published assets. The build also
+# emits pinned-hashes.json (archive + both binary hashes per
+# target, audit A-M1-R). npm itself is published manually
+# afterwards, after copying that file over
+# npm/pinned-hashes.json, so `npx grass-lang` never points
+# at assets that are not there yet, never trusts a
+# same-origin checksum alone, and cannot be published with
+# empty pins (the package's prepublish gate, audit A-M2-R).
 on:
   push:
     tags: ["v*.*.*"]
@@ -143,6 +146,12 @@ jobs:
 
           (cd dist && sha256sum grass-v"$version"-*.zip > SHA256SUMS)
           cat dist/SHA256SUMS
+          python3 scripts/make-pinned-hashes.py \
+            --version "$version" \
+            --staging staging \
+            --dist dist \
+            --out dist/pinned-hashes.json
+          cat dist/pinned-hashes.json
 
       - name: Smoke test the linux-x64 pair
         run: |
@@ -162,6 +171,7 @@ jobs:
           path: |
             dist/*.zip
             dist/SHA256SUMS
+            dist/pinned-hashes.json
           if-no-files-found: error
           retention-days: 7
 
@@ -190,15 +200,17 @@ jobs:
           ls -l
           sha256sum --check SHA256SUMS
           test "$(ls grass-v"$version"-*.zip | wc -l)" -eq 3
+          test -s pinned-hashes.json
           cd ..
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "release $GITHUB_REF_NAME already exists; refusing to clobber published assets" >&2
             exit 1
           fi
           notes="Grass v$version. Install with \`npx grass-lang\` or \`npm install -g grass-lang\`, or download a prebuilt pair below and verify it against SHA256SUMS. Targets: linux-x64, linux-arm64, android-arm64 (Termux). Compiling programs still needs the system C compiler (Termux: pkg install clang; HTTP programs also pkg install openssl ca-certificates)."
-          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS dist/pinned-hashes.json \
             --verify-tag \
             --title "Grass v$version" \
             --notes "$notes"
-          echo "Next maintainer steps: fill npm/pinned-hashes.json for $version from dist/SHA256SUMS, commit, then npm publish from npm/." >> "$GITHUB_STEP_SUMMARY"
+          echo "Next maintainer steps: copy the release pinned-hashes.json over npm/pinned-hashes.json, commit, then npm publish from npm/ (prepublish gate verifies the pins are complete)." >> "$GITHUB_STEP_SUMMARY"
           cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          cat dist/pinned-hashes.json >> "$GITHUB_STEP_SUMMARY"
