@@ -80,5 +80,8 @@ jobs:
       - name: Lint C runtimes (gcc -Wall -Wextra -Werror)
         run: gcc -Wall -Wextra -Werror -fsyntax-only compiler/src/*_runtime.c
 
+      - name: Test npm wrapper and packager
+        run: node --test npm/test/run.test.js
+
       - name: Run full test suite
         run: ./scripts/test.sh
