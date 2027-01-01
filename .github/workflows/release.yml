@@ -1,10 +1,18 @@
 name: Release
 
-# Tag-driven release: pushing vX.Y.Z builds the prebuilt pairs the
-# npm wrapper (npm/) downloads, checksums them into SHA256SUMS, and
-# publishes a GitHub release. npm itself is published manually after
-# the release exists, so `npx grass-lang` never points at assets
-# that are not there yet.
+# Tag-driven release: pushing vX.Y.Z tests, builds the prebuilt
+# pairs the npm wrapper (npm/) downloads, checksums them into
+# SHA256SUMS, and publishes a GitHub release. Three jobs with
+# separate trust (audit B1/B2/B3): test and build run with a
+# read-only token, and only the publish job can write — it
+# checks out nothing and executes no repository code, it only
+# verifies and uploads the artifact the build job produced.
+# An existing release is never clobbered: re-running a tag
+# fails instead of mutating published assets. npm itself is
+# published manually afterwards, after filling
+# npm/pinned-hashes.json from the release SHA256SUMS, so
+# `npx grass-lang` never points at assets that are not there
+# yet and never trusts a same-origin checksum alone.
 on:
   push:
     tags: ["v*.*.*"]
@@ -13,12 +21,49 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  test:
+    name: test gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Install Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: cmd/grass/go.mod
+          cache: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-21
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+
+      - name: Lint and test
+        run: |
+          (cd compiler && cargo fmt --check && cargo clippy --all-targets -- -D warnings)
+          (cd cmd/grass && go vet ./... && test -z "$(gofmt -l .)")
+          gcc -Wall -Wextra -Werror -fsyntax-only compiler/src/*_runtime.c
+          node --test npm/test/run.test.js
+          ./scripts/test.sh
+
+  build:
     name: build release archives
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -110,17 +155,50 @@ jobs:
           GRASS_GRASSC="$PWD/smoke/grassc" ./smoke/grass version
           GRASS_GRASSC="$PWD/smoke/grassc" ./smoke/grass run examples/hello.grass
 
-      - name: Publish GitHub release
+      - name: Upload release archives
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-archives
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-archives
+          path: dist
+
+      - name: Verify checksums and publish (never clobber)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          notes="Grass v$version. Install with \`npx grass-lang\` or \`npm install -g grass-lang\`, or download a prebuilt pair below and verify it against SHA256SUMS. Targets: linux-x64, linux-arm64, android-arm64 (Termux). Compiling programs still needs the system C compiler (Termux: pkg install clang; HTTP programs also pkg install openssl ca-certificates)."
+          cd dist
+          ls -l
+          sha256sum --check SHA256SUMS
+          test "$(ls grass-v"$version"-*.zip | wc -l)" -eq 3
+          cd ..
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS \
-              --title "Grass v$version" \
-              --notes "$notes"
+            echo "release $GITHUB_REF_NAME already exists; refusing to clobber published assets" >&2
+            exit 1
           fi
+          notes="Grass v$version. Install with \`npx grass-lang\` or \`npm install -g grass-lang\`, or download a prebuilt pair below and verify it against SHA256SUMS. Targets: linux-x64, linux-arm64, android-arm64 (Termux). Compiling programs still needs the system C compiler (Termux: pkg install clang; HTTP programs also pkg install openssl ca-certificates)."
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS \
+            --verify-tag \
+            --title "Grass v$version" \
+            --notes "$notes"
+          echo "Next maintainer steps: fill npm/pinned-hashes.json for $version from dist/SHA256SUMS, commit, then npm publish from npm/." >> "$GITHUB_STEP_SUMMARY"
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
