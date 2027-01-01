@@ -482,6 +482,16 @@ pub struct HirFunction {
     pub name: String,
     pub params: Vec<String>,
     pub body: HirBody,
+    /// Written `pub fn` in the entry file (v1.3): exported
+    /// from the WASM module under its bare name. Imported
+    /// functions are loader-mangled, so name != display
+    /// there and this stays false for them.
+    pub is_pub: bool,
+    /// Inferred signature after the whole program checked
+    /// (v1.3, for the WASM FFI manifest/wrappers). Unknown
+    /// means inference never pinned it.
+    pub param_tys: Vec<IrType>,
+    pub ret_ty: IrType,
 }
 
 /// A whole HIR module: the functions of one program.
@@ -2125,6 +2135,77 @@ impl Checker {
                 ))
             }
             Expr::SysBuiltin { op, args, line, column } => {
+                // abs/min/max (v1.2): same-type numeric, int or
+                // float, result is that type. Mixing is the
+                // usual compile error naming the conversion.
+                if matches!(op, SysOp::Abs | SysOp::Min | SysOp::Max) {
+                    let mut hir_args = Vec::new();
+                    let mut result: Option<Ty> = None;
+                    for arg in args {
+                        let (hir_arg, arg_ty) = self.check_expr(arg)?;
+                        match &result {
+                            None => {
+                                let resolved = self.resolve_ref(&arg_ty).clone();
+                                if !matches!(resolved, Ty::Int | Ty::Float) {
+                                    // Pin an unproven argument to
+                                    // int; reject proven non-numeric.
+                                    if matches!(resolved, Ty::Var(_)) {
+                                        self.unify_or(
+                                            &arg_ty,
+                                            &Ty::Int,
+                                            *line,
+                                            *column,
+                                            format!(
+                                                "{}(...) needs a number",
+                                                op.name()
+                                            ),
+                                        )?;
+                                        result = Some(Ty::Int);
+                                    } else {
+                                        return Err(Diagnostic::new(
+                                            &self.file,
+                                            *line,
+                                            *column,
+                                            format!(
+                                                "{}(...) needs an integer or a float (found {})",
+                                                op.name(),
+                                                self.describe(&arg_ty)
+                                            ),
+                                        ));
+                                    }
+                                } else {
+                                    result = Some(resolved);
+                                }
+                            }
+                            Some(want) => {
+                                let hint = self.mix_hint(&arg_ty, want);
+                                self.unify_or(
+                                    &arg_ty,
+                                    want,
+                                    *line,
+                                    *column,
+                                    format!(
+                                        "{}(...) needs {} (found {}){}",
+                                        op.name(),
+                                        self.describe(want),
+                                        self.describe(&arg_ty),
+                                        hint
+                                    ),
+                                )?;
+                            }
+                        }
+                        hir_args.push(hir_arg);
+                    }
+                    let result = result.expect("abs/min/max arity");
+                    return Ok((
+                        HirExpr::SysBuiltin {
+                            op: *op,
+                            args: hir_args,
+                            ty: self.ir_ty(&result),
+                        },
+                        result,
+                    ));
+                }
                 // Fixed signatures (v2.4): an unproven argument
                 // is pinned by unification, like the JSON
                 // builtins. read_file/write_file/to_int return
@@ -2174,6 +2255,25 @@ impl Checker {
                     // naming the array shape.
                     SysOp::Exec => {
                         (&[Ty::Str, Ty::Array(Rc::new(Ty::Str))], Ty::Json)
+                    }
+                    // Math (v1.2): float in, float out; PI/E
+                    // are float constants. NaN/Infinity follow
+                    // IEEE/libm, stated in the docs.
+                    SysOp::Sqrt
+                    | SysOp::Log
+                    | SysOp::Exp
+                    | SysOp::Floor
+                    | SysOp::Ceil
+                    | SysOp::Round
+                    | SysOp::Sin
+                    | SysOp::Cos
+                    | SysOp::Tan => (&[Ty::Float], Ty::Float),
+                    SysOp::Pow | SysOp::Atan2 => {
+                        (&[Ty::Float, Ty::Float], Ty::Float)
+                    }
+                    SysOp::MathPi | SysOp::MathE => (&[], Ty::Float),
+                    SysOp::Abs | SysOp::Min | SysOp::Max => {
+                        unreachable!("abs/min/max handled above")
                     }
                 };
                 let mut hir_args = Vec::new();
@@ -2778,6 +2878,9 @@ impl Checker {
                 name: func.name.clone(),
                 params: func.params.clone(),
                 body: HirBody::Block(body),
+                is_pub: false,
+                param_tys: Vec::new(),
+                ret_ty: IrType::Unknown,
             });
         }
         let body_expr = match &func.body {
@@ -2801,6 +2904,9 @@ impl Checker {
             name: func.name.clone(),
             params: func.params.clone(),
             body: HirBody::Expr(hir_expr),
+            is_pub: false,
+            param_tys: Vec::new(),
+            ret_ty: IrType::Unknown,
         })
     }
 
@@ -2826,6 +2932,9 @@ impl Checker {
             name: "main".to_string(),
             params: Vec::new(),
             body: HirBody::Block(body),
+            is_pub: false,
+            param_tys: Vec::new(),
+            ret_ty: IrType::Unknown,
         })
     }
 }
@@ -3214,6 +3323,18 @@ pub fn typecheck(file: &str, prog: &Program) -> Result<HirModule, Vec<Diagnostic
                 )]);
             }
             _ => {}
+        }
+    }
+    // Final inferred signatures + entry-file pub marks
+    // (v1.3 WASM FFI): filled only now, after main's call
+    // sites have pinned what they pin.
+    for hir in &mut hir_functions {
+        if let Some(def) = by_name.get(hir.name.as_str()) {
+            hir.is_pub = def.is_pub && def.name == def.display_name;
+        }
+        if let Some(sig) = checker.sigs.get(&hir.name) {
+            hir.param_tys = sig.params.iter().map(|t| checker.ir_ty(t)).collect();
+            hir.ret_ty = checker.ir_ty(&sig.ret);
         }
     }
     Ok(HirModule {

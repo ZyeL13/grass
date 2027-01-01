@@ -1580,6 +1580,24 @@ var lspKeywords = map[string]lspKeyword{
 	"del":   {3, "del(m, \"k\")", "Remove a map entry in place; returns whether the key existed."},
 	"clone": {3, "clone(x)", "Deep copy of an array, map or JSON value; sharing inside the value is preserved, nothing aliases the original."},
 
+	// Math (v1.2).
+	"pow":   {3, "pow(x, y)", "x raised to y (floats). C pow / host Math.pow edge cases: pow(0.0, 0.0) is 1.0."},
+	"sqrt":  {3, "sqrt(x)", "Square root (float). sqrt of a negative is NaN."},
+	"log":   {3, "log(x)", "Natural logarithm (float). log(0.0) is -inf, log of a negative is NaN."},
+	"exp":   {3, "exp(x)", "e raised to x (float). Overflow is inf."},
+	"floor": {3, "floor(x)", "Largest integer float <= x."},
+	"ceil":  {3, "ceil(x)", "Smallest integer float >= x."},
+	"round": {3, "round(x)", "Nearest integer float, halves away from zero."},
+	"abs":   {3, "abs(x)", "Absolute value; int stays int (abs of i64::MIN wraps), float stays float."},
+	"min":   {3, "min(a, b)", "Smaller of two ints or two floats; float NaN propagates."},
+	"max":   {3, "max(a, b)", "Larger of two ints or two floats; float NaN propagates."},
+	"sin":   {3, "sin(x)", "Sine, radians (float)."},
+	"cos":   {3, "cos(x)", "Cosine, radians (float)."},
+	"tan":   {3, "tan(x)", "Tangent, radians (float)."},
+	"atan2": {3, "atan2(y, x)", "Angle of (x, y) in radians, -PI..PI (floats)."},
+	"PI":    {3, "PI", "The float constant pi."},
+	"E":     {3, "E", "The float constant e."},
+
 	// JSON.
 	"json_parse":       {3, "json_parse(s)", "Parse JSON text into a JSON value; a parse failure is an error value, never an exit."},
 	"json_stringify":   {3, "json_stringify(v)", "JSON value to JSON text."},

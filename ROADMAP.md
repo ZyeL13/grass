@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.0.0; garis rilis publik
+dengan status jujur per versi terakhir (v1.3.0; garis rilis publik
 restart dari v3.29.5 development, §105), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
@@ -1098,7 +1098,35 @@ release; npm publish manual sesudah release ada. 425 tes
 terverifikasi (expect banner v1.0.0, Rust 338, Go 87,
 harness 618/618 rss). Detail: §105.
 
-**Yang belum:** verifikasi HP v1.0.0; tag + GitHub release +
+**v1.1.0 — P0.1 memory runtime:** allocator WASM bukan bump
+lagi: boundary-tag free-list (split/coalesce, double-free
+ditolak), arena mark/reset buat host reset antar frame/call,
+stats `grass_memory_*`, temporaries runtime di-free dan
+dipakai ulang. Stress test 200k alloc/free + 20k arena frame
+bounded. 426 tes (339 Rust + 87 Go), harness 618/618. HP
+v1.1.0 belum terverifikasi (expect banner v1.1.0, Rust 339,
+Go 87, harness 618/618 rss). Detail: §106.
+
+**v1.2.0 — P0.2 math stdlib:** builtin `pow sqrt log exp
+floor ceil round abs min max sin cos tan atan2` + konstanta
+`PI`/`E` (keyword 81→97, editors/LSP ikut). Native libm,
+WASM instruksi f64 + host `Math.*`; exact buat
+sqrt/floor/ceil/round/abs/min/max, transcendentals dalam
+beberapa ulp antar target. 428 tes (341 Rust + 87 Go),
+harness 618/618. HP v1.2.0 belum terverifikasi (expect
+banner v1.2.0, Rust 341, Go 87, harness 618/618 rss).
+Detail: §107.
+
+**v1.3.0 — P0.3 WASM FFI:** `pub fn` entry-file diexport
+bare name dari modul wasm; `grass_abi_version()` = 1 +
+manifest JSON signature; int/float/bool/string/json
+crossing ((ptr,len) buffer, copy-in, arena-owned copy-out),
+`grass_init`, invalid bytes trap + `grass_last_error_*`.
+429 tes (342 Rust + 87 Go), harness 618/618. HP v1.3.0
+belum terverifikasi (expect banner v1.3.0, Rust 342, Go 87,
+harness 618/618 rss). Detail: §108.
+
+**Yang belum:** verifikasi HP v1.3.0; tag + GitHub release +
 npm publish (manual, belum dilakukan);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).

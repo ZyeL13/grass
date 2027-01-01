@@ -149,6 +149,8 @@ struct Emitter {
     float_print_ref: Option<FuncRef>,
     float_mod_ref: Option<FuncRef>,
     float_str_ref: Option<FuncRef>,
+    /// Math builtin helpers (v1.2) in float_runtime.c.
+    math_refs: HashMap<SysOp, FuncRef>,
     json_stringify_ref: Option<FuncRef>,
     /// clone(x) deep copy (v3.16): embedded clone_runtime.c,
     /// declared only when a program clones.
@@ -437,7 +439,63 @@ impl Emitter {
                 let call = builder.ins().call(func_ref, &arg_vals);
                 builder.inst_results(call)[0]
             }
-            IrExpr::SysCall { op, args, .. } => {
+            IrExpr::SysCall { op, args, ty } => {
+                // Math (v1.2): PI/E are constants; int
+                // abs/min/max are inline (abs(i64::MIN) wraps,
+                // like Grass integer overflow); float math
+                // calls float_runtime/libm.
+                match op {
+                    SysOp::MathPi => {
+                        return builder
+                            .ins()
+                            .iconst(types::I64, std::f64::consts::PI.to_bits() as i64)
+                    }
+                    SysOp::MathE => {
+                        return builder
+                            .ins()
+                            .iconst(types::I64, std::f64::consts::E.to_bits() as i64)
+                    }
+                    SysOp::Abs if *ty == IrType::Int => {
+                        let v = self.load_slot(builder, args[0]);
+                        let neg = builder.ins().ineg(v);
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        let is_neg = builder.ins().icmp(IntCC::SignedLessThan, v, zero);
+                        return builder.ins().select(is_neg, neg, v);
+                    }
+                    SysOp::Min | SysOp::Max if *ty == IrType::Int => {
+                        let a = self.load_slot(builder, args[0]);
+                        let b = self.load_slot(builder, args[1]);
+                        let cc = if matches!(op, SysOp::Min) {
+                            IntCC::SignedLessThanOrEqual
+                        } else {
+                            IntCC::SignedGreaterThanOrEqual
+                        };
+                        let take_a = builder.ins().icmp(cc, a, b);
+                        return builder.ins().select(take_a, a, b);
+                    }
+                    SysOp::Pow
+                    | SysOp::Sqrt
+                    | SysOp::Log
+                    | SysOp::Exp
+                    | SysOp::Floor
+                    | SysOp::Ceil
+                    | SysOp::Round
+                    | SysOp::Abs
+                    | SysOp::Min
+                    | SysOp::Max
+                    | SysOp::Sin
+                    | SysOp::Cos
+                    | SysOp::Tan
+                    | SysOp::Atan2 => {
+                        let arg_vals: Vec<Value> = args
+                            .iter()
+                            .map(|slot| self.load_slot(builder, *slot))
+                            .collect();
+                        let call = builder.ins().call(self.math_refs[op], &arg_vals);
+                        return builder.inst_results(call)[0];
+                    }
+                    _ => {}
+                }
                 // Float conversions (CP5) are native fcvt, not
                 // sys-runtime calls: to_float rounds to nearest
                 // (integers above 2^53 may lose precision);
@@ -1360,14 +1418,41 @@ fn collect_expr(expr: &IrExpr, strings: &mut std::collections::HashSet<String>, 
             needs.malloc = true;
             needs.release = true;
         }
-        IrExpr::SysCall { op, .. } => {
+        IrExpr::SysCall { op, ty, .. } => {
             // Float conversions are native fcvt (CP5): they
-            // must not drag in the sys runtime.
-            if matches!(op, SysOp::FloatToString) {
+            // must not drag in the sys runtime. Math (v1.2)
+            // drags in the float runtime, except int
+            // abs/min/max and the PI/E constants.
+            if matches!(
+                op,
+                SysOp::Pow
+                    | SysOp::Sqrt
+                    | SysOp::Log
+                    | SysOp::Exp
+                    | SysOp::Floor
+                    | SysOp::Ceil
+                    | SysOp::Round
+                    | SysOp::Sin
+                    | SysOp::Cos
+                    | SysOp::Tan
+                    | SysOp::Atan2
+            ) || (matches!(op, SysOp::Abs | SysOp::Min | SysOp::Max) && *ty == IrType::Float)
+            {
+                needs.float = true;
+            } else if matches!(op, SysOp::FloatToString) {
                 needs.float = true;
                 needs.malloc = true;
                 needs.release = true;
-            } else if !matches!(op, SysOp::ToFloat | SysOp::FloatToInt) {
+            } else if !matches!(
+                op,
+                SysOp::ToFloat
+                    | SysOp::FloatToInt
+                    | SysOp::MathPi
+                    | SysOp::MathE
+                    | SysOp::Abs
+                    | SysOp::Min
+                    | SysOp::Max
+            ) {
                 needs.sys = true;
                 needs.malloc = true;
                 needs.release = true;
@@ -2291,6 +2376,32 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<Vec<&'static Runtim
     // pattern, linked with -lm (fmod), only when a program
     // prints a float or uses float `%`. Both take/return the
     // f64 bit pattern in an i64 word, like every scalar.
+    let math_ids: HashMap<SysOp, cranelift_module::FuncId> = if needs.float {
+        let mut ids = HashMap::new();
+        for (op, symbol, arity) in [
+            (SysOp::Pow, "grass_math_pow", 2),
+            (SysOp::Sqrt, "grass_math_sqrt", 1),
+            (SysOp::Log, "grass_math_log", 1),
+            (SysOp::Exp, "grass_math_exp", 1),
+            (SysOp::Floor, "grass_math_floor", 1),
+            (SysOp::Ceil, "grass_math_ceil", 1),
+            (SysOp::Round, "grass_math_round", 1),
+            (SysOp::Abs, "grass_math_abs", 1),
+            (SysOp::Min, "grass_math_min", 2),
+            (SysOp::Max, "grass_math_max", 2),
+            (SysOp::Sin, "grass_math_sin", 1),
+            (SysOp::Cos, "grass_math_cos", 1),
+            (SysOp::Tan, "grass_math_tan", 1),
+            (SysOp::Atan2, "grass_math_atan2", 2),
+        ] {
+            let params = vec![types::I64; arity];
+            let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
+            ids.insert(op, id);
+        }
+        ids
+    } else {
+        HashMap::new()
+    };
     let (float_print_id, float_mod_id, float_str_id) = if needs.float {
         (
             Some(declare_libc(
@@ -4171,6 +4282,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<Vec<&'static Runtim
                     .map(|id| module.declare_func_in_func(id, builder.func)),
                 float_mod_ref: float_mod_id.map(|id| module.declare_func_in_func(id, builder.func)),
                 float_str_ref: float_str_id.map(|id| module.declare_func_in_func(id, builder.func)),
+                math_refs: math_ids
+                    .iter()
+                    .map(|(op, id)| (*op, module.declare_func_in_func(*id, builder.func)))
+                    .collect(),
                 json_stringify_ref: json_ids
                     .get(&JsonOp::Stringify)
                     .map(|id| module.declare_func_in_func(*id, builder.func)),

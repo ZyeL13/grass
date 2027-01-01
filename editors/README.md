@@ -13,7 +13,7 @@ is gone and the small server exists. §77 states the
 design, bounds and rejected scope.
 
 Keyword lists in both files mirror
-`compiler/src/lexer.rs` (81 keywords). The Go test
+`compiler/src/lexer.rs` (97 keywords). The Go test
 `TestEditorHighlightingCoversLexerKeywords` parses the
 lexer and fails if any keyword is missing from either
 file, so highlighting cannot silently drift behind the
@@ -101,7 +101,7 @@ messages, 1 MiB documents, 32 open documents, 100
 diagnostics per round, 128 completion items, 15s
 diagnose deadline, `file://` URIs only (untitled
 buffers are not served). Hover/completion cover the
-81 keywords/builtins plus symbols declared in the
+97 keywords/builtins plus symbols declared in the
 open document (not scope/type-aware; imported symbols
 are not offered). No definition/references/rename/
 formatting/code actions/workspace symbols — unknown

@@ -241,3 +241,46 @@ const char *grass_float_to_string(int64_t bits) {
     format_float(bits_to_double(bits), buf, sizeof buf);
     return fintern(buf, strlen(buf));
 }
+
+/* ---- math builtins (v1.2, section 107) ----
+ * Float in/out as bit patterns. Semantics are IEEE 754 /
+ * C libm: sqrt(-1) and log(-1) are NaN, log(0) is -inf,
+ * exp overflow is inf, pow follows C pow edge cases,
+ * round is half away from zero, floor/ceil preserve -0.
+ * min/max propagate NaN (matching wasm f64.min/max and
+ * JS Math.min/max, unlike C fmin/fmax). Transcendentals
+ * are libm here and the host Math.* on wasm: both are
+ * within a few ulp, not guaranteed bit-identical. */
+#define MATH1(name, fn)                                                \
+    int64_t grass_math_##name(int64_t a) {                             \
+        return double_to_bits(fn(bits_to_double(a)));                  \
+    }
+#define MATH2(name, fn)                                                \
+    int64_t grass_math_##name(int64_t a, int64_t b) {                  \
+        return double_to_bits(                                         \
+            fn(bits_to_double(a), bits_to_double(b)));                 \
+    }
+MATH2(pow, pow)
+MATH1(sqrt, sqrt)
+MATH1(log, log)
+MATH1(exp, exp)
+MATH1(floor, floor)
+MATH1(ceil, ceil)
+MATH1(round, round)
+MATH1(abs, fabs)
+MATH1(sin, sin)
+MATH1(cos, cos)
+MATH1(tan, tan)
+MATH2(atan2, atan2)
+int64_t grass_math_min(int64_t a, int64_t b) {
+    double x = bits_to_double(a), y = bits_to_double(b);
+    if (isnan(x) || isnan(y)) return double_to_bits(NAN);
+    if (x == y) return double_to_bits(signbit(x) ? x : y);
+    return double_to_bits(x < y ? x : y);
+}
+int64_t grass_math_max(int64_t a, int64_t b) {
+    double x = bits_to_double(a), y = bits_to_double(b);
+    if (isnan(x) || isnan(y)) return double_to_bits(NAN);
+    if (x == y) return double_to_bits(signbit(x) ? y : x);
+    return double_to_bits(x > y ? x : y);
+}

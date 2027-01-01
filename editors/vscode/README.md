@@ -1,4 +1,4 @@
-# Grass for VS Code (v1.0.0)
+# Grass for VS Code (v1.3.0)
 
 VS Code extension for `.grass` files: TextMate
 syntax highlighting
@@ -12,7 +12,7 @@ hand-rolled JSON-RPC layer (no
 `vscode-languageclient`, no TypeScript, no build
 step), so what ships is exactly what a reader sees.
 The keyword/builtin lists in the grammar mirror
-`compiler/src/lexer.rs` (81 keywords) and are gated
+`compiler/src/lexer.rs` (97 keywords) and are gated
 both ways by the Go test
 `TestVSCodeGrammarCoversLexerKeywords`, the same
 discipline as the vim/nano files; the manifest and
@@ -28,12 +28,12 @@ locally, either way:
 # Extensions view -> ... -> Install from VSIX
 cd editors/vscode
 npx @vscode/vsce package
-code --install-extension grass-1.0.0.vsix
+code --install-extension grass-1.3.0.vsix
 
 # Option B: copy the folder into your extensions dir
 # (VS Code picks it up on restart; the folder name
 # must be <publisher>.<name>-<version>)
-cp -r editors/vscode ~/.vscode/extensions/zyel.grass-1.0.0
+cp -r editors/vscode ~/.vscode/extensions/zyel.grass-1.3.0
 ```
 
 Highlighting covers: control/declaration/boolean

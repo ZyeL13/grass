@@ -71,9 +71,11 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v1.0.0**. The public release line restarts at
-v1.0.0 (§105); the v3.29.5 development line is the same surface,
-renumbered for release, not a language change. Repo:
+Current version: **v1.3.0**. The public release line restarted at
+v1.0.0 (§105); v1.1.0 replaced the WASM bump allocator with a
+free-list allocator + arena watermarks (§106), v1.2.0 added
+the math builtins (§107), and v1.3.0 adds the WASM FFI
+(§108). Repo:
 https://github.com/ZyeL13/grass — run it with `npx grass-lang`,
 clone it and `./scripts/build-termux.sh` (phone), or
 `./scripts/test.sh` (tests).
@@ -368,6 +370,16 @@ native generated code; only printing a float and float `%`
 link a small embedded C runtime (`float_runtime.c`, plus
 `-lm` for `fmod`), the same pay-only-for-what-you-use rule
 as the JSON/HTTP/sys runtimes. See `examples/floats.grass`.
+Since v1.2.0 the math builtins live here too: `pow`, `sqrt`,
+`log` (natural), `exp`, `floor`, `ceil`, `round` (half away
+from zero), `abs`, `min`, `max` (same-type int or float;
+mixing is a compile error), `sin`, `cos`, `tan`, `atan2`, and
+the float constants `PI`/`E`. Native is libm, WASM is f64
+instructions plus host `Math.*`; sqrt/floor/ceil/round/abs/
+min/max are exact on both targets, transcendentals are within
+a few ulp and not guaranteed bit-identical across targets.
+NaN/Infinity follow IEEE/libm, never a clean exit. See
+`examples/math.grass` and BUILD-REPORT §107.
 
 ### JSON is a value, not a string trick
 
@@ -849,7 +861,7 @@ there.
   that exist in Termux) lives in `editors/` with
   install steps. Keyword lists mirror the lexer, and
   a Go test fails if either file's keyword list
-  differs from the 81 lexer keywords in either
+  differs from the 97 lexer keywords in either
   direction (missing or stale). Since v3.23.0 the
   same directory holds a declarative VS Code
   extension (`editors/vscode/`: TextMate grammar,
@@ -880,7 +892,7 @@ there.
   `file://` URIs only, bounds stated: 4 MiB messages,
   1 MiB documents, 32 open documents, 100 diagnostics
   per round, 128 completion items, a 15s diagnose
-  deadline. Hover/completion cover the 81 lexer
+  deadline. Hover/completion cover the 97 lexer
   keywords/builtins (gated against the lexer both
   ways) plus symbols declared in the open document
   (bounded scan, first declaration wins, not
@@ -1483,9 +1495,9 @@ polymorphic dispatch (`clone`, container elements) reads the
 tag, never the word: an int whose bits look like a heap pointer
 clones as an int.
 
-**Host contract.** The module exports `memory` and `main`
-(`() -> ()`), plus `grass_alloc(size) -> ptr` when (and only
-when) a host import that allocates is present. It imports only
+**Host contract.** The module exports `memory`, `main`
+(`() -> ()`), the ABI accessors below, plus the memory
+controls when the runtime is merged. It imports only
 what the program uses, from module `env`: `print_int(i64)`,
 `print_bool(i32)`, `print_float(f64)`, `print_string(ptr, len)`,
 `eprint_string(ptr, len) -> i64` (byte length),
@@ -1518,6 +1530,33 @@ native shortest-round-trip float format); its stated limits
 mapping, header cap enforced after receipt) are in that file's
 header.
 
+**FFI (v1.3, §108).** Entry-file `pub fn`s are exported from
+the module under their bare names, so Grass works as a library
+JavaScript calls directly, not only as `main()`. Every module
+exports `grass_abi_version() -> i32` (currently 1; bumped only
+on a breaking contract change) and
+`grass_abi_manifest_ptr/len`, a JSON manifest
+`{"abi":1,"exports":[{"name":"calculate_damage","params":["int","int"],"returns":"int"}]}`
+so hosts discover signatures and new exports/types can be
+added without breaking older hosts. Types that cross:
+`int` (i64/BigInt), `float` (f64), `bool` (i32), `string` and
+`json` as `(ptr, len)` byte buffers (UTF-8 / JSON text).
+Arrays, maps and unpinned polymorphic types are a named
+compile error: pass structured data as `json`, pin types by
+using the function in `main`. Reserved names (`memory`,
+`grass_*`) are refused. Ownership: inbound buffers are copied
+into arena-owned Grass values (the host may reuse its buffer
+after the call); outbound `(ptr, len)` points into the arena
+and stays valid until a reset reclaims it, copy out anything
+kept longer. `grass_init()` initialises the heap before the
+first call (exported calls also initialise it), so hosts can
+`grass_alloc` argument buffers first; mark/reset around each
+call bounds repeated-call memory. Errors: invalid UTF-8 or
+JSON argument bytes never reach Grass code, the call traps
+and the reason is readable via `grass_last_error_ptr/len`;
+Grass fatals inside a call keep the `env.fatal` contract.
+See `examples/wasm-ffi.grass` + `examples/wasm-ffi-host.mjs`.
+
 ```bash
 grass build --target wasm32 examples/wasm.grass
 node examples/wasm-host.mjs wasm.wasm one two
@@ -1537,8 +1576,15 @@ node examples/wasm-host.mjs wasm.wasm one two
 Strings are length-prefixed in linear memory (i32 byte length,
 then the UTF-8 bytes; `len` counts bytes, as native); literals
 are deduplicated in a data segment. Bounds, stated: allocation
-is a bump allocator that never frees (instance lifetime bounds
-it, the native interning trade-off); when the runtime is merged
+is a boundary-tag free-list allocator with arena watermarks
+(v1.1): runtime temporaries are freed and reused, the host can
+`grass_arena_mark()` / `grass_arena_reset(mark)` between
+frames or calls, and `grass_memory_*` exports report heap /
+live / free / high-water bytes plus allocation counts, so
+repeated allocation is bounded by the live set plus
+fragmentation instead of growing per iteration. Grass values
+are arena-owned: copy out anything kept across a reset that
+reclaims it. When the runtime is merged
 its shadow stack is the first 1 MiB of memory (a core-only
 program keeps the small layout, literals at 1024, one page);
 clone nesting is capped at 8192 levels with the native recursion
@@ -1894,7 +1940,21 @@ is bounded by the evidence:
   §105): `npx grass-lang` downloads the matched pair from
   the GitHub release and verifies SHA256 before caching.
   Phone v1.0.0 NOT VERIFIED (expect banner v1.0.0,
-  Rust 338, Go 87, harness 618/618 `rss`).
+  Rust 338, Go 87, harness 618/618 `rss`). v1.1.0 is P0.1
+  memory runtime (BUILD-REPORT §106): WASM free-list
+  allocator (split/coalesce, double-free refused), arena
+  mark/reset, memory stats, runtime temporaries freed.
+  Phone v1.1.0 NOT VERIFIED (expect banner v1.1.0,
+  Rust 339, Go 87, harness 618/618 `rss`). v1.2.0 is P0.2
+  math (BUILD-REPORT §107): pow/sqrt/log/exp/floor/ceil/
+  round/abs/min/max/sin/cos/tan/atan2 + PI/E, native libm
+  and WASM host/instruction parity. Phone v1.2.0 NOT
+  VERIFIED (expect banner v1.2.0, Rust 341, Go 87,
+  harness 618/618 `rss`). v1.3.0 is P0.3 WASM FFI
+  (BUILD-REPORT §108): pub fn exports, ABI version +
+  manifest, string/json buffers, last-error. Phone
+  v1.3.0 NOT VERIFIED (expect banner v1.3.0, Rust 342,
+  Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,

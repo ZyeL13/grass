@@ -1,0 +1,23 @@
+# Math builtins (v1.2): float math plus int/float abs/min/max.
+fn main() {
+    print(pow(2.0, 3.0))
+    print(sqrt(16.0))
+    print(log(10.0))
+    print(exp(2.0))
+    print(floor(3.8))
+    print(ceil(3.2))
+    print(round(-2.5))
+    print(round(2.5))
+    print(abs(-10))
+    print(abs(-1.5))
+    print(min(10, 20))
+    print(max(1.5, 2.5))
+    print(sin(0.0))
+    print(cos(0.0))
+    print(tan(0.0))
+    print(atan2(1.0, 1.0))
+    print(PI)
+    print(E)
+    print(sqrt(-1.0))
+    print(log(0.0))
+}

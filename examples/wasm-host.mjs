@@ -613,6 +613,17 @@ const env = {
   },
   exit_code: (n) => process.exit(Number(n)),
   fmod: (a, b) => a % b,
+  // Math (v1.2): host Math.* for transcendentals; round is
+  // half away from zero, matching native C round (JS
+  // Math.round is half up and differs at negative halves).
+  math_pow: (a, b) => Math.pow(a, b),
+  math_log: (a) => Math.log(a),
+  math_exp: (a) => Math.exp(a),
+  math_round: (a) => Math.sign(a) * Math.round(Math.abs(a)),
+  math_sin: (a) => Math.sin(a),
+  math_cos: (a) => Math.cos(a),
+  math_tan: (a) => Math.tan(a),
+  math_atan2: (a, b) => Math.atan2(a, b),
   fatal: (ptr, len) => {
     process.stderr.write(readString(ptr, len));
     process.exit(1);

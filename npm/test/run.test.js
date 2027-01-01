@@ -64,19 +64,19 @@ function pairZip() {
 }
 
 test('targets and asset names are the release contract', () => {
-  assert.equal(VERSION, '1.0.0');
+  assert.equal(VERSION, '1.3.0');
   assert.equal(targetFor('linux', 'x64'), 'linux-x64');
   assert.equal(targetFor('linux', 'arm64'), 'linux-arm64');
   assert.equal(targetFor('android', 'arm64'), 'android-arm64');
-  assert.equal(assetName('1.0.0', 'android-arm64'), 'grass-v1.0.0-android-arm64.zip');
+  assert.equal(assetName('1.3.0', 'android-arm64'), 'grass-v1.3.0-android-arm64.zip');
   assert.throws(() => targetFor('darwin', 'arm64'), /unsupported platform/);
   assert.throws(() => targetFor('android', 'x64'), /unsupported platform/);
 });
 
 test('checksum parsing is exact', () => {
   const sha = 'a'.repeat(64);
-  assert.equal(parseChecksums(`${sha}  grass-v1.0.0-linux-x64.zip\n`, 'grass-v1.0.0-linux-x64.zip'), sha);
-  assert.throws(() => parseChecksums(`${sha}  other.zip\n`, 'grass-v1.0.0-linux-x64.zip'), /no entry/);
+  assert.equal(parseChecksums(`${sha}  grass-v1.3.0-linux-x64.zip\n`, 'grass-v1.3.0-linux-x64.zip'), sha);
+  assert.throws(() => parseChecksums(`${sha}  other.zip\n`, 'grass-v1.3.0-linux-x64.zip'), /no entry/);
   assert.throws(() => parseChecksums('not a checksum\n', 'x.zip'), /malformed/);
 });
 
@@ -101,16 +101,16 @@ test('ensureInstalled verifies, caches, and then stays offline', async () => {
   const downloadBuffer = async (url) => {
     downloads += 1;
     if (url.endsWith('/SHA256SUMS')) {
-      return Buffer.from(`${sha}  grass-v1.0.0-linux-x64.zip\n`);
+      return Buffer.from(`${sha}  grass-v1.3.0-linux-x64.zip\n`);
     }
-    assert.ok(url.endsWith('/grass-v1.0.0-linux-x64.zip'));
+    assert.ok(url.endsWith('/grass-v1.3.0-linux-x64.zip'));
     return archive;
   };
 
   const first = await ensureInstalled({
     cacheDir,
     target: 'linux-x64',
-    baseUrl: 'https://example.invalid/releases/v1.0.0',
+    baseUrl: 'https://example.invalid/releases/v1.3.0',
     downloadBuffer,
   });
   assert.equal(first.cached, false);
@@ -135,10 +135,10 @@ test('ensureInstalled refuses a checksum mismatch', async () => {
     ensureInstalled({
       cacheDir,
       target: 'linux-x64',
-      baseUrl: 'https://example.invalid/releases/v1.0.0',
+      baseUrl: 'https://example.invalid/releases/v1.3.0',
       downloadBuffer: async (url) =>
         url.endsWith('/SHA256SUMS')
-          ? Buffer.from(`${'0'.repeat(64)}  grass-v1.0.0-linux-x64.zip\n`)
+          ? Buffer.from(`${'0'.repeat(64)}  grass-v1.3.0-linux-x64.zip\n`)
           : archive,
     }),
     /checksum mismatch/,

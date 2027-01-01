@@ -166,6 +166,26 @@ pub enum TokenKind {
     /// clone(x) (v3.16): deep copy of an array, map or
     /// JSON value; sharing inside the value is preserved.
     Clone,
+    /// Math builtins (v1.2, section 107): pow/sqrt/log/exp/
+    /// floor/ceil/round/abs/min/max/sin/cos/tan/atan2 plus
+    /// the constants PI and E. Keywords like the other
+    /// builtins, so they can never be shadowed.
+    Pow,
+    Sqrt,
+    Log,
+    Exp,
+    Floor,
+    Ceil,
+    Round,
+    Abs,
+    Min,
+    Max,
+    Sin,
+    Cos,
+    Tan,
+    Atan2,
+    MathPi,
+    MathE,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -661,6 +681,22 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "assert" => TokenKind::Assert,
                     "exec" => TokenKind::Exec,
                     "clone" => TokenKind::Clone,
+                    "pow" => TokenKind::Pow,
+                    "sqrt" => TokenKind::Sqrt,
+                    "log" => TokenKind::Log,
+                    "exp" => TokenKind::Exp,
+                    "floor" => TokenKind::Floor,
+                    "ceil" => TokenKind::Ceil,
+                    "round" => TokenKind::Round,
+                    "abs" => TokenKind::Abs,
+                    "min" => TokenKind::Min,
+                    "max" => TokenKind::Max,
+                    "sin" => TokenKind::Sin,
+                    "cos" => TokenKind::Cos,
+                    "tan" => TokenKind::Tan,
+                    "atan2" => TokenKind::Atan2,
+                    "PI" => TokenKind::MathPi,
+                    "E" => TokenKind::MathE,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

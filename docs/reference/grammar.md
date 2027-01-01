@@ -57,7 +57,7 @@ builtin_call := builtin_name "(" [expr ("," expr)*] ")"
 Notes on the sketch:
 
 - `pub` is contextual like `as`: `fn pub()` and a variable named
-  `pub` still work, the keyword count stays 81, and `pub fn main`
+  `pub` still work, the keyword count is 96, and `pub fn main`
   is rejected. A file with any `pub fn` exports only those; a
   file with none exports everything.
 - `comparison` takes at most one operator: there are no chained

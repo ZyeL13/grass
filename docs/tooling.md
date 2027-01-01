@@ -203,7 +203,13 @@ typechecker): wasm accepts nothing native rejects. Building a
 runtime is compiled offline, embedded as base64 text, and
 tree-shaken at build time to the entry points the program uses.
 
-The module exports `memory` and `main`, and imports only what
+The module exports `memory`, `main`, the FFI ABI accessors
+(`grass_abi_version`, `grass_abi_manifest_ptr/len`; entry-file
+`pub fn`s export under their bare names with int/float/bool/
+string/json crossing, `grass_init` and
+`grass_last_error_ptr/len` when any exist), and the memory
+controls (`grass_alloc`/`grass_free`/`grass_arena_mark`/
+`grass_arena_reset`/`grass_memory_*`), and imports only what
 the program uses, from module `env`: print/eprint, assert,
 exit, float formatting/parsing, a `fatal` import that mirrors
 native clean fatals instead of bare traps, and `host_call` for
@@ -214,8 +220,12 @@ the host contract. `examples/wasm-host.mjs` is a Node host
 implementing the whole contract for real; its stated limits are
 in that file's header.
 
-Bounds, stated: allocation is a bump allocator that never frees
-(instance lifetime bounds it); clone nesting is capped at 8192
+Bounds, stated: allocation is a boundary-tag free-list
+allocator with arena watermarks; runtime temporaries are freed
+and reused, and resetting to a watermark between frames/calls
+bounds repeated allocation by the live set plus fragmentation.
+Grass values are arena-owned, so copy out anything kept across
+a reset. Clone nesting is capped at 8192
 levels; user recursion depth is the host's stack, so overflow
 traps instead of native's clean recursion message; integer
 division/remainder by zero traps, as native, and wasm also

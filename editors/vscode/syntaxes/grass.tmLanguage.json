@@ -56,6 +56,10 @@
                     "name": "support.function.builtin.grass"
                 },
                 {
+                    "match": "\\b(pow|sqrt|log|exp|floor|ceil|round|abs|min|max|sin|cos|tan|atan2|PI|E)\\b",
+                    "name": "support.function.builtin.grass"
+                },
+                {
                     "match": "\\b(args|env|read_file|write_file|sleep_ms|concat|contains|starts_with|trim|to_int|exit_code|eprint|now_ms|to_string|split|join|list_dir|substring|replace|path_join|file_exists|mkdir|remove_file|append_file|read_stdin|format_ms|is_error|error_message|with_context|expect_ok|to_float|float_to_int|float_to_string)\\b",
                     "name": "support.function.builtin.grass"
                 }

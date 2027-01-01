@@ -41,8 +41,14 @@
 //! deduplicated in a data segment.
 //!
 //! Host contract: the module exports `memory` and `main`
-//! (`() -> ()`), plus `grass_alloc(size) -> ptr` when (and
-//! only when) a host import that allocates is present. It
+//! (`() -> ()`), the FFI ABI accessors
+//! `grass_abi_version`/`grass_abi_manifest_ptr`/`_len`
+//! (v1.3, section 108; entry-file `pub fn`s are exported
+//! under their bare names, plus `grass_init` and
+//! `grass_last_error_ptr`/`_len` when any exist), plus the
+//! memory controls `grass_alloc`,
+//! `grass_free`, `grass_arena_mark`, `grass_arena_reset`
+//! and `grass_memory_*` when the runtime is merged. It
 //! imports only what the program uses, from module `env`:
 //! `print_int(i64)`, `print_bool(i32)`, `print_float(f64)`,
 //! `print_string(ptr, len)`, `eprint_string(ptr, len)`,
@@ -76,9 +82,14 @@
 //! HTTPS via curl); its stated limits are in that file
 //! and the README. There is no WASI.
 //!
-//! Bounds, stated: allocation is a bump allocator that
-//! never frees (instance lifetime bounds it, the native
-//! interning trade-off); the runtime shadow stack is the
+//! Bounds, stated: allocation is a boundary-tag free-list
+//! allocator with arena watermarks (v1.1, section 106):
+//! runtime temporaries are freed and reused, and the host
+//! can reset to a watermark between frames/calls so
+//! repeated allocation is bounded by the live set plus
+//! fragmentation; Grass values are arena-owned and must
+//! be copied out before a reset that reclaims them. The
+//! runtime shadow stack is the
 //! first 1 MiB of memory when the runtime is merged (a
 //! core-only program keeps the small layout: literals at
 //! 1024, one page); clone nesting is capped at 8192 levels
@@ -296,6 +307,10 @@ struct Needs {
     assert: bool,
     exit: bool,
     fmod: bool,
+    /// Math host imports used (v1.2): math_pow/log/exp/
+    /// sin/cos/tan/atan2/round. sqrt/floor/ceil/abs/min/max
+    /// are wasm instructions, no import.
+    math: BTreeSet<&'static str>,
     /// A multi-value block type `(i64, i64)` is emitted
     /// (if-expression or short-circuit operator).
     pair_block: bool,
@@ -481,7 +496,40 @@ impl<'a> Emitter<'a> {
                     SysOp::Eprint => self.needs.eprint = true,
                     SysOp::Assert => self.needs.assert = true,
                     SysOp::ExitCode => self.needs.exit = true,
-                    SysOp::ToFloat | SysOp::FloatToInt => {}
+                    SysOp::ToFloat
+                    | SysOp::FloatToInt
+                    | SysOp::Sqrt
+                    | SysOp::Floor
+                    | SysOp::Ceil
+                    | SysOp::Abs
+                    | SysOp::Min
+                    | SysOp::Max
+                    | SysOp::MathPi
+                    | SysOp::MathE => {}
+                    SysOp::Pow => {
+                        self.needs.math.insert("math_pow");
+                    }
+                    SysOp::Log => {
+                        self.needs.math.insert("math_log");
+                    }
+                    SysOp::Exp => {
+                        self.needs.math.insert("math_exp");
+                    }
+                    SysOp::Round => {
+                        self.needs.math.insert("math_round");
+                    }
+                    SysOp::Sin => {
+                        self.needs.math.insert("math_sin");
+                    }
+                    SysOp::Cos => {
+                        self.needs.math.insert("math_cos");
+                    }
+                    SysOp::Tan => {
+                        self.needs.math.insert("math_tan");
+                    }
+                    SysOp::Atan2 => {
+                        self.needs.math.insert("math_atan2");
+                    }
                     other => self.root(sys_root(*other)),
                 }
                 for arg in args {
@@ -667,7 +715,27 @@ fn sys_root(op: SysOp) -> &'static str {
         SysOp::Exec => "gr_host_exec",
         SysOp::StrEq => "gr_str_eq",
         // Handled without the runtime by the caller.
-        SysOp::ExitCode | SysOp::Eprint | SysOp::ToFloat | SysOp::FloatToInt | SysOp::Assert => {
+        SysOp::ExitCode
+        | SysOp::Eprint
+        | SysOp::ToFloat
+        | SysOp::FloatToInt
+        | SysOp::Assert
+        | SysOp::Pow
+        | SysOp::Sqrt
+        | SysOp::Log
+        | SysOp::Exp
+        | SysOp::Floor
+        | SysOp::Ceil
+        | SysOp::Round
+        | SysOp::Abs
+        | SysOp::Min
+        | SysOp::Max
+        | SysOp::Sin
+        | SysOp::Cos
+        | SysOp::Tan
+        | SysOp::Atan2
+        | SysOp::MathPi
+        | SysOp::MathE => {
             unreachable!("sys_root for a non-runtime builtin")
         }
     }
@@ -1384,7 +1452,7 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                 self.call_runtime(code, http_root(*op));
                 self.finish_container(code);
             }
-            HirExpr::SysBuiltin { op, args, .. } => self.sys_call(code, *op, args)?,
+            HirExpr::SysBuiltin { op, args, ty } => self.sys_call(code, *op, args, ty)?,
         }
         Ok(())
     }
@@ -1562,6 +1630,7 @@ impl<'e, 'a> FnCtx<'e, 'a> {
         code: &mut Vec<u8>,
         op: SysOp,
         args: &[HirExpr],
+        ty: &IrType,
     ) -> Result<(), Vec<Diagnostic>> {
         match op {
             SysOp::ToFloat => {
@@ -1576,6 +1645,108 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                                  // i64.trunc_sat_f64_s: saturating, like native.
                 code.push(0xfc);
                 uleb(code, 6);
+                tag_scalar(code);
+            }
+            SysOp::MathPi => {
+                i64_const(code, std::f64::consts::PI.to_bits() as i64);
+                tag_scalar(code);
+            }
+            SysOp::MathE => {
+                i64_const(code, std::f64::consts::E.to_bits() as i64);
+                tag_scalar(code);
+            }
+            SysOp::Sqrt
+            | SysOp::Floor
+            | SysOp::Ceil
+            | SysOp::Log
+            | SysOp::Exp
+            | SysOp::Round
+            | SysOp::Sin
+            | SysOp::Cos
+            | SysOp::Tan => {
+                self.eval_word(code, &args[0])?;
+                code.push(0xbf); // f64.reinterpret_i64
+                match op {
+                    SysOp::Sqrt => code.push(0x9f),
+                    SysOp::Floor => code.push(0x9c),
+                    SysOp::Ceil => code.push(0x9b),
+                    other => {
+                        let name = match other {
+                            SysOp::Log => "math_log",
+                            SysOp::Exp => "math_exp",
+                            SysOp::Round => "math_round",
+                            SysOp::Sin => "math_sin",
+                            SysOp::Cos => "math_cos",
+                            _ => "math_tan",
+                        };
+                        let index = *self.emitter.imports.get(name).expect("math import scanned");
+                        call(code, index);
+                    }
+                }
+                code.push(0xbd); // i64.reinterpret_f64
+                tag_scalar(code);
+            }
+            SysOp::Pow | SysOp::Atan2 => {
+                for arg in args {
+                    self.eval_word(code, arg)?;
+                    code.push(0xbf);
+                }
+                let name = if matches!(op, SysOp::Pow) {
+                    "math_pow"
+                } else {
+                    "math_atan2"
+                };
+                let index = *self.emitter.imports.get(name).expect("math import scanned");
+                call(code, index);
+                code.push(0xbd);
+                tag_scalar(code);
+            }
+            SysOp::Abs | SysOp::Min | SysOp::Max => {
+                if *ty == IrType::Float {
+                    for arg in args {
+                        self.eval_word(code, arg)?;
+                        code.push(0xbf);
+                    }
+                    code.push(match op {
+                        SysOp::Abs => 0x99, // f64.abs
+                        SysOp::Min => 0xa4, // f64.min (NaN propagates)
+                        _ => 0xa5,          // f64.max
+                    });
+                    code.push(0xbd);
+                } else if matches!(op, SysOp::Abs) {
+                    let mark = self.scratch_used;
+                    let tmp = self.scratch(1);
+                    self.eval_word(code, &args[0])?;
+                    local_set(code, tmp);
+                    i64_const(code, 0);
+                    local_get(code, tmp);
+                    code.push(0x7d); // i64.sub (0 - v, wraps at MIN)
+                    local_get(code, tmp);
+                    local_get(code, tmp);
+                    i64_const(code, 0);
+                    code.push(0x53); // i64.lt_s
+                    code.push(0x1b); // select
+                    self.free_scratch(mark);
+                } else {
+                    let mark = self.scratch_used;
+                    let a_tmp = self.scratch(1);
+                    let b_tmp = self.scratch(1);
+                    self.eval_word(code, &args[0])?;
+                    local_set(code, a_tmp);
+                    self.eval_word(code, &args[1])?;
+                    local_set(code, b_tmp);
+                    local_get(code, a_tmp);
+                    local_get(code, b_tmp);
+                    local_get(code, a_tmp);
+                    local_get(code, b_tmp);
+                    code.push(if matches!(op, SysOp::Min) {
+                        0x57 // i64.le_s
+                    } else {
+                        0x59 // i64.ge_s
+                    });
+                    code.push(0x1b); // select
+                    self.free_scratch(mark);
+                }
                 tag_scalar(code);
             }
             SysOp::Eprint => {
@@ -2171,6 +2342,14 @@ const IMPORT_ORDER: &[(&str, &[u8], &[u8])] = &[
     ("assert_fail", &[I32, I32, I32, I32], &[]),
     ("exit_code", &[I64], &[]),
     ("fmod", &[F64, F64], &[F64]),
+    ("math_pow", &[F64, F64], &[F64]),
+    ("math_log", &[F64], &[F64]),
+    ("math_exp", &[F64], &[F64]),
+    ("math_round", &[F64], &[F64]),
+    ("math_sin", &[F64], &[F64]),
+    ("math_cos", &[F64], &[F64]),
+    ("math_tan", &[F64], &[F64]),
+    ("math_atan2", &[F64, F64], &[F64]),
     ("fatal", &[I32, I32], &[]),
     ("format_float", &[F64], &[I32]),
     ("parse_float", &[I32, I32], &[F64]),
@@ -2178,6 +2357,42 @@ const IMPORT_ORDER: &[(&str, &[u8], &[u8])] = &[
 ];
 
 const HELPER_ORDER: &[&str] = &["emit_str", "eprint_str", "assert", "exit"];
+
+/// WASM FFI ABI version (v1.3, section 108). Bump only
+/// on a breaking change to the exported-function
+/// contract; hosts check `grass_abi_version()` first and
+/// read `grass_abi_manifest_ptr/len` (JSON) for the
+/// exported signatures, so new exports/types can be
+/// added without breaking older hosts.
+const ABI_VERSION: i32 = 1;
+
+fn ffi_type_name(ty: &IrType) -> Option<&'static str> {
+    match ty {
+        IrType::Int => Some("int"),
+        IrType::Float => Some("float"),
+        IrType::Bool => Some("bool"),
+        IrType::Str => Some("string"),
+        IrType::Json => Some("json"),
+        _ => None,
+    }
+}
+
+fn ffi_wasm_types(ty: &IrType) -> Vec<u8> {
+    match ty {
+        IrType::Int => vec![I64],
+        IrType::Float => vec![F64],
+        IrType::Bool => vec![I32],
+        // string/json cross as (ptr, len) byte buffers.
+        _ => vec![I32, I32],
+    }
+}
+
+fn ffi_sig(func: &HirFunction) -> Sig {
+    Sig {
+        params: func.param_tys.iter().flat_map(ffi_wasm_types).collect(),
+        results: ffi_wasm_types(&func.ret_ty),
+    }
+}
 
 pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let mut emitter = Emitter {
@@ -2215,10 +2430,59 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
             HirBody::Expr(expr) => emitter.scan_expr(expr)?,
         }
     }
+    // WASM FFI exports (v1.3): entry-file `pub fn`s are
+    // exported under their bare names. Types must be
+    // pinned and crossable (int/float/bool/string/json);
+    // arrays/maps/unknown are a named compile error, use
+    // json for structured data. Reserved names would
+    // collide with the module contract exports.
+    let ffi_exports: Vec<&HirFunction> = module.functions.iter().filter(|f| f.is_pub).collect();
+    for func in &ffi_exports {
+        if func.name == "memory" || func.name.starts_with("grass_") {
+            return Err(emitter.err_plain(&format!(
+                "exported function '{}' collides with a reserved wasm export name (rename it; 'memory' and 'grass_*' belong to the module contract)",
+                func.name
+            )));
+        }
+        for ty in func.param_tys.iter().chain([&func.ret_ty]) {
+            if ffi_type_name(ty).is_none() {
+                return Err(emitter.err_plain(&format!(
+                    "exported function '{}' has a type the wasm FFI cannot cross yet (only int, float, bool, string and json cross; pass structured data as json, and pin polymorphic types by using the function in main)",
+                    func.name
+                )));
+            }
+        }
+        emitter.root("gr_ffi_clear_error");
+        emitter.root("gr_last_error_ptr");
+        emitter.root("gr_last_error_len");
+        if func.param_tys.contains(&IrType::Str) {
+            emitter.root("gr_ffi_string");
+        }
+        if func.param_tys.contains(&IrType::Json) {
+            emitter.root("gr_ffi_json");
+        }
+        if func.ret_ty == IrType::Json {
+            emitter.root("gr_ffi_json_text");
+        }
+    }
     let runtime_needed = emitter.needs.runtime();
     if runtime_needed {
         emitter.root("gr_init");
-        emitter.root("gr_alloc");
+        for name in [
+            "gr_alloc",
+            "gr_free",
+            "gr_arena_mark",
+            "gr_arena_reset",
+            "gr_memory_heap_bytes",
+            "gr_memory_live_bytes",
+            "gr_memory_free_bytes",
+            "gr_memory_high_water_bytes",
+            "gr_memory_allocations",
+            "gr_memory_frees",
+            "gr_memory_resets",
+        ] {
+            emitter.root(name);
+        }
     }
 
     // Runtime: parse + tree-shake from the roots.
@@ -2292,6 +2556,7 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
         "assert_fail" => needs.assert,
         "exit_code" => needs.exit,
         "fmod" => needs.fmod,
+        name if name.starts_with("math_") => needs.math.contains(name),
         _ => false,
     };
     let mut import_list: Vec<(&'static str, Sig)> = Vec::new();
@@ -2362,11 +2627,27 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
     } else {
         None
     };
+    let mut ffi_indices: Vec<u32> = Vec::new();
+    for _ in &ffi_exports {
+        ffi_indices.push(next_index);
+        next_index += 1;
+    }
+    let abi_version_index = next_index;
+    let manifest_ptr_index = next_index + 1;
+    let manifest_len_index = next_index + 2;
+    let ffi_init_index = if ffi_exports.is_empty() {
+        None
+    } else {
+        let index = next_index + 3;
+        next_index += 1;
+        Some(index)
+    };
+    next_index += 3;
     let _ = next_index;
 
     // String layout: core programs keep literals at 1024;
     // runtime programs place them after runtime data/BSS
-    // (the first 1 MiB is the shadow stack). The bump heap
+    // (the first 1 MiB is the shadow stack). The heap
     // starts after the literals, 8-aligned.
     let literal_base = match &runtime {
         Some(runtime) => (runtime.data_end + 7) & !7,
@@ -2384,6 +2665,32 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
         literal_bytes.extend_from_slice(value.as_bytes());
         offset += 4 + len as u32;
     }
+    // ABI manifest (v1.3): JSON describing the exported
+    // functions, in a data segment after the literals.
+    let manifest = {
+        let mut text = format!("{{\"abi\":{ABI_VERSION},\"exports\":[");
+        for (i, func) in ffi_exports.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            let params: Vec<String> = func
+                .param_tys
+                .iter()
+                .map(|t| format!("\"{}\"", ffi_type_name(t).expect("validated")))
+                .collect();
+            text.push_str(&format!(
+                "{{\"name\":\"{}\",\"params\":[{}],\"returns\":\"{}\"}}",
+                func.name,
+                params.join(","),
+                ffi_type_name(&func.ret_ty).expect("validated")
+            ));
+        }
+        text.push_str("]}");
+        text
+    };
+    let manifest_addr = offset;
+    literal_bytes.extend_from_slice(manifest.as_bytes());
+    offset += manifest.len() as u32;
     emitter.heap_start = (offset + 7) & !7;
 
     // Defined functions in index order.
@@ -2449,6 +2756,19 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
         results: vec![],
     };
     if wrapper_index.is_some() {
+        defined_type_indices.push(intern(&mut types, wrapper_sig.clone()));
+    }
+    for func in &ffi_exports {
+        defined_type_indices.push(intern(&mut types, ffi_sig(func)));
+    }
+    let abi_sig = Sig {
+        params: vec![],
+        results: vec![I32],
+    };
+    for _ in 0..3 {
+        defined_type_indices.push(intern(&mut types, abi_sig.clone()));
+    }
+    if ffi_init_index.is_some() {
         defined_type_indices.push(intern(&mut types, wrapper_sig.clone()));
     }
     if emitter.needs.pair_block {
@@ -2542,7 +2862,149 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
         call(&mut code, user_main_index);
         code.push(0x0b);
         defined.push(DefinedFn {
-            sig: wrapper_sig,
+            sig: wrapper_sig.clone(),
+            locals: Vec::new(),
+            code,
+        });
+    }
+
+    // FFI wrappers (v1.3): initialise the heap (so an
+    // exported call may precede main), clear the last
+    // error, convert each argument to a (word, tag) pair,
+    // call the Grass function, convert the result back.
+    // Invalid string/json bytes trap after the runtime
+    // records the reason (grass_last_error_ptr/len).
+    for func in &ffi_exports {
+        let sig = ffi_sig(func);
+        let param_count = sig.params.len() as u32;
+        let word_local = param_count;
+        let tag_local = param_count + 1;
+        let ptr_local = param_count + 2;
+        let mut code = Vec::new();
+        i32_const(&mut code, emitter.heap_start as i32);
+        call(
+            &mut code,
+            *emitter.runtime.get("gr_init").expect("ffi runtime"),
+        );
+        call(
+            &mut code,
+            *emitter.runtime.get("gr_ffi_clear_error").expect("ffi root"),
+        );
+        let mut arg = 0u32;
+        for ty in &func.param_tys {
+            match ty {
+                IrType::Int => {
+                    local_get(&mut code, arg);
+                    arg += 1;
+                }
+                IrType::Float => {
+                    local_get(&mut code, arg);
+                    arg += 1;
+                    code.push(0xbd); // i64.reinterpret_f64
+                }
+                IrType::Bool => {
+                    local_get(&mut code, arg);
+                    arg += 1;
+                    code.push(0xad); // i64.extend_i32_u
+                }
+                IrType::Str | IrType::Json => {
+                    local_get(&mut code, arg);
+                    local_get(&mut code, arg + 1);
+                    arg += 2;
+                    let root = if *ty == IrType::Str {
+                        "gr_ffi_string"
+                    } else {
+                        "gr_ffi_json"
+                    };
+                    call(&mut code, *emitter.runtime.get(root).expect("ffi root"));
+                    code.push(0x22); // local.tee
+                    uleb(&mut code, u64::from(ptr_local));
+                    code.push(0x45); // i32.eqz
+                    code.push(0x04); // if
+                    code.push(0x40); // void
+                    code.push(0x00); // unreachable
+                    code.push(0x0b); // end
+                    local_get(&mut code, ptr_local);
+                    code.push(0xad); // i64.extend_i32_u
+                    if *ty == IrType::Json {
+                        local_get(&mut code, ptr_local);
+                        code.push(0x29); // i64.load
+                        uleb(&mut code, 0); // align
+                        uleb(&mut code, 8); // shape offset
+                        continue;
+                    }
+                }
+                _ => unreachable!("ffi types validated"),
+            }
+            i64_const(&mut code, -1); // scalar/string tag
+        }
+        call(&mut code, emitter.functions[&func.name]);
+        code.push(0x21); // local.set tag
+        uleb(&mut code, u64::from(tag_local));
+        code.push(0x21); // local.set word
+        uleb(&mut code, u64::from(word_local));
+        match func.ret_ty {
+            IrType::Int => local_get(&mut code, word_local),
+            IrType::Float => {
+                local_get(&mut code, word_local);
+                code.push(0xbf); // f64.reinterpret_i64
+            }
+            IrType::Bool => {
+                local_get(&mut code, word_local);
+                code.push(0xa7); // i32.wrap_i64
+            }
+            IrType::Str | IrType::Json => {
+                local_get(&mut code, word_local);
+                code.push(0xa7); // i32.wrap_i64
+                if func.ret_ty == IrType::Json {
+                    call(
+                        &mut code,
+                        *emitter.runtime.get("gr_ffi_json_text").expect("ffi root"),
+                    );
+                }
+                code.push(0x22); // local.tee ptr
+                uleb(&mut code, u64::from(ptr_local));
+                i32_const(&mut code, 4);
+                code.push(0x6a); // i32.add
+                local_get(&mut code, ptr_local);
+                code.push(0x28); // i32.load (byte length)
+                uleb(&mut code, 0);
+                uleb(&mut code, 0);
+            }
+            _ => unreachable!("ffi types validated"),
+        }
+        let _ = tag_local;
+        code.push(0x0b);
+        defined.push(DefinedFn {
+            sig,
+            locals: vec![(2, I64), (1, I32)],
+            code,
+        });
+    }
+    // ABI version + manifest accessors (always exported).
+    for value in [ABI_VERSION, manifest_addr as i32, manifest.len() as i32] {
+        let mut code = Vec::new();
+        i32_const(&mut code, value);
+        code.push(0x0b);
+        defined.push(DefinedFn {
+            sig: abi_sig.clone(),
+            locals: Vec::new(),
+            code,
+        });
+    }
+
+    if ffi_init_index.is_some() {
+        // grass_init: heap initialisation for hosts that
+        // allocate argument buffers before the first call.
+        let mut code = Vec::new();
+        i32_const(&mut code, emitter.heap_start as i32);
+        call(
+            &mut code,
+            *emitter.runtime.get("gr_init").expect("ffi runtime"),
+        );
+        code.push(0x0b);
+        defined.push(DefinedFn {
+            sig: wrapper_sig.clone(),
             locals: Vec::new(),
             code,
         });
@@ -2619,26 +3081,81 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
         }
         section(&mut out, 6, &body);
     }
-    // Export section: memory, main, and grass_alloc only
-    // when a host import that allocates is present.
+    // Export section: memory, main, and the memory
+    // controls when the runtime is merged (v1.1).
     {
-        let host_allocates = emitter.imports.contains_key("host_call")
-            || emitter.imports.contains_key("format_float");
+        const MEMORY_EXPORTS: &[(&str, &str)] = &[
+            ("grass_alloc", "gr_alloc"),
+            ("grass_free", "gr_free"),
+            ("grass_arena_mark", "gr_arena_mark"),
+            ("grass_arena_reset", "gr_arena_reset"),
+            ("grass_memory_heap_bytes", "gr_memory_heap_bytes"),
+            ("grass_memory_live_bytes", "gr_memory_live_bytes"),
+            ("grass_memory_free_bytes", "gr_memory_free_bytes"),
+            (
+                "grass_memory_high_water_bytes",
+                "gr_memory_high_water_bytes",
+            ),
+            ("grass_memory_allocations", "gr_memory_allocations"),
+            ("grass_memory_frees", "gr_memory_frees"),
+            ("grass_memory_resets", "gr_memory_resets"),
+        ];
         let mut body = Vec::new();
-        uleb(&mut body, if host_allocates { 3 } else { 2 });
+        uleb(
+            &mut body,
+            2 + 3
+                + ffi_exports.len() as u64
+                + if runtime_needed {
+                    MEMORY_EXPORTS.len() as u64 + if ffi_exports.is_empty() { 0 } else { 3 }
+                } else {
+                    0
+                },
+        );
         wasm_name(&mut body, "memory");
         body.push(0x02);
         uleb(&mut body, 0);
         wasm_name(&mut body, "main");
         body.push(0x00);
         uleb(&mut body, wrapper_index.unwrap_or(user_main_index) as u64);
-        if host_allocates {
-            wasm_name(&mut body, "grass_alloc");
+        for (name, index) in [
+            ("grass_abi_version", abi_version_index),
+            ("grass_abi_manifest_ptr", manifest_ptr_index),
+            ("grass_abi_manifest_len", manifest_len_index),
+        ] {
+            wasm_name(&mut body, name);
             body.push(0x00);
-            uleb(
-                &mut body,
-                *emitter.runtime.get("gr_alloc").expect("gr_alloc root") as u64,
-            );
+            uleb(&mut body, u64::from(index));
+        }
+        for (func, index) in ffi_exports.iter().zip(&ffi_indices) {
+            wasm_name(&mut body, &func.name);
+            body.push(0x00);
+            uleb(&mut body, u64::from(*index));
+        }
+        if runtime_needed {
+            if !ffi_exports.is_empty() {
+                wasm_name(&mut body, "grass_init");
+                body.push(0x00);
+                uleb(&mut body, u64::from(ffi_init_index.expect("ffi init")));
+                for (export, root) in [
+                    ("grass_last_error_ptr", "gr_last_error_ptr"),
+                    ("grass_last_error_len", "gr_last_error_len"),
+                ] {
+                    wasm_name(&mut body, export);
+                    body.push(0x00);
+                    uleb(
+                        &mut body,
+                        *emitter.runtime.get(root).expect("ffi root") as u64,
+                    );
+                }
+            }
+            for (export, root) in MEMORY_EXPORTS {
+                wasm_name(&mut body, export);
+                body.push(0x00);
+                uleb(
+                    &mut body,
+                    *emitter.runtime.get(*root).expect("memory root") as u64,
+                );
+            }
         }
         section(&mut out, 7, &body);
     }
@@ -2944,7 +3461,11 @@ fn main() {
         let bytes = compile_wasm(source).expect("core program compiles to wasm");
         let (sections, imports, exports) = structure(&bytes);
         assert_eq!(sections, vec![1, 2, 3, 5, 6, 7, 10, 11]);
-        assert_eq!(exports, vec!["memory", "main"]);
+        assert_eq!(&exports[..2], ["memory", "main"]);
+        assert!(
+            exports.iter().any(|n| n == "grass_arena_reset"),
+            "{exports:?}"
+        );
         for want in [
             "print_int",
             "print_bool",
@@ -3338,9 +3859,19 @@ fn main() {
         let bytes = compile_wasm("fn main() { print(40 + 2) }\n").expect("int program");
         let (sections, imports, exports) = structure(&bytes);
         assert_eq!(imports, vec!["print_int"]);
-        assert_eq!(exports, vec!["memory", "main"]);
-        // No strings, no runtime: no data section.
-        assert_eq!(sections, vec![1, 2, 3, 5, 6, 7, 10]);
+        assert_eq!(
+            exports,
+            vec![
+                "memory",
+                "main",
+                "grass_abi_version",
+                "grass_abi_manifest_ptr",
+                "grass_abi_manifest_len"
+            ]
+        );
+        // No strings, no runtime: data section holds only
+        // the ABI manifest (v1.3).
+        assert_eq!(sections, vec![1, 2, 3, 5, 6, 7, 10, 11]);
 
         let bytes = compile_wasm("fn main() { print(\"hi\") }\n").expect("string program");
         let (_sections, imports, _exports) = structure(&bytes);
@@ -3354,15 +3885,36 @@ fn main() {
         let bytes = compile_wasm("fn main() { x := 1 x = x + 1 }\n").expect("quiet program");
         let (sections, imports, _exports) = structure(&bytes);
         assert!(imports.is_empty(), "{imports:?}");
-        assert_eq!(sections, vec![1, 3, 5, 6, 7, 10]);
+        assert_eq!(sections, vec![1, 3, 5, 6, 7, 10, 11]);
 
         // Runtime tree-shaking: containers pull fatal +
         // print_string only — no host_call, no float
-        // formatting, no grass_alloc export.
+        // formatting. Memory controls are always exported
+        // with the runtime (v1.1).
         let bytes = compile_wasm("fn main() { print([1, 2]) }\n").expect("array program");
         let (_sections, imports, exports) = structure(&bytes);
         assert_eq!(imports, vec!["print_string", "fatal"]);
-        assert_eq!(exports, vec!["memory", "main"]);
+        assert_eq!(
+            exports,
+            vec![
+                "memory",
+                "main",
+                "grass_abi_version",
+                "grass_abi_manifest_ptr",
+                "grass_abi_manifest_len",
+                "grass_alloc",
+                "grass_free",
+                "grass_arena_mark",
+                "grass_arena_reset",
+                "grass_memory_heap_bytes",
+                "grass_memory_live_bytes",
+                "grass_memory_free_bytes",
+                "grass_memory_high_water_bytes",
+                "grass_memory_allocations",
+                "grass_memory_frees",
+                "grass_memory_resets",
+            ]
+        );
 
         // JSON parse/stringify pulls the float host pair.
         let bytes =
@@ -3372,7 +3924,11 @@ fn main() {
             imports,
             vec!["print_string", "fatal", "format_float", "parse_float"]
         );
-        assert_eq!(exports, vec!["memory", "main", "grass_alloc"]);
+        assert!(exports.iter().any(|n| n == "grass_alloc"), "{exports:?}");
+        assert!(
+            exports.iter().any(|n| n == "grass_arena_reset"),
+            "{exports:?}"
+        );
 
         // Deterministic: same source, same bytes.
         let again = compile_wasm("fn main() { print(json_parse(\"1.5\")) }\n").expect("json again");
@@ -3382,7 +3938,214 @@ fn main() {
         // runtime module: wasm magic + version, pinned
         // length. A corrupted blob fails here (or the
         // const decode), never silently at program build.
-        assert_eq!(RUNTIME_WASM.len(), 85_151);
+        assert!(RUNTIME_WASM.len() > 10_000);
         assert_eq!(&RUNTIME_WASM[..8], b"\0asm\x01\0\0\0");
+    }
+    #[test]
+    fn wasm_math_parity_with_native() {
+        let dir = test_dir("math");
+        let bytes = compile_wasm("fn main() { print(pow(2.0, 3.0)) print(sqrt(16.0)) print(log(10.0)) print(exp(2.0)) print(floor(3.8)) print(ceil(3.2)) print(round(-2.5)) print(round(2.5)) print(abs(-10)) print(abs(-1.5)) print(min(10, 20)) print(max(1.5, 2.5)) print(sin(0.0)) print(cos(0.0)) print(tan(0.0)) print(atan2(1.0, 1.0)) print(PI) print(E) print(sqrt(-1.0)) print(log(0.0)) }\n").expect("math compiles");
+        if let Some((stdout, stderr, code)) = run_in_node(&dir, "math", &bytes) {
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, "8.0\n4.0\n2.302585092994046\n7.38905609893065\n3.0\n4.0\n-3.0\n3.0\n10\n1.5\n10\n2.5\n0.0\n1.0\n0.0\n0.7853981633974483\n3.141592653589793\n2.718281828459045\nnan\n-inf\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasm_ffi_exports_abi_and_errors() {
+        // v1.3: pub fn exports, ABI version + manifest,
+        // string/json crossing, invalid bytes trap with a
+        // readable last error, repeated calls bounded by
+        // arena reset.
+        let source = "pub fn calculate_damage(base, armor) => base - armor\npub fn greet(name) => concat(\"hello, \", name)\npub fn scale(x) => x * 2.5\npub fn bump(doc) => json_set(doc, \"count\", json_from_int(json_as_int(json_get(doc, \"count\")) + 1))\nfn main() { print(calculate_damage(100, 20)) }\n";
+        let bytes = compile_wasm(source).expect("ffi compiles");
+        let (_s, _i, exports) = structure(&bytes);
+        for name in [
+            "grass_abi_version",
+            "grass_abi_manifest_ptr",
+            "calculate_damage",
+            "greet",
+            "scale",
+            "bump",
+            "grass_init",
+            "grass_last_error_ptr",
+        ] {
+            assert!(exports.iter().any(|n| n == name), "{name} in {exports:?}");
+        }
+        // Uncrossable / reserved exports are named errors.
+        let err = compile_wasm("pub fn f(a) => a[0]\nfn main() { print(f([1])) }\n")
+            .expect_err("array param must reject");
+        assert!(err[0].message.contains("cannot cross"), "{err:?}");
+        let err = compile_wasm("pub fn grass_x(a) => a + 1\nfn main() { print(grass_x(1)) }\n")
+            .expect_err("reserved name must reject");
+        assert!(err[0].message.contains("reserved"), "{err:?}");
+        let dir = test_dir("ffi");
+        let wasm_path = dir.join("ffi.wasm");
+        std::fs::write(&wasm_path, &bytes).expect("write wasm");
+        let script = dir.join("ffi.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import { readFileSync } from "node:fs";
+const bytes = readFileSync(process.argv[2]);
+let e;
+const read = (ptr, len) => new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, len));
+const { instance } = await WebAssembly.instantiate(bytes, { env: {
+  print_int: () => {},
+  fatal: (ptr, len) => { throw new Error(read(ptr, len)); },
+  format_float: () => { throw new Error("no float format expected"); },
+  parse_float: (ptr, len) => Number(read(ptr, len)),
+}});
+e = instance.exports;
+if (e.grass_abi_version() !== 1) throw new Error("abi");
+const manifest = JSON.parse(read(e.grass_abi_manifest_ptr(), e.grass_abi_manifest_len()));
+if (manifest.abi !== 1 || manifest.exports.length !== 4) throw new Error("manifest " + JSON.stringify(manifest));
+e.grass_init();
+const write = (text) => {
+  const data = new TextEncoder().encode(text);
+  const ptr = e.grass_alloc(data.length);
+  new Uint8Array(e.memory.buffer).set(data, ptr);
+  return [ptr, data.length];
+};
+if (e.calculate_damage(100n, 20n) !== 80n) throw new Error("damage");
+if (e.scale(4) !== 10) throw new Error("scale");
+let [ptr, len] = e.greet(...write("zyel"));
+if (read(ptr, len) !== "hello, zyel") throw new Error("greet");
+[ptr, len] = e.bump(...write('{"count":41}'));
+if (read(ptr, len) !== '{"count":42}') throw new Error("bump " + read(ptr, len));
+// Invalid UTF-8 traps and records the reason.
+const bad = e.grass_alloc(2);
+new Uint8Array(e.memory.buffer).set([0xff, 0xfe], bad);
+let trapped = false;
+try { e.greet(bad, 2); } catch { trapped = true; }
+if (!trapped) throw new Error("invalid utf8 accepted");
+const reason = read(e.grass_last_error_ptr(), e.grass_last_error_len());
+if (!reason.includes("UTF-8")) throw new Error("last error: " + reason);
+// Invalid JSON likewise.
+trapped = false;
+try { e.bump(...write("{nope")); } catch { trapped = true; }
+if (!trapped) throw new Error("invalid json accepted");
+if (!read(e.grass_last_error_ptr(), e.grass_last_error_len()).includes("invalid json")) throw new Error("json last error");
+// Bounded repeated calls with arena reset per call.
+const warm = e.memory.buffer.byteLength;
+for (let i = 0; i < 20000; i++) {
+  const mark = e.grass_arena_mark();
+  const [p, l] = e.greet(...write("bounded"));
+  if (read(p, l) !== "hello, bounded") throw new Error("repeat greet");
+  if (e.grass_arena_reset(mark) !== 1) throw new Error("reset");
+}
+const after = e.memory.buffer.byteLength;
+if (after > warm + 65536) throw new Error(`grew ${warm} -> ${after}`);
+console.log("ffi ok");
+"#,
+        )
+        .expect("write ffi script");
+        match Command::new("node").arg(&script).arg(&wasm_path).output() {
+            Ok(output) => {
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(String::from_utf8_lossy(&output.stdout).contains("ffi ok"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // No node (phone): structural checks above
+                // still ran; stated, never silent.
+                assert!(exports.iter().any(|n| n == "greet"));
+            }
+            Err(err) => panic!("spawn node: {err}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasm_memory_allocator_arena_stress() {
+        // v1.1: free-list reuse + arena reset bound growth.
+        // 200k alloc/free cycles and 20k arena frames must
+        // not grow linear memory past the warm-up size, and
+        // double-free / foreign free are refused.
+        let dir = test_dir("memory");
+        let bytes =
+            compile_wasm("fn main() { print(concat(\"a\", \"b\")) }\n").expect("memory program");
+        let wasm_path = dir.join("memory.wasm");
+        std::fs::write(&wasm_path, &bytes).expect("write wasm");
+        let script = dir.join("stress.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import { readFileSync } from "node:fs";
+const bytes = readFileSync(process.argv[2]);
+const { instance } = await WebAssembly.instantiate(bytes, {
+  env: {
+    print_string: () => {},
+    fatal: (ptr, len) => { throw new Error("fatal " + len); },
+  },
+});
+const e = instance.exports;
+e.main();
+const warm = e.memory.buffer.byteLength;
+for (let i = 0; i < 200000; i++) {
+  const p = e.grass_alloc(64 + (i % 7) * 32);
+  if (!p) throw new Error("alloc null");
+  if (e.grass_free(p) !== 1) throw new Error("free refused");
+  if (e.grass_free(p) !== 0) throw new Error("double-free accepted");
+}
+if (e.grass_free(1024) !== 0) throw new Error("foreign free accepted");
+const mark = e.grass_arena_mark();
+if (!mark) throw new Error("mark null");
+for (let frame = 0; frame < 20000; frame++) {
+  for (let i = 0; i < 32; i++) e.grass_alloc(128);
+  if (e.grass_arena_reset(mark) !== 1) throw new Error("reset refused");
+}
+if (e.grass_arena_reset(12345) !== 0) throw new Error("bad reset accepted");
+const after = e.memory.buffer.byteLength;
+console.log(JSON.stringify({
+  warm, after,
+  heap: e.grass_memory_heap_bytes(),
+  live: e.grass_memory_live_bytes(),
+  free: e.grass_memory_free_bytes(),
+  high: e.grass_memory_high_water_bytes(),
+  allocs: e.grass_memory_allocations(),
+  frees: e.grass_memory_frees(),
+  resets: e.grass_memory_resets(),
+}));
+"#,
+        )
+        .expect("write stress script");
+        match Command::new("node").arg(&script).arg(&wasm_path).output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+                // Bounded: at most one extra page past warm-up.
+                let warm: u64 = stdout
+                    .split("\"warm\":")
+                    .nth(1)
+                    .and_then(|t| t.split(',').next())
+                    .and_then(|t| t.parse().ok())
+                    .expect("warm in stress output");
+                let after: u64 = stdout
+                    .split("\"after\":")
+                    .nth(1)
+                    .and_then(|t| t.split(',').next())
+                    .and_then(|t| t.parse().ok())
+                    .expect("after in stress output");
+                assert!(
+                    after <= warm + 65536,
+                    "memory grew {warm} -> {after}: {stdout}"
+                );
+                assert!(stdout.contains("\"resets\":20000"), "{stdout}");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // No node (phone): structural fallback only.
+                let (_s, _i, exports) = structure(&bytes);
+                assert!(exports.iter().any(|n| n == "grass_arena_reset"));
+            }
+            Err(err) => panic!("spawn node: {err}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -562,8 +562,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 1.0.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 1.0.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 1.3.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 1.3.0", code, stdout)
 	}
 	npmRaw, err := os.ReadFile(filepath.Join("..", "..", "npm", "package.json"))
 	if err != nil {
@@ -661,7 +661,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v1.0.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v1.3.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -674,8 +674,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 1.0.0" ||
-			lines[1] != "grassc 1.0.0" ||
+		if len(lines) != 4 || lines[0] != "grass 1.3.0" ||
+			lines[1] != "grassc 1.3.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)
@@ -1197,7 +1197,7 @@ func TestEditorHighlightingCoversLexerKeywords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read lexer: %v", err)
 	}
-	re := regexp.MustCompile(`"([a-z_]+)" => TokenKind::`)
+	re := regexp.MustCompile(`"([a-zA-Z0-9_]+)" => TokenKind::`)
 	matches := re.FindAllStringSubmatch(string(lexer), -1)
 	if len(matches) < 70 {
 		t.Fatalf("only %d lexer keywords found; regex stale?", len(matches))
@@ -1229,7 +1229,7 @@ func TestEditorHighlightingCoversLexerKeywords(t *testing.T) {
 		t.Fatalf("read nano syntax: %v", err)
 	}
 	nanoWords := map[string]bool{}
-	group := regexp.MustCompile(`\\b\(([a-z_|]+)\)\\b`)
+	group := regexp.MustCompile(`\\b\(([a-zA-Z0-9_|]+)\)\\b`)
 	for _, m := range group.FindAllStringSubmatch(string(nanoData), -1) {
 		for _, w := range strings.Split(m[1], "|") {
 			nanoWords[w] = true

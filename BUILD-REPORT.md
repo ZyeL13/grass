@@ -6921,3 +6921,118 @@ test now also pins the npm package name/version/bin and the
 wrapper/workflow/packager target contract. Phone v1.0.0 NOT
 VERIFIED: expect banner v1.0.0, Rust 338, Go 87, harness
 618/618 rss.
+
+## 106. v1.1.0 — P0.1 memory runtime: WASM free-list allocator + arena
+
+The RealmCraft spike measured the WASM bump allocator growing
+without bound in a long-running instance (about 42 MiB per
+game-hour). v1.1.0 replaces it with a boundary-tag free-list
+allocator in `wasm_runtime.c`: 16-byte header + 8-byte footer,
+minimum block 32 bytes, 16-byte alignment, first-fit with
+splitting, coalescing on free, and double-free / foreign-pointer
+detection that refuses the free instead of corrupting the heap.
+Runtime temporaries that used to leak by construction are now
+freed and reused: builder buffers (growth and conversion to a
+string), hash indexes (growth and map-delete rebuild), map entry
+buffers on growth, clone memo tables, and JSON parse child lists.
+
+The host contract gains memory controls, exported whenever the
+runtime is merged: `grass_alloc`, `grass_free` (1 = freed,
+0 = refused), `grass_arena_mark` / `grass_arena_reset(mark)`
+(watermark reset between frames or calls; repeated resets to the
+same mark are allowed, unknown marks refused, coalescing never
+crosses a watermark so truncation is always exact), and
+`grass_memory_heap_bytes` / `live_bytes` / `free_bytes` /
+`high_water_bytes` / `allocations` / `frees` / `resets` for
+profiling. Ownership contract, stated: Grass values are
+arena-owned and stay valid until an arena reset that reclaims
+them; a host copies out anything it keeps across a reset.
+Native reference counting is unchanged.
+
+Stress gate `wasm_memory_allocator_arena_stress`: 200,000
+alloc/free cycles with double-free refused every cycle, foreign
+free refused, then 20,000 arena frames of 32 allocations each
+reset to one watermark; linear memory after warm-up grows by at
+most one page and the reset counter is exact. Counts: 426 tests
+(339 Rust + 87 Go), harness 618/618 VA + forced RSS. Phone
+v1.1.0 NOT VERIFIED: expect banner v1.1.0, Rust 339, Go 87,
+harness 618/618 rss.
+
+## 107. v1.2.0 — P0.2 math standard library
+
+New keyword builtins (lexer keywords 81 -> 97, editors and the
+LSP table gated along): `pow`, `sqrt`, `log` (natural), `exp`,
+`floor`, `ceil`, `round` (half away from zero), `abs`, `min`,
+`max`, `sin`, `cos`, `tan`, `atan2`, and the float constants
+`PI` and `E` (no parentheses). Float functions take floats only
+(no silent int mixing, the usual conversion hint applies);
+`abs`/`min`/`max` are same-type numeric, int or float, and
+mixing is a compile error. `abs` of i64::MIN wraps like Grass
+integer overflow.
+
+Native lowers float math to `float_runtime.c` wrappers over
+libm (linked `-lm` only when used; int abs/min/max and PI/E are
+inline and drag in nothing). WASM uses f64 instructions for
+sqrt/floor/ceil/abs/min/max and host imports `math_pow`,
+`math_log`, `math_exp`, `math_round`, `math_sin`, `math_cos`,
+`math_tan`, `math_atan2` (Node host: `Math.*`, with round
+corrected to half-away-from-zero). Precision contract:
+sqrt/floor/ceil/round/abs/min/max exact on both targets;
+transcendentals within a few ulp, not guaranteed bit-identical
+across targets. NaN/Infinity follow IEEE/libm (`sqrt(-1.0)` is
+nan, `log(0.0)` is -inf, exp overflow is inf); float min/max
+propagate NaN on both targets.
+
+Parity gate: the same program (`examples/math.grass` surface)
+asserts byte-identical output native and in Node WASM, edges
+included. Counts: 428 tests (341 Rust + 87 Go), harness 618/618
+VA + forced RSS. Phone v1.2.0 NOT VERIFIED: expect banner
+v1.2.0, Rust 341, Go 87, harness 618/618 rss.
+
+## 108. v1.3.0 — P0.3 WASM FFI: exported functions, ABI versioning
+
+Entry-file `pub fn`s are exported from the wasm module under
+their bare names (imported functions stay loader-mangled and
+are not re-exported), so Grass is callable as a library from
+JavaScript, not only through `main()`. Every module exports
+`grass_abi_version() -> i32` (1; bumped only on a breaking
+contract change) and `grass_abi_manifest_ptr/len`: a JSON
+manifest `{"abi":1,"exports":[{"name":...,"params":[...],
+"returns":...}]}` in a data segment, so hosts discover
+signatures and new exports/types can be added without
+breaking older hosts. With any export present the module also
+exports `grass_init()` (heap initialisation before the first
+call, so hosts can grass_alloc argument buffers; exported
+calls initialise too, so a call may precede main) and
+`grass_last_error_ptr/len`.
+
+Crossing types: int (i64), float (f64), bool (i32), string
+and json as (ptr, len) byte buffers (UTF-8 / JSON text).
+Arrays, maps and unpinned polymorphic types are a named
+compile error (pass structured data as json; pin types by
+using the function in main); reserved names (`memory`,
+`grass_*`) are refused. Ownership: inbound buffers are copied
+into arena-owned Grass values, so the host may reuse its
+buffer after the call; outbound (ptr, len) points into the
+arena and stays valid until an arena reset reclaims it —
+copy out anything kept longer. Mark/reset around each call
+bounds repeated-call memory (the §106 contract).
+
+Errors: invalid UTF-8/NUL/over-16-MiB string bytes and
+invalid/over-cap JSON never reach Grass code — the runtime
+records the reason, the wrapper traps, and the host reads
+grass_last_error_ptr/len after catching. Grass fatals inside
+an exported call keep the env.fatal contract (host must not
+return). Runtime helpers gr_ffi_string/gr_ffi_json/
+gr_ffi_json_text/gr_last_error_* added to wasm_runtime.c;
+blob regenerated.
+
+Gate: wasm_ffi_exports_abi_and_errors — manifest shape,
+int/float/string/json round-trips, invalid UTF-8 and JSON
+trap with readable last error, 20k repeated calls bounded
+within one page past warm-up, array/reserved diagnostics.
+Example: examples/wasm-ffi.grass + wasm-ffi-host.mjs
+(calculate_damage/greet/scale/is_adult/bump, 10k calls).
+Counts: 429 tests (342 Rust + 87 Go), harness 618/618 VA +
+forced RSS. Phone v1.3.0 NOT VERIFIED: expect banner v1.3.0,
+Rust 342, Go 87, harness 618/618 rss.

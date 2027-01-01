@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.3.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v1.0.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v1.3.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -12467,6 +12467,25 @@ fn main() {
             (stdout.as_str(), code),
             ("true\n0.30000000000000004\n2.0\nx=inf\n", 0)
         );
+    }
+
+    #[test]
+    fn v12_math_builtins_native() {
+        // v1.2 math: exact values incl. NaN/-inf edges and
+        // round half away from zero. The wasm twin asserts
+        // the identical output (cross-target parity).
+        let (stdout, code) = compile_and_run("v12-math", "fn main() { print(pow(2.0, 3.0)) print(sqrt(16.0)) print(log(10.0)) print(exp(2.0)) print(floor(3.8)) print(ceil(3.2)) print(round(-2.5)) print(round(2.5)) print(abs(-10)) print(abs(-1.5)) print(min(10, 20)) print(max(1.5, 2.5)) print(sin(0.0)) print(cos(0.0)) print(tan(0.0)) print(atan2(1.0, 1.0)) print(PI) print(E) print(sqrt(-1.0)) print(log(0.0)) }\n");
+        assert_eq!((stdout.as_str(), code), ("8.0\n4.0\n2.302585092994046\n7.38905609893065\n3.0\n4.0\n-3.0\n3.0\n10\n1.5\n10\n2.5\n0.0\n1.0\n0.0\n0.7853981633974483\n3.141592653589793\n2.718281828459045\nnan\n-inf\n", 0));
+        // Mixing int/float in min is a compile error.
+        let dir = test_dir("v12-math-mix");
+        let input = write_source(&dir, "bad.grass", "fn main() { print(min(1, 2.0)) }\n");
+        let diags = compile_file(&input, &dir.join("out"), false).expect_err("mix must fail");
+        assert!(
+            diags[0].message.contains("min(...)"),
+            "{:?}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

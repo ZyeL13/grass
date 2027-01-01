@@ -281,11 +281,11 @@ func TestLSPSessionDiagnosticsHoverCompletion(t *testing.T) {
 	if !sort.IsSorted(sort.StringSlice(labels)) {
 		t.Fatalf("completion not sorted: %v", labels)
 	}
-	// 81 keywords + declared helper/main/y/double? No:
+	// 97 keywords + declared helper/main/y/double? No:
 	// double lives in the import, not this document, so
 	// symbols are helper, main, y.
-	if len(labels) != 81+3 || all["isIncomplete"] != false {
-		t.Fatalf("full completion count %d incomplete %v, want 84/false: %v",
+	if len(labels) != 97+3 || all["isIncomplete"] != false {
+		t.Fatalf("full completion count %d incomplete %v, want 100/false: %v",
 			len(labels), all["isIncomplete"], labels)
 	}
 	for _, want := range []string{"clone", "json_del", "fn", "helper", "main", "y"} {
@@ -768,7 +768,7 @@ func TestLSPKeywordTableCoversLexer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read lexer: %v", err)
 	}
-	re := regexp.MustCompile(`"([a-z_]+)" => TokenKind::`)
+	re := regexp.MustCompile(`"([a-zA-Z0-9_]+)" => TokenKind::`)
 	matches := re.FindAllStringSubmatch(string(lexer), -1)
 	if len(matches) < 70 {
 		t.Fatalf("only %d lexer keywords found; regex stale?", len(matches))

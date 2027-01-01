@@ -50,7 +50,7 @@ func TestVSCodeGrammarCoversLexerKeywords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read lexer: %v", err)
 	}
-	re := regexp.MustCompile(`"([a-z_]+)" => TokenKind::`)
+	re := regexp.MustCompile(`"([a-zA-Z0-9_]+)" => TokenKind::`)
 	matches := re.FindAllStringSubmatch(string(lexer), -1)
 	if len(matches) < 70 {
 		t.Fatalf("only %d lexer keywords found; regex stale?", len(matches))
@@ -65,7 +65,7 @@ func TestVSCodeGrammarCoversLexerKeywords(t *testing.T) {
 	}
 	// In the JSON file the patterns are escaped, so a
 	// keyword group reads \\b(word|word)\\b in raw bytes.
-	group := regexp.MustCompile(`\\\\b\(([a-z_|]+)\)\\\\b`)
+	group := regexp.MustCompile(`\\\\b\(([a-zA-Z0-9_|]+)\)\\\\b`)
 	grammarWords := map[string]bool{}
 	for _, m := range group.FindAllStringSubmatch(string(raw), -1) {
 		for _, w := range strings.Split(m[1], "|") {

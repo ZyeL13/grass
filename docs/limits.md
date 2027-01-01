@@ -156,7 +156,8 @@ A language's character shows in what it will not do:
   Marketplace, and live VS Code behaviour is not claimed as
   tested beyond the manifest/wiring gates.
 - The WASM target compiles the whole language, with stated
-  bounds: a bump allocator that never frees, clone nesting
+  bounds: arena-owned values (copy out before an arena reset
+  that reclaims them), clone nesting
   capped at 8192, user recursion bounded by the host stack
   (overflow traps), `i64::MIN / -1` traps where ARM64 native
   wraps, a fixed hash seed (crafted keys degrade toward

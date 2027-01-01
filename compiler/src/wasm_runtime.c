@@ -49,15 +49,21 @@
  *           (key string ptr, child ptr) pairs in insertion
  *           order. depth is edges to the deepest leaf.
  *
- * Allocation is a bump allocator over linear memory, grown
- * on demand, never freed: the instance's lifetime bounds
- * it, the same stated trade-off as native string interning
- * (a long-running instance that allocates in a loop grows
- * memory; there is no GC and no refcounting here). The
+ * Allocation is a boundary-tag free-list allocator over
+ * linear memory (v1.1, section 106): blocks split and
+ * coalesce, runtime temporaries are freed and reused, and
+ * the host can take an arena watermark and reset to it
+ * between frames/calls, so repeated allocation is bounded
+ * by the live set plus fragmentation, not by iteration
+ * count. Grass values themselves are arena-owned: they
+ * stay valid until an arena reset that reclaims them, so
+ * a host must copy out anything it keeps across a reset
+ * (the ownership contract in section 108). Double-free
+ * and foreign pointers are detected and refused. The
  * shadow stack is the first 1 MiB of memory (linker
  * -z stack-size), runtime data follows, then the program's
- * string literals, then the bump heap (gr_init is called
- * by the generated main wrapper with the heap start).
+ * string literals, then the heap (gr_init is called by
+ * the generated main wrapper with the heap start).
  *
  * Host contract (imports from module "env", only the ones
  * the merged program actually references):
@@ -102,11 +108,13 @@
  *                            wrong-shaped response is a host
  *                            contract violation and a clean
  *                            fatal here, never a guess.
- * The module exports memory, main, and grass_alloc(size)
- * -> ptr when (and only when) a host import that allocates
- * (host_call / format_float) is present. grass_alloc may
- * only be called from inside those host callbacks, after
- * main has started; the heap is not initialised before.
+ * The module exports memory, main, and (when the runtime
+ * is merged) the memory controls grass_alloc / grass_free /
+ * grass_arena_mark / grass_arena_reset / grass_memory_*.
+ * grass_alloc may be called from host callbacks and,
+ * after main has started, by the host itself; the heap is
+ * not initialised before main (or an exported function,
+ * section 108) first runs.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -202,37 +210,284 @@ static void fatal_cstr(const char *message) {
 
 static void oom(void) { fatal_cstr("grass: out of memory\n"); }
 
-/* ---- bump allocator ---- */
+/* ---- free-list allocator + arena watermarks (v1.1) ----
+ * Boundary-tag blocks: 16-byte header (total size, state
+ * magic, requested size, reserved), payload, 8-byte footer
+ * (total size, magic). Minimum block 32 bytes, 16-byte
+ * alignment. Free blocks form an address-ordered doubly
+ * linked list through their payload. Allocation is
+ * first-fit with splitting; free coalesces with free
+ * neighbours, except across an arena watermark, so a
+ * reset can always truncate the heap at its mark. */
 
-static uint32_t heap_ptr = 0;
+#define BLOCK_USED 0x47525553u /* GRUS */
+#define BLOCK_FREE 0x47524652u /* GRFR */
+#define BLOCK_OVERHEAD 24u
+#define BLOCK_MIN 32u
+#define ARENA_MARKS_MAX 64
 
-EXPORT void gr_init(uint32_t heap_start) {
-    if (!heap_ptr) heap_ptr = heap_start;
+static uint32_t heap_base = 0;
+static uint32_t heap_frontier = 0;
+static uint32_t free_head = 0;
+static uint32_t arena_marks[ARENA_MARKS_MAX];
+static uint32_t arena_marks_len = 0;
+static uint64_t stat_live_bytes = 0;
+static uint64_t stat_allocations = 0;
+static uint64_t stat_frees = 0;
+static uint64_t stat_resets = 0;
+static uint32_t stat_high_water = 0;
+
+static uint32_t load_u32(uint32_t at) {
+    uint32_t value;
+    memcpy(&value, (const void *)(uintptr_t)at, 4);
+    return value;
 }
 
-/* Bump-allocate `size` bytes, 8-aligned, growing memory as
- * needed. Never freed. Allocation failure (size overflow or
- * the host refusing to grow) is the native clean OOM fatal,
- * not a trap. Exported to the final module as grass_alloc
- * when a host callback needs to allocate its response. */
-EXPORT void *gr_alloc(uint32_t size) {
-    if (!heap_ptr) oom(); /* host allocated before main ran */
-    uint64_t want = (uint64_t)size;
-    uint64_t end = (uint64_t)heap_ptr + ((want + 7u) & ~7ull);
-    if (end > 0xffff0000ull) oom();
+static void store_u32(uint32_t at, uint32_t value) {
+    memcpy((void *)(uintptr_t)at, &value, 4);
+}
+
+static uint32_t block_size(uint32_t block) { return load_u32(block); }
+
+static void block_write(uint32_t block, uint32_t size, uint32_t state,
+                        uint32_t requested) {
+    store_u32(block, size);
+    store_u32(block + 4, state);
+    store_u32(block + 8, requested);
+    store_u32(block + 12, 0);
+    store_u32(block + size - 8, size);
+    store_u32(block + size - 4, state);
+}
+
+static int block_valid(uint32_t block, uint32_t state) {
+    if (block < heap_base || block >= heap_frontier) return 0;
+    if (block & 15u) return 0;
+    uint32_t size = block_size(block);
+    if (size < BLOCK_MIN || (size & 15u)) return 0;
+    if (block + size < block || block + size > heap_frontier)
+        return 0;
+    if (load_u32(block + 4) != state) return 0;
+    if (load_u32(block + size - 8) != size) return 0;
+    if (load_u32(block + size - 4) != state) return 0;
+    return 1;
+}
+
+static int is_arena_mark(uint32_t at) {
+    for (uint32_t i = 0; i < arena_marks_len; i++)
+        if (arena_marks[i] == at) return 1;
+    return 0;
+}
+
+static void free_list_remove(uint32_t block) {
+    uint32_t next = load_u32(block + 16);
+    uint32_t prev = load_u32(block + 20);
+    if (prev) {
+        store_u32(prev + 16, next);
+    } else {
+        free_head = next;
+    }
+    if (next) store_u32(next + 20, prev);
+}
+
+static void free_list_insert(uint32_t block) {
+    uint32_t prev = 0;
+    uint32_t cur = free_head;
+    while (cur && cur < block) {
+        prev = cur;
+        cur = load_u32(cur + 16);
+    }
+    store_u32(block + 16, cur);
+    store_u32(block + 20, prev);
+    if (prev) {
+        store_u32(prev + 16, block);
+    } else {
+        free_head = block;
+    }
+    if (cur) store_u32(cur + 20, block);
+}
+
+/* Insert a free block, coalescing with free neighbours
+ * that are not separated by an arena watermark. */
+static void free_block_insert(uint32_t block, uint32_t size) {
+    uint32_t next = block + size;
+    if (next < heap_frontier && !is_arena_mark(next) &&
+        block_valid(next, BLOCK_FREE)) {
+        free_list_remove(next);
+        size += block_size(next);
+    }
+    if (block > heap_base && !is_arena_mark(block)) {
+        uint32_t prev_size = load_u32(block - 8);
+        if (prev_size >= BLOCK_MIN && prev_size <= block - heap_base) {
+            uint32_t prev = block - prev_size;
+            if (block_valid(prev, BLOCK_FREE) &&
+                prev + prev_size == block) {
+                free_list_remove(prev);
+                size += prev_size;
+                block = prev;
+            }
+        }
+    }
+    block_write(block, size, BLOCK_FREE, 0);
+    free_list_insert(block);
+}
+
+EXPORT void gr_init(uint32_t heap_start) {
+    if (heap_base) return;
+    heap_base = (heap_start + 15u) & ~15u;
+    heap_frontier = heap_base;
+    stat_high_water = heap_base;
+}
+
+static void heap_grow(uint32_t need) {
+    uint64_t want_end = (uint64_t)heap_frontier + need;
+    if (want_end > 0xffff0000ull) oom();
 #ifdef __wasm__
     uint32_t mem_bytes =
         (uint32_t)__builtin_wasm_memory_size(0) * 65536u;
-    if (end > mem_bytes) {
+    if (want_end > mem_bytes) {
         uint32_t pages =
-            (uint32_t)((end - mem_bytes + 65535u) / 65536u);
+            (uint32_t)((want_end - mem_bytes + 65535u) / 65536u);
         if (__builtin_wasm_memory_grow(0, pages) == (uint32_t)-1)
             oom();
     }
 #endif
-    void *result = (void *)(uintptr_t)heap_ptr;
-    heap_ptr = (uint32_t)end;
-    return result;
+    uint32_t at = heap_frontier;
+    heap_frontier = (uint32_t)want_end;
+    if (heap_frontier > stat_high_water)
+        stat_high_water = heap_frontier;
+    free_block_insert(at, need);
+}
+
+/* Allocate `size` bytes, 16-aligned, reusing freed blocks
+ * before growing memory. Allocation failure (size overflow
+ * or the host refusing to grow) is the native clean OOM
+ * fatal, not a trap. Exported to the final module as
+ * grass_alloc. */
+EXPORT void *gr_alloc(uint32_t size) {
+    if (!heap_base) oom(); /* host allocated before main ran */
+    uint64_t want64 =
+        ((uint64_t)size + BLOCK_OVERHEAD + 15u) & ~15ull;
+    if (want64 < BLOCK_MIN) want64 = BLOCK_MIN;
+    if (want64 > 0xffff0000ull) oom();
+    uint32_t want = (uint32_t)want64;
+    for (;;) {
+        uint32_t cur = free_head;
+        while (cur) {
+            uint32_t size_here = block_size(cur);
+            if (size_here >= want) {
+                free_list_remove(cur);
+                if (size_here - want >= BLOCK_MIN) {
+                    block_write(cur, want, BLOCK_USED, size);
+                    free_block_insert(cur + want, size_here - want);
+                } else {
+                    block_write(cur, size_here, BLOCK_USED, size);
+                }
+                stat_live_bytes += size;
+                stat_allocations++;
+                return (void *)(uintptr_t)(cur + 16);
+            }
+            cur = load_u32(cur + 16);
+        }
+        uint32_t grow = want < 65536u ? 65536u : want;
+        grow = (grow + 15u) & ~15u;
+        heap_grow(grow);
+    }
+}
+
+/* Free a block from gr_alloc. Returns 1 when freed, 0 for
+ * NULL, a foreign/literal pointer, or a double-free: the
+ * heap is never corrupted by a bad free. */
+EXPORT int gr_free(void *ptr) {
+    if (!ptr || !heap_base) return 0;
+    uint32_t at = (uint32_t)(uintptr_t)ptr;
+    if (at < heap_base + 16u || (at & 15u)) return 0;
+    uint32_t block = at - 16u;
+    if (!block_valid(block, BLOCK_USED)) return 0;
+    uint32_t size = block_size(block);
+    uint32_t requested = load_u32(block + 8);
+    stat_live_bytes -= requested;
+    stat_frees++;
+    free_block_insert(block, size);
+    return 1;
+}
+
+static void xfree(void *ptr) { (void)gr_free(ptr); }
+
+/* Arena watermark: the current heap frontier. Allocations
+ * after the mark are reclaimed by gr_arena_reset(mark);
+ * anything the host or program still references from
+ * after the mark must be copied out first. Returns 0 when
+ * the mark table is full. */
+EXPORT uint32_t gr_arena_mark(void) {
+    if (!heap_base) return 0;
+    if (!is_arena_mark(heap_frontier)) {
+        if (arena_marks_len >= ARENA_MARKS_MAX) return 0;
+        arena_marks[arena_marks_len++] = heap_frontier;
+    }
+    return heap_frontier;
+}
+
+/* Reset the arena to a watermark from gr_arena_mark:
+ * truncates the heap there and rebuilds the free list
+ * from the surviving blocks. Returns 1 on success, 0 for
+ * an unknown or stale mark. Repeated resets to the same
+ * mark are allowed (the frame-loop pattern). */
+EXPORT int gr_arena_reset(uint32_t mark) {
+    if (!heap_base || !is_arena_mark(mark)) return 0;
+    if (mark < heap_base || mark > heap_frontier) return 0;
+    /* Refuse if a surviving block straddles the mark. */
+    uint32_t at = heap_base;
+    while (at < mark) {
+        uint32_t size = block_size(at);
+        if (size < BLOCK_MIN || at + size > mark) return 0;
+        at += size;
+    }
+    heap_frontier = mark;
+    free_head = 0;
+    stat_live_bytes = 0;
+    at = heap_base;
+    while (at < mark) {
+        uint32_t size = block_size(at);
+        if (load_u32(at + 4) == BLOCK_FREE) {
+            block_write(at, size, BLOCK_FREE, 0);
+            free_list_insert(at);
+        } else {
+            stat_live_bytes += load_u32(at + 8);
+        }
+        at += size;
+    }
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < arena_marks_len; i++)
+        if (arena_marks[i] <= mark) arena_marks[kept++] = arena_marks[i];
+    arena_marks_len = kept;
+    stat_resets++;
+    return 1;
+}
+
+EXPORT uint32_t gr_memory_heap_bytes(void) {
+    return heap_base ? heap_frontier - heap_base : 0;
+}
+EXPORT uint32_t gr_memory_live_bytes(void) {
+    return (uint32_t)stat_live_bytes;
+}
+EXPORT uint32_t gr_memory_free_bytes(void) {
+    uint64_t total = 0;
+    uint32_t cur = free_head;
+    while (cur) {
+        total += block_size(cur) - BLOCK_OVERHEAD;
+        cur = load_u32(cur + 16);
+    }
+    return (uint32_t)total;
+}
+EXPORT uint32_t gr_memory_high_water_bytes(void) {
+    return heap_base ? stat_high_water - heap_base : 0;
+}
+EXPORT uint32_t gr_memory_allocations(void) {
+    return (uint32_t)stat_allocations;
+}
+EXPORT uint32_t gr_memory_frees(void) { return (uint32_t)stat_frees; }
+EXPORT uint32_t gr_memory_resets(void) {
+    return (uint32_t)stat_resets;
 }
 
 static void *xalloc(size_t size) {
@@ -295,6 +550,7 @@ static void buf_reserve(struct buf *b, size_t extra) {
     }
     char *grown = (char *)xalloc(cap);
     if (b->len) memcpy(grown, b->data, b->len);
+    xfree(b->data);
     b->data = grown;
     b->cap = cap;
 }
@@ -306,6 +562,19 @@ static void buf_push(struct buf *b, const char *bytes, size_t n) {
 }
 
 static void buf_putc(struct buf *b, char c) { buf_push(b, &c, 1); }
+
+static void buf_free(struct buf *b) {
+    xfree(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static char *buf_into_string(struct buf *b) {
+    char *result = str_new(b->data ? b->data : "", b->len);
+    buf_free(b);
+    return result;
+}
 
 static void buf_puts(struct buf *b, const char *s) {
     buf_push(b, s, cstr_len(s));
@@ -452,6 +721,7 @@ static struct index *index_insert(struct index *idx, uint64_t hash,
             grown->slots[j] = idx->slots[i];
         }
         grown->count = idx->count;
+        xfree(idx);
         idx = grown;
     }
     size_t i = (size_t)hash & (size_t)(idx->cap - 1);
@@ -625,6 +895,7 @@ EXPORT void gr_map_put(struct map *m, const char *key, word value,
         if (m->len)
             memcpy(entries, m->entries,
                    (size_t)m->len * 3 * sizeof(word));
+        xfree(m->entries);
         m->entries = entries;
         m->cap = cap;
     }
@@ -669,9 +940,13 @@ EXPORT word gr_map_del(struct map *m, const char *key) {
     m->len--;
     /* Positions shifted: rebuild the index, or drop it
      * below the threshold (the native rule). */
-    m->index = m->len >= INDEX_THRESHOLD
-                   ? index_build(m->entries, 3, m->len)
-                   : NULL;
+    {
+        struct index *old = m->index;
+        m->index = m->len >= INDEX_THRESHOLD
+                       ? index_build(m->entries, 3, m->len)
+                       : NULL;
+        xfree(old);
+    }
     return 1;
 }
 
@@ -799,6 +1074,7 @@ static void memo_insert(struct memo *memo, void *from, void *to) {
             while (entries[j].from) j = (j + 1) & (cap - 1);
             entries[j] = memo->entries[i];
         }
+        xfree(memo->entries);
         memo->entries = entries;
         memo->cap = cap;
     }
@@ -909,6 +1185,7 @@ EXPORT word gr_clone(word value, word tag) {
     memo.entries = (struct memo_entry *)xalloc_zero(
         memo.cap * sizeof(struct memo_entry));
     void *copy = clone_block(&memo, (void *)(uintptr_t)value, 0);
+    xfree(memo.entries);
     return (word)(uintptr_t)copy;
 }
 
@@ -981,7 +1258,7 @@ EXPORT char *gr_trim(const char *text) {
 EXPORT char *gr_to_string(word value) {
     struct buf b = {0};
     buf_put_int(&b, value);
-    return str_new(b.data, b.len);
+    return buf_into_string(&b);
 }
 
 EXPORT char *gr_float_to_string(word bits) {
@@ -1049,7 +1326,7 @@ EXPORT char *gr_replace(const char *text, const char *from,
         start = (size_t)hit + from_len;
     }
     buf_push(&b, data + start, len - start);
-    return str_new(b.data, b.len);
+    return buf_into_string(&b);
 }
 
 #define SPLIT_CAP 1000000u
@@ -1109,7 +1386,7 @@ EXPORT char *gr_join(struct array *parts, const char *sep) {
         if (i + 1 < parts->len)
             buf_push(&b, str_data(sep), sep_len);
     }
-    return str_new(b.data ? b.data : "", b.len);
+    return buf_into_string(&b);
 }
 
 EXPORT char *gr_path_join(const char *a, const char *b) {
@@ -1458,7 +1735,7 @@ static char *parse_json_string(struct parser *p) {
                 return NULL;
         }
     }
-    return str_new(b.data ? b.data : "", b.len);
+    return buf_into_string(&b);
 }
 
 static struct json *parse_value(struct parser *p, int depth);
@@ -1580,6 +1857,7 @@ static void children_push(struct children *c, word item) {
         word *items = (word *)xalloc(cap * sizeof(word));
         if (c->count)
             memcpy(items, c->items, c->count * sizeof(word));
+        xfree(c->items);
         c->items = items;
         c->cap = cap;
     }
@@ -1629,6 +1907,7 @@ static struct json *parse_array(struct parser *p, int depth) {
         JK_ARRAY, (word)kids.count, 0,
         branch_depth(kids.items, kids.count, 1), (word)kids.count);
     memcpy(node->children, kids.items, kids.count * sizeof(word));
+    xfree(kids.items);
     return node;
 }
 
@@ -1699,6 +1978,7 @@ static struct json *parse_object(struct parser *p, int depth) {
         (word)pairs.count);
     memcpy(node->children, pairs.items,
            pairs.count * sizeof(word));
+    xfree(pairs.items);
     return node;
 }
 
@@ -1844,7 +2124,7 @@ static void write_json_value(struct buf *b, struct json *node) {
 static char *json_stringify_text(struct json *node) {
     struct buf b = {0};
     write_json_value(&b, node);
-    return str_new(b.data ? b.data : "", b.len);
+    return buf_into_string(&b);
 }
 
 EXPORT char *gr_json_stringify(struct json *node) {
@@ -2634,4 +2914,109 @@ EXPORT struct json *gr_http_post_json_h(const char *url,
                                         const char *body,
                                         struct map *headers) {
     return host_http("http_post_json_h", url, body, headers);
+}
+
+/* ---- WASM FFI (v1.3, section 108) ----
+ * Host-called exported functions cross the boundary as
+ * scalars (i64/f64/i32 bool) or (ptr, len) byte buffers:
+ * string is UTF-8 bytes, json is JSON text. Inbound
+ * buffers are copied into arena-owned Grass values, so the
+ * host may free/reuse its buffer as soon as the call
+ * returns; outbound (ptr, len) points into the arena and
+ * stays valid until an arena reset reclaims it (copy out
+ * anything kept longer). Invalid inbound bytes never reach
+ * Grass code: the helper returns NULL, records the reason
+ * in the last-error buffer, and the generated wrapper
+ * traps; the host reads grass_last_error_ptr/len after
+ * catching the trap. Grass fatals inside an exported call
+ * keep the usual contract (host fatal import, must not
+ * return). */
+static char ffi_error[256];
+static uint32_t ffi_error_len;
+
+static void ffi_set_error(const char *message) {
+    size_t len = cstr_len(message);
+    if (len >= sizeof(ffi_error)) len = sizeof(ffi_error) - 1;
+    memcpy(ffi_error, message, len);
+    ffi_error[len] = '\0';
+    ffi_error_len = (uint32_t)len;
+}
+
+EXPORT const char *gr_last_error_ptr(void) { return ffi_error; }
+EXPORT uint32_t gr_last_error_len(void) { return ffi_error_len; }
+EXPORT void gr_ffi_clear_error(void) {
+    ffi_error_len = 0;
+    ffi_error[0] = '\0';
+}
+
+/* Strict UTF-8, no NUL, no overlong/surrogate/out-of-range
+ * sequences: the same shape a Grass string literal holds. */
+static int ffi_utf8_ok(const unsigned char *data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c == 0) return 0;
+        if (c < 0x80) { i++; continue; }
+        uint32_t cp;
+        size_t extra;
+        if ((c & 0xe0) == 0xc0) { cp = c & 0x1f; extra = 1; }
+        else if ((c & 0xf0) == 0xe0) { cp = c & 0x0f; extra = 2; }
+        else if ((c & 0xf8) == 0xf0) { cp = c & 0x07; extra = 3; }
+        else return 0;
+        if (i + extra >= len) return 0;
+        for (size_t k = 1; k <= extra; k++) {
+            unsigned char cc = data[i + k];
+            if ((cc & 0xc0) != 0x80) return 0;
+            cp = (cp << 6) | (cc & 0x3f);
+        }
+        uint32_t min_cp = extra == 1 ? 0x80u
+                          : extra == 2 ? 0x800u : 0x10000u;
+        if (cp < min_cp || cp > 0x10ffffu) return 0;
+        if (cp >= 0xd800u && cp <= 0xdfffu) return 0;
+        i += extra + 1;
+    }
+    return 1;
+}
+
+EXPORT char *gr_ffi_string(const char *bytes, uint32_t len) {
+    if (len > 16u * 1024u * 1024u) {
+        ffi_set_error("grass ffi: string argument over 16 MiB");
+        return NULL;
+    }
+    if (!ffi_utf8_ok((const unsigned char *)bytes, len)) {
+        ffi_set_error("grass ffi: string argument is not valid UTF-8 (or contains NUL)");
+        return NULL;
+    }
+    return str_new(bytes, len);
+}
+
+EXPORT struct json *gr_ffi_json(const char *bytes, uint32_t len) {
+    if (len > 16u * 1024u * 1024u) {
+        ffi_set_error("grass ffi: json argument over 16 MiB");
+        return NULL;
+    }
+    const char *error;
+    size_t error_pos;
+    int trailing;
+    struct json *value =
+        json_parse_text(bytes, len, &error, &error_pos, &trailing);
+    if (!value) {
+        /* Bounded message: position + parser reason. */
+        struct buf b = {0};
+        buf_puts(&b, "grass ffi: invalid json argument at byte ");
+        buf_put_uint(&b, (uword)error_pos);
+        buf_puts(&b, ": ");
+        buf_puts(&b, error);
+        if (b.len >= sizeof(ffi_error)) b.len = sizeof(ffi_error) - 1;
+        memcpy(ffi_error, b.data, b.len);
+        ffi_error[b.len] = '\0';
+        ffi_error_len = (uint32_t)b.len;
+        buf_free(&b);
+        return NULL;
+    }
+    return value;
+}
+
+EXPORT char *gr_ffi_json_text(struct json *node) {
+    return json_stringify_text(node);
 }

@@ -40,6 +40,7 @@ grass run examples/fib.grass
 | `examples/clone.grass` | `clone` deep copy preserving sharing; functional `json_del` | `1`, `9`, `8`, `7`, … |
 | `examples/dialog.grass` | The retired dialog surface, inert since v2.0.0 | `[5]`, `[5]` |
 | `examples/floats.grass` | f64 literals, explicit conversion, IEEE edges | `[1.5, 2.25, 0.75]`, `1.5`, `0.30000000000000004`, … |
+| `examples/math.grass` | Math builtins (v1.2): pow/sqrt/log/exp, floor/ceil/round, abs/min/max, trig, PI/E, NaN/-inf edges | `8.0`, `4.0`, `2.302585092994046`, … |
 | `examples/json.grass` | Parse, accessors, construction, functional `json_set`/`json_push` | `object`, `zyel`, `31`, … |
 
 The language guide walks through each of these shapes:
@@ -111,6 +112,16 @@ node examples/wasm-host.mjs wasm.wasm one two
 # [3, 1, 2]
 # [a, b, c]
 # [one, two]
+```
+
+`examples/wasm-ffi.grass` + `examples/wasm-ffi-host.mjs` show
+the FFI (v1.3): entry-file `pub fn`s exported under bare
+names, ABI version + JSON manifest discovery, int/float/
+bool/string/json conversion, arena mark/reset per call.
+
+```bash
+grass build --target wasm32 examples/wasm-ffi.grass
+node examples/wasm-ffi-host.mjs wasm-ffi.wasm
 ```
 
 Building a `.wasm` needs no clang or `cc`, on the phone either.

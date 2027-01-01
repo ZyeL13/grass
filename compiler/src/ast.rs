@@ -387,6 +387,23 @@ pub enum SysOp {
     /// value: {"ok": true, "code": n, "stdout": s,
     /// "stderr": s} or {"error": ...}; never exits.
     Exec,
+    /// Math builtins (v1.2, section 107).
+    Pow,
+    Sqrt,
+    Log,
+    Exp,
+    Floor,
+    Ceil,
+    Round,
+    Abs,
+    Min,
+    Max,
+    Sin,
+    Cos,
+    Tan,
+    Atan2,
+    MathPi,
+    MathE,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -426,12 +443,28 @@ impl SysOp {
             SysOp::FloatToString => "float_to_string",
             SysOp::Assert => "assert",
             SysOp::Exec => "exec",
+            SysOp::Pow => "pow",
+            SysOp::Sqrt => "sqrt",
+            SysOp::Log => "log",
+            SysOp::Exp => "exp",
+            SysOp::Floor => "floor",
+            SysOp::Ceil => "ceil",
+            SysOp::Round => "round",
+            SysOp::Abs => "abs",
+            SysOp::Min => "min",
+            SysOp::Max => "max",
+            SysOp::Sin => "sin",
+            SysOp::Cos => "cos",
+            SysOp::Tan => "tan",
+            SysOp::Atan2 => "atan2",
+            SysOp::MathPi => "PI",
+            SysOp::MathE => "E",
             SysOp::StrEq => "str_eq",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            SysOp::Args | SysOp::NowMs | SysOp::ReadStdin => 0,
+            SysOp::Args | SysOp::NowMs | SysOp::ReadStdin | SysOp::MathPi | SysOp::MathE => 0,
             SysOp::Substring | SysOp::Replace => 3,
             SysOp::Assert
             | SysOp::Exec
@@ -443,7 +476,11 @@ impl SysOp {
             | SysOp::Split
             | SysOp::StrEq
             | SysOp::PathJoin
-            | SysOp::Join => 2,
+            | SysOp::Join
+            | SysOp::Pow
+            | SysOp::Min
+            | SysOp::Max
+            | SysOp::Atan2 => 2,
             _ => 1,
         }
     }
@@ -810,6 +847,22 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Assert => "'assert'".to_string(),
         TokenKind::Exec => "'exec'".to_string(),
         TokenKind::Clone => "'clone'".to_string(),
+        TokenKind::Pow => "'pow'".to_string(),
+        TokenKind::Sqrt => "'sqrt'".to_string(),
+        TokenKind::Log => "'log'".to_string(),
+        TokenKind::Exp => "'exp'".to_string(),
+        TokenKind::Floor => "'floor'".to_string(),
+        TokenKind::Ceil => "'ceil'".to_string(),
+        TokenKind::Round => "'round'".to_string(),
+        TokenKind::Abs => "'abs'".to_string(),
+        TokenKind::Min => "'min'".to_string(),
+        TokenKind::Max => "'max'".to_string(),
+        TokenKind::Sin => "'sin'".to_string(),
+        TokenKind::Cos => "'cos'".to_string(),
+        TokenKind::Tan => "'tan'".to_string(),
+        TokenKind::Atan2 => "'atan2'".to_string(),
+        TokenKind::MathPi => "'PI'".to_string(),
+        TokenKind::MathE => "'E'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Float(s) => format!("float '{}'", s),
@@ -2182,6 +2235,16 @@ impl<'a> Parser<'a> {
                     line: tok.line, column: tok.column,
                 })
             }
+            TokenKind::MathPi | TokenKind::MathE => Ok(Expr::SysBuiltin {
+                op: if tok.kind == TokenKind::MathPi {
+                    SysOp::MathPi
+                } else {
+                    SysOp::MathE
+                },
+                args: Vec::new(),
+                line: tok.line,
+                column: tok.column,
+            }),
             TokenKind::Args
             | TokenKind::Env
             | TokenKind::ReadFile
@@ -2212,7 +2275,22 @@ impl<'a> Parser<'a> {
             | TokenKind::FloatToInt
             | TokenKind::FloatToString
             | TokenKind::Assert
-            | TokenKind::Exec => {
+            | TokenKind::Exec
+            | TokenKind::Pow
+            | TokenKind::Sqrt
+            | TokenKind::Log
+            | TokenKind::Exp
+            | TokenKind::Floor
+            | TokenKind::Ceil
+            | TokenKind::Round
+            | TokenKind::Abs
+            | TokenKind::Min
+            | TokenKind::Max
+            | TokenKind::Sin
+            | TokenKind::Cos
+            | TokenKind::Tan
+            | TokenKind::Atan2
+            => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
                     TokenKind::Env => SysOp::Env,
@@ -2244,6 +2322,21 @@ impl<'a> Parser<'a> {
                     TokenKind::FloatToString => SysOp::FloatToString,
                     TokenKind::Assert => SysOp::Assert,
                     TokenKind::Exec => SysOp::Exec,
+                    TokenKind::Pow => SysOp::Pow,
+                    TokenKind::Sqrt => SysOp::Sqrt,
+                    TokenKind::Log => SysOp::Log,
+                    TokenKind::Exp => SysOp::Exp,
+                    TokenKind::Floor => SysOp::Floor,
+                    TokenKind::Ceil => SysOp::Ceil,
+                    TokenKind::Round => SysOp::Round,
+                    TokenKind::Abs => SysOp::Abs,
+                    TokenKind::Min => SysOp::Min,
+                    TokenKind::Max => SysOp::Max,
+                    TokenKind::Sin => SysOp::Sin,
+                    TokenKind::Cos => SysOp::Cos,
+                    TokenKind::Tan => SysOp::Tan,
+                    TokenKind::Atan2 => SysOp::Atan2,
+
                     _ => SysOp::ListDir,
                 };
                 let name = op.name();

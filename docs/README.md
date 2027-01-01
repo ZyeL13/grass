@@ -15,10 +15,10 @@ same material by what a reader is trying to do, and link back to
 the README, [BUILD-REPORT.md](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md), and
 [ROADMAP.md](https://github.com/ZyeL13/grass/blob/main/ROADMAP.md) where the evidence lives.
 
-Current version: **v1.0.0**. The public release line restarts at
-v1.0.0: it is the v3.29.5 development surface renumbered for
-release, with grammar, builtin signatures, and semantics
-unchanged. Programs written against v1.0.0 keep compiling and
+Current version: **v1.3.0**. The public release line restarted at
+v1.0.0; v1.1.0 added the WASM free-list allocator and arena
+watermarks (§106), v1.2.0 the math builtins (§107), v1.3.0
+the WASM FFI (§108). Programs written against v1.0.0 keep compiling and
 meaning the same thing across the 1.x line, additions may land in
 minor versions, and any breaking change ships only as a new major
 version. Stable means the surface stops moving under you, not

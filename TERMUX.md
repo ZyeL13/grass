@@ -302,7 +302,12 @@ v3.18.0 adds the contract verifier (`grass
 verify-contract`: offline read-only EVM call preview,
 never signs or sends; BUILD-REPORT §78). Phone
 v3.18.0 GREEN scoped (2026-12-27: Rust 303, Go 51,
-harness 618/618 `rss`). v3.18.1 fixes the v3.18
+harness 618/618 `rss`).
+v1.3.0 (BUILD-REPORT §108) adds the WASM FFI: pub fn exports,
+ABI version + manifest, string/json buffers, last-error.
+Phone v1.3.0 NOT VERIFIED (429 tests + 618-program harness;
+expect banner v1.3.0, Rust 342, Go 87, harness 618/618
+`rss`). v3.18.1 fixes the v3.18
 audit MEDIUM + LOWs (empty-CC cache normalization,
 driver environment hashed, bounded cache lock,
 stale README count; BUILD-REPORT §79). Phone
@@ -485,7 +490,16 @@ verifies its SHA256, and caches it under
 `~/.cache/grass-lang/1.0.0/android-arm64`. The from-source
 steps above are unchanged. Phone v1.0.0 NOT VERIFIED (425
 tests + 618-program harness; expect banner v1.0.0, Rust
-338, Go 87, harness 618/618 `rss`).
+338, Go 87, harness 618/618 `rss`). v1.1.0 (BUILD-REPORT
+§106) replaces the WASM bump allocator with a free-list
+allocator + arena mark/reset + memory stats. Phone v1.1.0
+NOT VERIFIED (426 tests + 618-program harness; expect
+banner v1.1.0, Rust 339, Go 87, harness 618/618 `rss`).
+v1.2.0 (BUILD-REPORT §107) adds the math builtins
+(pow/sqrt/log/exp/floor/ceil/round/abs/min/max/sin/cos/tan/
+atan2 + PI/E). Phone v1.2.0 NOT VERIFIED (428 tests +
+618-program harness; expect banner v1.2.0, Rust 341, Go 87,
+harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

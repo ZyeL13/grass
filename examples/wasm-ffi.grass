@@ -1,0 +1,17 @@
+# WASM FFI (v1.3): entry-file `pub fn`s are exported from
+# the .wasm module under their bare names. Build with
+# `grass build --target wasm32 examples/wasm-ffi.grass`
+# and call them from JS (see examples/wasm-ffi-host.mjs).
+pub fn calculate_damage(base, armor) => base - armor
+
+pub fn greet(name) => concat("hello, ", name)
+
+pub fn scale(x) => x * 2.5
+
+pub fn is_adult(age) => age >= 18
+
+pub fn bump(doc) => json_set(doc, "count", json_from_int(json_as_int(json_get(doc, "count")) + 1))
+
+fn main() {
+    print(calculate_damage(100, 20))
+}

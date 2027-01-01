@@ -1,7 +1,7 @@
 # Builtin reference
 
 Builtins are keywords: they can never be shadowed by a variable
-or function of the same name. There are 81 lexer keywords in
+or function of the same name. There are 97 lexer keywords in
 total, control-flow words included; `as` and `pub` are
 contextual and stay ordinary identifiers everywhere else.
 
@@ -34,6 +34,24 @@ contract. The narrative version is the
 | `float_to_string(x)` | float → string | Shortest round-trip, byte-equal to `print`. Interned. |
 | `to_string(n)` | int → string | Decimal text. |
 | `to_int(s)` | string → json | `{"ok": true, "value": n}` or error value. Whitespace/sign allowed; fractions and out-of-range are errors, never truncation. |
+| `pow(x, y)` | float, float → float | C `pow` / host `Math.pow` edges; `pow(0.0, 0.0)` is `1.0`. |
+| `sqrt(x)` | float → float | Negative input is `nan`. |
+| `log(x)` | float → float | Natural log; `log(0.0)` is `-inf`, negative is `nan`. |
+| `exp(x)` | float → float | Overflow is `inf`. |
+| `floor(x)` / `ceil(x)` | float → float | Preserve `-0.0`. |
+| `round(x)` | float → float | Half away from zero (`round(-2.5)` is `-3.0`). |
+| `abs(x)` | int → int, float → float | `abs` of i64::MIN wraps, like integer overflow. |
+| `min(a, b)` / `max(a, b)` | same-type numbers → same | Mixing int/float is a compile error. Float NaN propagates; `-0.0`/`0.0` keep the signed zero rule of wasm `f64.min/max`. |
+| `sin(x)` / `cos(x)` / `tan(x)` | float → float | Radians. |
+| `atan2(y, x)` | float, float → float | Radians, -PI..PI. |
+| `PI` / `E` | float constants | No parentheses. |
+
+Math precision contract: `sqrt`/`floor`/`ceil`/`round`/`abs`/
+`min`/`max` are exact on both targets. Transcendentals
+(`pow`/`log`/`exp`/`sin`/`cos`/`tan`/`atan2`) are C libm
+native and host `Math.*` on WASM: within a few ulp of the true
+value, not guaranteed bit-identical across targets. NaN and
+Infinity follow IEEE/libm, never a clean exit.
 
 Integers and floats never mix implicitly; these conversions are
 the explicit crossing. Integer overflow wraps; integer division
