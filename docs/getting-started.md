@@ -1,11 +1,40 @@
 # Getting started
 
 Grass must be buildable, usable, and debuggable from a mobile
-terminal. There are two supported ways in: Termux on Android
-(the first-class target) and Linux. Both build from source;
-there is no prebuilt binary to download and trust.
+terminal. The quick way in is npm: the `grass-lang` wrapper
+downloads the prebuilt `grass` + `grassc` pair for your platform
+from the GitHub release, verifies its SHA256, and caches it.
+Building from source on Termux (the first-class target) or Linux
+remains fully supported.
 
-## On Termux (phone)
+## With npx / npm
+
+```bash
+npx grass-lang version
+npx grass-lang run hello.grass
+
+# Or install the `grass` command globally:
+npm install -g grass-lang
+grass version
+```
+
+On first use the wrapper downloads
+`grass-v1.0.0-<target>.zip` plus `SHA256SUMS` from the matching
+GitHub release, refuses the archive if the checksum does not
+match, and caches the verified pair under
+`~/.cache/grass-lang/1.0.0/<target>` (`$XDG_CACHE_HOME` and
+`GRASS_NPM_CACHE_DIR` are honoured). Later runs use the cache and
+do not download. Prebuilt targets are Linux x64, Linux arm64, and
+Android arm64 (Termux, where Node comes from `pkg install nodejs`).
+
+The wrapper does not remove the C compiler: Grass links each
+program through the system `cc`, so compiling needs one present
+(Termux: `pkg install clang`; HTTP programs also
+`pkg install openssl ca-certificates`; Linux: `gcc` plus OpenSSL
+development libraries for HTTP). On any other platform, build
+from source below.
+
+## On Termux (phone, from source)
 
 Android uses Bionic libc, not glibc, so binaries are built for
 `aarch64-linux-android` and linked with the Termux C compiler.
@@ -31,7 +60,7 @@ switch apps or lock the phone), and build on Wi-Fi.
 a supported rustup host). Use `pkg install rust`, Termux's own
 Bionic-linked build.
 
-## On Linux
+## On Linux (from source)
 
 ```bash
 git clone https://github.com/ZyeL13/grass.git

@@ -15,11 +15,12 @@ same material by what a reader is trying to do, and link back to
 the README, [BUILD-REPORT.md](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md), and
 [ROADMAP.md](https://github.com/ZyeL13/grass/blob/main/ROADMAP.md) where the evidence lives.
 
-Current version: **v3.29.5**. The surface declared stable at
-v3.0.0 stays stable across the 3.x line: programs written against
-v3.0.0 keep compiling and meaning the same thing, additions may
-land in minor versions, and any breaking change to grammar,
-builtin signatures, or semantics ships only as a new major
+Current version: **v1.0.0**. The public release line restarts at
+v1.0.0: it is the v3.29.5 development surface renumbered for
+release, with grammar, builtin signatures, and semantics
+unchanged. Programs written against v1.0.0 keep compiling and
+meaning the same thing across the 1.x line, additions may land in
+minor versions, and any breaking change ships only as a new major
 version. Stable means the surface stops moving under you, not
 that the limits vanished — see [Honest limits](limits.md).
 
@@ -120,8 +121,10 @@ These pages are plain Markdown in `docs/`, rendered as a
 website by [Docsify](https://docsify.js.org/) with no build
 step: `docs/index.html` is the shell, `docs/_sidebar.md` is the
 navigation, and every page stays readable as Markdown on GitHub.
-There is no `package.json`, no bundler, and nothing to install
-to edit a page — change the Markdown and the site is the change.
+There is no bundler for the site and nothing to install to edit a
+page — change the Markdown and the site is the change. (The
+`package.json` under `npm/` is the `grass-lang` installer wrapper,
+unrelated to rendering these pages.)
 
 Preview locally from the repo root:
 

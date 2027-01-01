@@ -14,6 +14,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -553,13 +554,51 @@ func TestStrictFlagInertUnderRC(t *testing.T) {
 	}
 }
 
-// TestVersionIsCurrent — current release version.
+// TestVersionIsCurrent — current release version. The public
+// release line restarts at v1.0.0 (§105): CLI, compiler, VS Code
+// extension, and the npm wrapper must all carry the same pin, and
+// the wrapper/workflow asset contract must name the same targets.
 func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 3.29.5") {
-		t.Fatalf("code=%d stdout=%q, want grass 3.29.5", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 1.0.0") {
+		t.Fatalf("code=%d stdout=%q, want grass 1.0.0", code, stdout)
+	}
+	npmRaw, err := os.ReadFile(filepath.Join("..", "..", "npm", "package.json"))
+	if err != nil {
+		t.Fatalf("read npm/package.json: %v", err)
+	}
+	var npmPkg struct {
+		Name    string            `json:"name"`
+		Version string            `json:"version"`
+		Bin     map[string]string `json:"bin"`
+	}
+	if err := json.Unmarshal(npmRaw, &npmPkg); err != nil {
+		t.Fatalf("parse npm/package.json: %v", err)
+	}
+	if npmPkg.Name != "grass-lang" || npmPkg.Version != version ||
+		npmPkg.Bin["grass"] != "bin/grass.js" {
+		t.Fatalf("npm package = %+v, want grass-lang %s with grass bin", npmPkg, version)
+	}
+	for _, rel := range []string{
+		filepath.Join("..", "..", "npm", "lib", "run.js"),
+		filepath.Join("..", "..", ".github", "workflows", "release.yml"),
+		filepath.Join("..", "..", "scripts", "package-release.py"),
+	} {
+		raw, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		for _, want := range []string{"linux-x64", "linux-arm64", "android-arm64", "SHA256SUMS"} {
+			if rel == filepath.Join("..", "..", "scripts", "package-release.py") &&
+				want == "SHA256SUMS" {
+				continue
+			}
+			if !strings.Contains(string(raw), want) {
+				t.Fatalf("%s missing release contract %q", rel, want)
+			}
+		}
 	}
 }
 
@@ -622,7 +661,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v3.29.5\n", rule + "\n",
+			"grass.\n", "Native toolchain v1.0.0\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -635,8 +674,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 3.29.5" ||
-			lines[1] != "grassc 3.29.5" ||
+		if len(lines) != 4 || lines[0] != "grass 1.0.0" ||
+			lines[1] != "grassc 1.0.0" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)

@@ -157,6 +157,13 @@ Grass grew by audit, and the records are part of the project:
   recorded section by section in
   [BUILD-REPORT.md](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md). A fix that only closes
   the reported trigger is not accepted as a fix.
+- **Release archives**: a `vX.Y.Z` tag runs the release
+  workflow, which refuses to build unless the tag matches the
+  CLI, compiler, VS Code, and npm version pins, then packages the
+  matched `grass` + `grassc` pair for Linux x64, Linux arm64, and
+  Android arm64 with a `SHA256SUMS` the npm wrapper verifies
+  before caching anything. npm is published manually after the
+  GitHub release exists.
 - **Phone verification**: claimed only from the phone's own
   output, scoped per version. CI green proves the pushed tree;
   it does not prove the phone build, and the docs never merge
@@ -182,9 +189,11 @@ grass/
 ├── editors/             vim + nano + VS Code + LSP-lite wiring
 ├── harness/             proof harness: oracle + enumeration +
 │                        corpus + leak
+├── npm/                 grass-lang wrapper (download + verify)
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
     ├── build-wasm-runtime.sh  regenerate the embedded runtime
+    ├── package-release.py  deterministic release archive
     └── test.sh          cargo test + go test + proof harness
 ```
 

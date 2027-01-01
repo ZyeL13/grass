@@ -1,7 +1,8 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.29.5), supaya jelas mana yang
+dengan status jujur per versi terakhir (v1.0.0; garis rilis publik
+restart dari v3.29.5 development, §105), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1082,7 +1083,23 @@ bentuknya. 425 tes (338 Rust + 87 Go), harness 618/618.
 HP v3.29.5 belum terverifikasi (expect banner v3.29.5,
 Rust 338, Go 87, harness 618/618 rss). Detail: §104.
 
-**Yang belum:** verifikasi HP v3.29.5;
+**v1.0.0 — rilis publik pertama + npm wrapper:** nomor versi
+restart ke 1.0.0 di semua pin (CLI, grassc, VS Code, npm) tanpa
+ubah grammar/semantik dari v3.29.5. `npx grass-lang` /
+`npm install -g grass-lang`: wrapper dependency-free di `npm/`
+download pair `grass`+`grassc` dari GitHub release versi sama,
+verifikasi SHA256 lawan `SHA256SUMS`, cache di
+`~/.cache/grass-lang/<versi>/<target>`. Target prebuilt:
+linux-x64, linux-arm64, android-arm64 (Termux). Workflow
+`.github/workflows/release.yml` jalan di tag `vX.Y.Z`, nolak
+kalau tag != pin, build 3 archive + checksums, publish GitHub
+release; npm publish manual sesudah release ada. 425 tes
+(338 Rust + 87 Go), harness 618/618. HP v1.0.0 belum
+terverifikasi (expect banner v1.0.0, Rust 338, Go 87,
+harness 618/618 rss). Detail: §105.
+
+**Yang belum:** verifikasi HP v1.0.0; tag + GitHub release +
+npm publish (manual, belum dilakukan);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

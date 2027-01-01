@@ -71,9 +71,12 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v3.29.5**. Repo:
-https://github.com/ZyeL13/grass — clone it, `cd grass`, and
-`./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
+Current version: **v1.0.0**. The public release line restarts at
+v1.0.0 (§105); the v3.29.5 development line is the same surface,
+renumbered for release, not a language change. Repo:
+https://github.com/ZyeL13/grass — run it with `npx grass-lang`,
+clone it and `./scripts/build-termux.sh` (phone), or
+`./scripts/test.sh` (tests).
 
 **Documentation:** the structured guide lives in
 [`docs/`](docs/README.md) — [getting started](docs/getting-started.md),
@@ -87,13 +90,12 @@ https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 stays the front page and the long-form record; `docs/` organises
 the same material by what a reader is trying to do.
 
-**v3.0.0 declares the current surface stable and usable.** The
-grammar and builtin set as of the usable pack (v2.4.0: args/env/
-file/sleep/string builtins, custom HTTP headers, on top of maps,
-JSON, and HTTP) are the stable surface: programs written against
-v3.0.0 keep compiling and meaning the same thing across the 3.x
-line, and any breaking change to grammar, builtin signatures, or
-semantics ships only as a new major version. Additions (new
+**v1.0.0 declares the current surface stable and usable.** It is
+the v3.29.5 development surface renumbered for the first public
+release line: grammar, builtin signatures, and semantics are
+unchanged by the renumbering. Programs written against v1.0.0 keep
+compiling and meaning the same thing across the 1.x line, and any
+breaking change ships only as a new major version. Additions (new
 builtins, new syntax) may land in minor versions. The honest
 limits below are unchanged by this declaration — stable means
 the surface stops moving under you, not that the limits vanished.
@@ -1162,7 +1164,30 @@ miscompile:
 
 ## Install and run
 
-### On Termux (phone)
+### With npx / npm
+
+```bash
+npx grass-lang version
+npx grass-lang run hello.grass
+
+# Or install the `grass` command globally:
+npm install -g grass-lang
+grass run hello.grass
+```
+
+The npm package (`npm/`, published as `grass-lang`) is a small
+dependency-free wrapper, not a second implementation. On first use
+it downloads the matching `grass` + `grassc` pair from the GitHub
+release for the same version, verifies the archive against the
+release `SHA256SUMS`, and caches the verified pair under
+`~/.cache/grass-lang/<version>/<target>`; later runs are offline.
+Prebuilt targets: Linux x64, Linux arm64, Android arm64 (Termux).
+Compiling a program still links through the system C compiler, so
+`cc` must exist (Termux: `pkg install clang`; HTTP programs also
+`pkg install openssl ca-certificates`). Building from source below
+remains fully supported and is the route on any other platform.
+
+### On Termux (phone, from source)
 
 Grass must be buildable, usable, and debuggable from a mobile
 terminal: **Android AArch64 via Termux, no root, no Docker**.
@@ -1234,7 +1259,7 @@ tree on a terminal under a one-per-invocation sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.29.5
+ -- 🌱 --  grass 1.0.0
   / | \   growing something reliable
 
 grass test
@@ -1863,6 +1888,12 @@ is bounded by the evidence:
   allowlist) instead of a longer name list, and the LSP
   notebookDocument capability is shape-checked.
   Phone v3.29.5 NOT VERIFIED (expect banner v3.29.5,
+  Rust 338, Go 87, harness 618/618 `rss`). v1.0.0 restarts
+  the public release line at the same surface and adds the
+  npm wrapper + tag-driven release archives (BUILD-REPORT
+  §105): `npx grass-lang` downloads the matched pair from
+  the GitHub release and verifies SHA256 before caching.
+  Phone v1.0.0 NOT VERIFIED (expect banner v1.0.0,
   Rust 338, Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
@@ -2050,8 +2081,10 @@ grass/
 │                        json/http/sys/float_runtime.c, wasm, diag
 ├── editors/             vim + nano + VS Code highlighting + LSP-lite wiring
 ├── harness/             proof harness: oracle + enumeration + corpus + leak
+├── npm/                 grass-lang wrapper: downloads + verifies the release pair
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
+    ├── package-release.py  deterministic release archive (grass + grassc)
     └── test.sh          cargo test + go test + proof harness
 ```
 

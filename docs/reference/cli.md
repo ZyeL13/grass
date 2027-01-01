@@ -70,7 +70,7 @@ sprout header:
 
 ```text
   \ | /
- -- 🌱 --  grass 3.29.5
+ -- 🌱 --  grass 1.0.0
   / | \   growing something reliable
 
 grass test

@@ -1,0 +1,49 @@
+{
+  "bin": {
+    "grass": "bin/grass.js"
+  },
+  "bugs": {
+    "url": "https://github.com/ZyeL13/grass/issues"
+  },
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "description": "Grass: a compiled scripting language for automation on Android. Memory safe. Developer sane. Touch grass.",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin/grass.js",
+    "lib/run.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "homepage": "https://zyel13.github.io/grass/",
+  "keywords": [
+    "grass",
+    "compiler",
+    "scripting-language",
+    "automation",
+    "termux",
+    "android"
+  ],
+  "license": "MIT",
+  "name": "grass-lang",
+  "os": [
+    "linux",
+    "android"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "directory": "npm",
+    "type": "git",
+    "url": "git+https://github.com/ZyeL13/grass.git"
+  },
+  "scripts": {
+    "test": "node --test test/run.test.js"
+  },
+  "version": "1.0.0"
+}

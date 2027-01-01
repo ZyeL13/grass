@@ -6844,3 +6844,80 @@ harness 618/618 VA + forced RSS, leak-allowed 0.
 Phone v3.29.4 NOT VERIFIED. Phone v3.29.5 NOT
 VERIFIED: expect banner v3.29.5, Rust 338, Go 87,
 harness 618/618 rss.
+
+## 105. v1.0.0 — public release line, npm wrapper, release archives
+
+The development line reached v3.29.5 without a public release.
+For the first release the version restarts at v1.0.0 in every pin
+(Go CLI, Rust compiler + Cargo.lock, VS Code extension, npm
+package): same grammar, builtin signatures, and semantics as
+v3.29.5, renumbered. Historical sections keep their v3.x numbers;
+current-version claims now say v1.0.0, and the stability promise
+is restated over the 1.x line.
+
+Install route: `npx grass-lang` / `npm install -g grass-lang`.
+The package in `npm/` is a dependency-free Node wrapper (name
+`grass-lang` was unregistered on npm when checked during prep;
+nothing is published yet, and the name is not reserved until it
+is). It is not a second implementation: on first use it downloads
+`grass-v<version>-<target>.zip` and `SHA256SUMS` from the GitHub
+release of the same version, verifies the archive SHA256, and
+only then extracts and caches the matched `grass` + `grassc` pair
+under `~/.cache/grass-lang/<version>/<target>`
+(`$XDG_CACHE_HOME` / `GRASS_NPM_CACHE_DIR` honoured). Later runs
+use the cache offline. The wrapper sets `GRASS_GRASSC` to the
+cached sibling so the pair cannot mismatch, forwards args without
+a shell, and forwards SIGINT/SIGTERM/SIGHUP to the child.
+
+Wrapper bounds, stated: targets are exactly linux-x64,
+linux-arm64, android-arm64 (Termux); anything else errors with the
+source-build route. Downloads are HTTPS-only with bounded
+redirects, a 30s timeout, and size caps (archive 64 MiB,
+checksums 64 KiB). The zip reader is hand-rolled and strict:
+exactly the two regular-file entries `grass` and `grassc`, no
+paths, duplicates, symlinks, encryption, data descriptors, or
+zip64; CRC and sizes verified; expansion capped. Install is
+temp-dir + rename, so a partial download never becomes the cache.
+Checksum honesty: `SHA256SUMS` comes from the same release as the
+archive, so verification proves the bytes match what the release
+published (corruption/truncation/wrong-asset detection over
+HTTPS), not that the release itself is trustworthy. Compiling
+programs still links through the system `cc`; the wrapper does
+not bundle a C compiler or OpenSSL.
+
+Release route: `.github/workflows/release.yml` runs on a
+`vX.Y.Z` tag, refuses to build unless the tag matches the CLI,
+compiler, VS Code, and npm pins, builds the three target pairs
+(Linux arm64 cross via `gcc-aarch64-linux-gnu`, Android arm64 via
+the runner NDK clang, API 24), packages each with
+`scripts/package-release.py` (deterministic zip: fixed timestamp,
+exactly the pair, mode 755), writes `SHA256SUMS`, smoke-tests the
+linux-x64 pair (`version` + hello), and creates/updates the
+GitHub release. Maintainer order is deliberate: push, tag
+`v1.0.0`, wait for the release assets, verify them, then
+`npm publish` from `npm/` — so `npx grass-lang` never resolves to
+a wrapper whose release does not exist yet.
+
+Verification for this section: Node wrapper tests 5/5 (target
+contract, checksum parsing, zip pair-only extraction incl. a
+path-entry rejection, verified install + offline cache, checksum
+mismatch refusal). End-to-end locally: the real linux-x64 pair
+packaged by `package-release.py` (3.9 MB zip, byte-identical hash
+across two packaging runs), served over a local HTTP server, and
+installed through the wrapper — `version` reports grass/grassc
+1.0.0, `run examples/hello.grass` prints Hello, Grass, and a
+second run with the server unreachable uses the cache.
+`npm pack --dry-run` ships exactly 5 files (bin, lib, README,
+LICENSE, package.json; 6.3 kB). `cargo check` for
+aarch64-linux-android passes; the Android pair is NOT linked or
+run here (no NDK in this VM), and linux-arm64 is not built here —
+both are first proven by the release workflow run itself, which
+has not happened yet. No tag, GitHub release, or npm publish was
+done in this section.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. The existing version
+test now also pins the npm package name/version/bin and the
+wrapper/workflow/packager target contract. Phone v1.0.0 NOT
+VERIFIED: expect banner v1.0.0, Rust 338, Go 87, harness
+618/618 rss.

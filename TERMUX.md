@@ -477,6 +477,15 @@ allowlist), LSP notebookDocument capability checked.
 Phone v3.29.5 NOT VERIFIED (425 tests + 618-program
 harness; expect banner v3.29.5, Rust 338, Go 87,
 harness 618/618 `rss`).
+v1.0.0 restarts the public release line at the same surface
+(BUILD-REPORT §105) and adds the npm route: with
+`pkg install nodejs clang`, `npx grass-lang run hello.grass`
+downloads the android-arm64 pair from the GitHub release,
+verifies its SHA256, and caches it under
+`~/.cache/grass-lang/1.0.0/android-arm64`. The from-source
+steps above are unchanged. Phone v1.0.0 NOT VERIFIED (425
+tests + 618-program harness; expect banner v1.0.0, Rust
+338, Go 87, harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the
