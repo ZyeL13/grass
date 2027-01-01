@@ -1,0 +1,126 @@
+name: Release
+
+# Tag-driven release: pushing vX.Y.Z builds the prebuilt pairs the
+# npm wrapper (npm/) downloads, checksums them into SHA256SUMS, and
+# publishes a GitHub release. npm itself is published manually after
+# the release exists, so `npx grass-lang` never points at assets
+# that are not there yet.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: build release archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: cmd/grass/go.mod
+          cache: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-21
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-linux-android
+
+      - name: Verify tag matches every version pin
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(awk -F'"' '/^version = / { print $2; exit }' compiler/Cargo.toml)"
+          go_version="$(awk -F'"' '/^const version = / { print $2; exit }' cmd/grass/main.go)"
+          npm_version="$(python3 -c 'import json; print(json.load(open("npm/package.json"))["version"])')"
+          vscode_version="$(python3 -c 'import json; print(json.load(open("editors/vscode/package.json"))["version"])')"
+          echo "tag=$version cargo=$cargo_version go=$go_version npm=$npm_version vscode=$vscode_version"
+          test "$version" = "$cargo_version"
+          test "$version" = "$go_version"
+          test "$version" = "$npm_version"
+          test "$version" = "$vscode_version"
+
+      - name: Build release archives
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist staging
+
+          build_pair() {
+            asset_target="$1"
+            rust_target="$2"
+            goos="$3"
+            goarch="$4"
+            cargo build --release --manifest-path compiler/Cargo.toml --target "$rust_target"
+            mkdir -p "staging/$asset_target"
+            cp "compiler/target/$rust_target/release/grassc" "staging/$asset_target/grassc"
+            (cd cmd/grass && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "../../staging/$asset_target/grass" .)
+            python3 scripts/package-release.py \
+              --version "$version" \
+              --target "$asset_target" \
+              --grass "staging/$asset_target/grass" \
+              --grassc "staging/$asset_target/grassc" \
+              --out-dir dist
+          }
+
+          build_pair linux-x64 x86_64-unknown-linux-gnu linux amd64
+
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          build_pair linux-arm64 aarch64-unknown-linux-gnu linux arm64
+          unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER CC_aarch64_unknown_linux_gnu
+
+          ndk="${ANDROID_NDK_HOME:-}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            ndk="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          test -n "$ndk" && test -d "$ndk"
+          android_cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$android_cc"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$android_cc"
+          export CC_aarch64_linux_android="$android_cc"
+          build_pair android-arm64 aarch64-linux-android android arm64
+
+          (cd dist && sha256sum grass-v"$version"-*.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Smoke test the linux-x64 pair
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p smoke
+          python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall("smoke")' \
+            "dist/grass-v$version-linux-x64.zip"
+          chmod +x smoke/grass smoke/grassc
+          GRASS_GRASSC="$PWD/smoke/grassc" ./smoke/grass version
+          GRASS_GRASSC="$PWD/smoke/grassc" ./smoke/grass run examples/hello.grass
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          notes="Grass v$version. Install with \`npx grass-lang\` or \`npm install -g grass-lang\`, or download a prebuilt pair below and verify it against SHA256SUMS. Targets: linux-x64, linux-arm64, android-arm64 (Termux). Compiling programs still needs the system C compiler (Termux: pkg install clang; HTTP programs also pkg install openssl ca-certificates)."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS \
+              --title "Grass v$version" \
+              --notes "$notes"
+          fi
