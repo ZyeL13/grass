@@ -466,7 +466,10 @@ stripped scan), LSP capability depth, wasm
 stack-overflow trap label, CLI closed-pipe exit.
 Phone v3.29.4 NOT VERIFIED (425 tests + 618-program
 harness; expect banner v3.29.4, Rust 338, Go 87,
-harness 618/618 `rss`).
+harness 618/618 `rss`). Docs site (no bump,
+BUILD-REPORT §103): structured guide in `docs/`,
+Docsify-rendered for GitHub Pages (`main` + `/docs`);
+the phone steps above are unchanged.
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

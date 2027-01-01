@@ -75,6 +75,18 @@ Current version: **v3.29.4**. Repo:
 https://github.com/ZyeL13/grass — clone it, `cd grass`, and
 `./scripts/build-termux.sh` (phone) or `./scripts/test.sh` (tests).
 
+**Documentation:** the structured guide lives in
+[`docs/`](docs/README.md) — [getting started](docs/getting-started.md),
+[language guide](docs/language-guide.md),
+[automation guide](docs/automation-guide.md),
+[examples](docs/examples.md),
+[CLI](docs/reference/cli.md) / [builtin](docs/reference/builtins.md) /
+[grammar](docs/reference/grammar.md) reference,
+[tooling](docs/tooling.md), [honest limits](docs/limits.md), and
+[architecture and evidence](docs/architecture.md). This README
+stays the front page and the long-form record; `docs/` organises
+the same material by what a reader is trying to do.
+
 **v3.0.0 declares the current surface stable and usable.** The
 grammar and builtin set as of the usable pack (v2.4.0: args/env/
 file/sleep/string builtins, custom HTTP headers, on top of maps,
@@ -2019,6 +2031,7 @@ the identity itself:
 ```
 grass/
 ├── README.md            this file
+├── docs/                structured guide + reference (docs/README.md)
 ├── TERMUX.md            exact phone steps
 ├── ROADMAP.md           principles, pipeline, version plan
 ├── BUILD-REPORT.md      what was actually verified, and how

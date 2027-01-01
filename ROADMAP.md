@@ -1065,7 +1065,16 @@ trap, command report selamat dari pipe tertutup.
 v3.29.4 belum terverifikasi (expect banner v3.29.4,
 Rust 338, Go 87, harness 618/618 rss). Detail: §102.
 
-**Yang belum:** verifikasi HP v3.29.4;
+**Docs site (tanpa bump, §103):** panduan terstruktur di
+`docs/` (getting started, language/automation guide,
+examples, reference CLI/builtins/grammar, tooling, honest
+limits, architecture) dirender Docsify tanpa build step
+untuk GitHub Pages (source `main` + folder `/docs`,
+`.nojekyll`); README tetap front page + record panjang.
+425 tes (338 Rust + 87 Go), harness 618/618. Detail: §103.
+
+**Yang belum:** verifikasi HP v3.29.4; aktifkan GitHub
+Pages di settings repo (source `main` + `/docs`);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

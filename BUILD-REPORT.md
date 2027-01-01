@@ -6717,3 +6717,68 @@ harness 618/618 VA + forced RSS, leak-allowed 0.
 Phone v3.29.3 GREEN scoped (audit screenshot).
 Phone v3.29.4 NOT VERIFIED: expect banner v3.29.4,
 Rust 338, Go 87, harness 618/618 rss.
+
+## 103. Docs site — structured guide on GitHub Pages (no bump)
+
+Docs-only, no version bump (still v3.29.4): the README had
+grown into the front page, the tour, the reference, and the
+record in one 2,000-line file. The material is now also
+organised as a structured guide under `docs/`, rendered as a
+website by Docsify with no build step:
+
+- `docs/README.md` — index, reading paths, the idea in one
+  page, how to preview and publish the site.
+- `docs/getting-started.md` — Termux and Linux install, first
+  program, first real script, REPL/watch, verifying a build.
+- `docs/language-guide.md` — functions, bindings, values,
+  arrays, maps, sharing/clone, floats, strings, JSON, error
+  values, modules/visibility.
+- `docs/automation-guide.md` — args/env, files, HTTPS, exec,
+  time, the monitor pattern, scheduling.
+- `docs/examples.md` — every program in `examples/`, what it
+  shows, how to run it, what it needs.
+- `docs/reference/cli.md`, `docs/reference/builtins.md`,
+  `docs/reference/grammar.md` — commands and exit codes, every
+  builtin with shape and bounds, exact syntax.
+- `docs/tooling.md` — formatter, cached tests, lockfile,
+  local-first registry, doc generator, editors/LSP, watch,
+  REPL replay, WASM host contract, contract verifier.
+- `docs/limits.md` — refusals, language/runtime/outside-world/
+  tooling/evidence limits, collected in one place.
+- `docs/architecture.md` — Go shell / Rust brain, backends,
+  embedded C runtimes and their cache, types and exact
+  reference counting, safety discipline, evidence, layout.
+
+Site mechanics: `docs/index.html` is the Docsify shell
+(pinned major `docsify@4` from jsDelivr, core + search plugin
+only, no `package.json`, no bundler), `docs/_sidebar.md` and
+`docs/_navbar.md` are the navigation, and `docs/.nojekyll`
+keeps GitHub Pages from running Jekyll over the Markdown.
+Publishing is Pages source "Deploy from a branch", `main`,
+folder `/docs` — a repository setting, stated in
+`docs/README.md`; the tree alone cannot switch it on, and no
+workflow file is added for it. Links that leave `docs/` point
+at the GitHub blob/tree URLs so they resolve both on the site
+and in the repo; docs-internal links stay relative. The
+README links the guide near the top and lists `docs/` in the
+layout; the README remains the front page and long-form
+record, and where a doc and the code disagree the code and
+its tests win.
+
+Verification for this section: every complete-program
+`grass` code block in `docs/` compiles with the release
+`grassc` (the two module snippets compile against stub
+modules with the shapes the text describes); internal links
+and anchors resolve; the site serves locally
+(`python3 -m http.server --directory docs`) with the shell,
+sidebar, navbar, and pages returning 200; the three CDN
+assets return 200. Example outputs in `docs/examples.md`
+were taken from compiling and running the examples, not
+copied from older docs; network/key examples are labelled
+as not run. Live GitHub Pages behaviour is NOT claimed: it
+starts when the repository setting is enabled.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go), harness
+618/618 VA + forced RSS, leak-allowed 0. Phone v3.29.4 NOT
+VERIFIED: expect banner v3.29.4, Rust 338, Go 87, harness
+618/618 rss.

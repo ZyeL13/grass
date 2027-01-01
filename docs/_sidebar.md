@@ -1,0 +1,20 @@
+- [Grass documentation](README.md)
+- **Start**
+  - [Getting started](getting-started.md)
+  - [Language guide](language-guide.md)
+  - [Automation guide](automation-guide.md)
+  - [Examples](examples.md)
+- **Reference**
+  - [CLI](reference/cli.md)
+  - [Builtins](reference/builtins.md)
+  - [Grammar](reference/grammar.md)
+- **Project**
+  - [Tooling](tooling.md)
+  - [Honest limits](limits.md)
+  - [Architecture and evidence](architecture.md)
+- **Records**
+  - [README](https://github.com/ZyeL13/grass/blob/main/README.md)
+  - [Termux steps](https://github.com/ZyeL13/grass/blob/main/TERMUX.md)
+  - [Roadmap](https://github.com/ZyeL13/grass/blob/main/ROADMAP.md)
+  - [Build report](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md)
+  - [Ownership foundation](https://github.com/ZyeL13/grass/blob/main/OWNERSHIP-FOUNDATION.md)

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Grass — Memory safe. Developer sane. Touch grass.</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0">
+  <meta name="description" content="Grass is a compiled scripting language for automation on Android/Termux. Exact reference counting, inferred types, HTTPS that refuses to be unsafe, honest limits.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌱</text></svg>">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@4/lib/themes/vue.css">
+  <style>
+    :root {
+      --grass-green: #2f7d4f;
+      --grass-sage: #b6d9a5;
+      --grass-ink: #1c2b21;
+      --grass-muted: #5c6f61;
+      --theme-color: var(--grass-green);
+    }
+    body { color: var(--grass-ink); }
+    .sidebar { background: #f4f8f2; border-right: 1px solid #dce8d8; }
+    .sidebar-nav li.active > a { color: var(--grass-green); border-right: 2px solid var(--grass-green); font-weight: 600; }
+    .sidebar-nav a:hover { color: var(--grass-green); text-decoration: none; }
+    .app-name-link { color: var(--grass-ink) !important; font-weight: 700; letter-spacing: -0.02em; }
+    .markdown-section { max-width: 860px; }
+    .markdown-section h1, .markdown-section h2, .markdown-section h3 { color: var(--grass-ink); letter-spacing: -0.015em; }
+    .markdown-section h2 { border-bottom: 1px solid #dce8d8; padding-bottom: 0.3em; }
+    .markdown-section a { color: var(--grass-green); }
+    .markdown-section code { background: #eef4ea; color: #245c3a; border-radius: 4px; }
+    .markdown-section pre { background: #14201a; border-radius: 8px; }
+    .markdown-section pre > code { background: transparent; color: #e6f2e2; }
+    .markdown-section blockquote { border-left: 4px solid var(--grass-sage); color: var(--grass-muted); }
+    .markdown-section table { display: table; width: 100%; }
+    .markdown-section tr:nth-child(2n) { background: #f7faf5; }
+    .search input { background: #fff; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #111b16; color: #e6f2e2; }
+      .sidebar { background: #16241c; border-right-color: #26392d; }
+      .sidebar-nav a, .app-name-link { color: #e6f2e2 !important; }
+      .markdown-section h1, .markdown-section h2, .markdown-section h3,
+      .markdown-section strong { color: #f2f8ef; }
+      .markdown-section h2 { border-bottom-color: #26392d; }
+      .markdown-section code { background: #1d2f24; color: var(--grass-sage); }
+      .markdown-section tr:nth-child(2n) { background: #16241c; }
+      .markdown-section th, .markdown-section td { border-color: #26392d; }
+      .search input { background: #1d2f24; color: #e6f2e2; }
+    }
+  </style>
+</head>
+<body>
+  <div id="app">Loading Grass documentation…</div>
+  <script>
+    window.$docsify = {
+      name: '🌱 Grass',
+      repo: 'https://github.com/ZyeL13/grass',
+      homepage: 'README.md',
+      loadSidebar: true,
+      loadNavbar: true,
+      subMaxLevel: 2,
+      auto2top: true,
+      relativePath: true,
+      search: {
+        paths: 'auto',
+        placeholder: 'Search the docs',
+        noData: 'No matches.',
+        depth: 3
+      },
+      pagination: false
+    };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@4/lib/docsify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@4/lib/plugins/search.min.js"></script>
+</body>
+</html>
