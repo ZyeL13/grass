@@ -731,6 +731,13 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 			{"inlineValue", 'o'}, {"inlayHint", 'o'},
 			{"diagnostic", 'o'}, {"inlineCompletion", 'o'},
 		}},
+		// Notebook documents are a known group too
+		// (audit LOW): it was absent here, so a
+		// mistyped notebookDocument capability was
+		// accepted as an extension.
+		{"notebookDocument", []capField{
+			{"synchronization", 'o'},
+		}},
 		{"window", []capField{
 			{"workDoneProgress", 'b'}, {"showMessage", 'o'},
 			{"showDocument", 'o'},

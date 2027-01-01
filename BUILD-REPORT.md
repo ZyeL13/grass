@@ -6782,3 +6782,65 @@ Counts unchanged: 425 tests (338 Rust + 87 Go), harness
 618/618 VA + forced RSS, leak-allowed 0. Phone v3.29.4 NOT
 VERIFIED: expect banner v3.29.4, Rust 338, Go 87, harness
 618/618 rss.
+
+## 104. v3.29.5 — env gate as a class property, LSP notebook cap
+
+The v3.29.4 fix-round audit (PASS WITH WARNINGS, phone
+NOT VERIFIED) named the pattern plainly: enumeration was
+not converging. Five new MEDIUM siblings slipped the
+name list — an underscore separator inside a unicode
+escape spelling a banned name, a byte/C raw string whose
+contents opened a comment that swallowed the mutation
+after it, a macro alias for inline assembly and the
+naked-asm macro, more sibling primitives, and code
+pulled in by manifest location (path dependency, build
+script, relocated bin) that no source scan reads. Two
+LOWs: the LSP notebookDocument capability group was
+unchecked, and primitives were token-only where the
+mutation names also got the stripped scan.
+
+The gate is now a class property instead of a longer
+list:
+
+- Macro invocations are allowlisted to what this
+  compiler actually uses (assert family, vec, format,
+  matches, panic, unreachable, print family, env,
+  include_str, concat, the one allowlisted inclusion,
+  the local advance definition). An aliased asm, a
+  naked-asm macro or an inclusion alias is an unknown
+  name and fails by construction. Keywords cannot name
+  a macro, so `if !(...)` negation is not an invocation.
+- Attributes are allowlisted (test, derive, cfg, allow,
+  should_panic), so a conditional attribute wrapper
+  carrying a module path fails by construction.
+- The unsafe and foreign-function keywords are banned
+  outright: this compiler has neither, so every FFI or
+  dynamic-lookup primitive is unreachable whatever it
+  is called, sibling or not. These checks run on a
+  code-only view (string/char contents blanked) so
+  samples inside literals cannot trip them.
+- Primitives get the stripped scan like the mutation
+  names, so an assembled primitive name fails too.
+- Escape decoding accepts underscore separators inside
+  unicode escapes, and comment stripping recognises
+  every raw-string prefix (plain, byte, C).
+- The manifest is validated against an allowlist:
+  known sections and keys only, dependencies are plain
+  registry version strings (a table value can carry
+  path/git), the one bin is exactly src/main.rs, and
+  no build script, cargo config or toolchain pin may
+  sit in the crate or the repository root.
+
+Every audit spelling is pinned as a sample in the gate
+test, manifest samples included; ordinary env reads, a
+C preprocessor line, comment prose and the allowlisted
+inclusion stay clean. The LSP notebookDocument group
+and its synchronization subfield are shape-checked
+like every other capability group, pinned in the
+strict-initialize test.
+
+Counts unchanged: 425 tests (338 Rust + 87 Go),
+harness 618/618 VA + forced RSS, leak-allowed 0.
+Phone v3.29.4 NOT VERIFIED. Phone v3.29.5 NOT
+VERIFIED: expect banner v3.29.5, Rust 338, Go 87,
+harness 618/618 rss.

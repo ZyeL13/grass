@@ -1,4 +1,4 @@
-# Grass for VS Code (v3.29.4)
+# Grass for VS Code (v3.29.5)
 
 VS Code extension for `.grass` files: TextMate
 syntax highlighting
@@ -28,12 +28,12 @@ locally, either way:
 # Extensions view -> ... -> Install from VSIX
 cd editors/vscode
 npx @vscode/vsce package
-code --install-extension grass-3.29.4.vsix
+code --install-extension grass-3.29.5.vsix
 
 # Option B: copy the folder into your extensions dir
 # (VS Code picks it up on restart; the folder name
 # must be <publisher>.<name>-<version>)
-cp -r editors/vscode ~/.vscode/extensions/zyel.grass-3.29.4
+cp -r editors/vscode ~/.vscode/extensions/zyel.grass-3.29.5
 ```
 
 Highlighting covers: control/declaration/boolean

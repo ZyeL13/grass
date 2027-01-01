@@ -469,7 +469,14 @@ harness; expect banner v3.29.4, Rust 338, Go 87,
 harness 618/618 `rss`). Docs site (no bump,
 BUILD-REPORT §103): structured guide in `docs/`,
 Docsify-rendered for GitHub Pages (`main` + `/docs`);
-the phone steps above are unchanged.
+the phone steps above are unchanged. v3.29.5 closes
+the v3.29.4 fix-round findings (BUILD-REPORT §104):
+env gate as a class property (macro/attribute
+allowlists, unsafe/foreign keywords banned, manifest
+allowlist), LSP notebookDocument capability checked.
+Phone v3.29.5 NOT VERIFIED (425 tests + 618-program
+harness; expect banner v3.29.5, Rust 338, Go 87,
+harness 618/618 `rss`).
 Note every program runs
 `main` on a dedicated-stack pthread — if that misbehaves on
 bionic, recursion past the inline budget (derived from the

@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v3.29.4), supaya jelas mana yang
+dengan status jujur per versi terakhir (v3.29.5), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
 Prinsip yang mengikat semua tahap:
@@ -1073,8 +1073,16 @@ untuk GitHub Pages (source `main` + folder `/docs`,
 `.nojekyll`); README tetap front page + record panjang.
 425 tes (338 Rust + 87 Go), harness 618/618. Detail: §103.
 
-**Yang belum:** verifikasi HP v3.29.4; aktifkan GitHub
-Pages di settings repo (source `main` + `/docs`);
+**v3.29.5 — fix-round audit fix:** gate env jadi class
+property (allowlist macro/attribute, keyword unsafe/
+foreign dilarang, manifest allowlist, escape underscore
++ raw-string prefix dikenali, primitive ikut
+stripped-scan); capability notebookDocument LSP dicek
+bentuknya. 425 tes (338 Rust + 87 Go), harness 618/618.
+HP v3.29.5 belum terverifikasi (expect banner v3.29.5,
+Rust 338, Go 87, harness 618/618 rss). Detail: §104.
+
+**Yang belum:** verifikasi HP v3.29.5;
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

@@ -15,7 +15,7 @@ same material by what a reader is trying to do, and link back to
 the README, [BUILD-REPORT.md](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md), and
 [ROADMAP.md](https://github.com/ZyeL13/grass/blob/main/ROADMAP.md) where the evidence lives.
 
-Current version: **v3.29.4**. The surface declared stable at
+Current version: **v3.29.5**. The surface declared stable at
 v3.0.0 stays stable across the 3.x line: programs written against
 v3.0.0 keep compiling and meaning the same thing, additions may
 land in minor versions, and any breaking change to grammar,

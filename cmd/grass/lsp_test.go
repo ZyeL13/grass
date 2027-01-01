@@ -440,6 +440,11 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 		39: {"capabilities": map[string]any{"workspace": map[string]any{"applyEdit": "yes"}}},
 		40: {"capabilities": map[string]any{"general": map[string]any{"positionEncodings": []any{5}}}},
 		41: {"capabilities": map[string]any{"window": map[string]any{"showMessage": true}}},
+		// Notebook cap (v3.29.5): the notebookDocument
+		// group and its synchronization subfield carry
+		// their declared shapes like every other group.
+		43: {"capabilities": map[string]any{"notebookDocument": 5}},
+		44: {"capabilities": map[string]any{"notebookDocument": map[string]any{"synchronization": true}}},
 	} {
 		strict = append(strict, lspFrame(t, lspRequest(id, "initialize", params))...)
 	}
@@ -466,7 +471,7 @@ func TestLSPMalformedOversizeAndLifecycle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("strict initialize exit code %d, want 0", code)
 	}
-	for _, id := range []float64{21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 38, 39, 40, 41} {
+	for _, id := range []float64{21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 38, 39, 40, 41, 43, 44} {
 		if got := lspErrorCode(t, lspByID(msgs, id)); got != lspErrInvalidParams {
 			t.Fatalf("initialize id %v code %v, want %d", id, got, lspErrInvalidParams)
 		}

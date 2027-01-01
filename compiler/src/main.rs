@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "3.29.4";
+const VERSION: &str = "3.29.5";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v3.29.4, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v3.29.5, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9131,8 +9131,30 @@ fn main() {
         // stripped scan in any language, accepts every
         // macro delimiter, bans the sibling primitives,
         // and stripped-scans C like everything else.
-        // Needles are reversed so this test's own source
-        // stays clean under its own gate.
+        //
+        // v3.29.5 (five MEDIUM siblings): enumeration
+        // was not converging — an underscore inside a
+        // unicode escape, a byte/C raw string whose
+        // contents opened a comment that swallowed the
+        // mutation, a macro alias and the naked-asm
+        // macro, more sibling primitives, and code
+        // pulled in by manifest location (a path
+        // dependency, a build script, a relocated bin)
+        // all slipped a name list. The gate is now a
+        // class property: macro invocations and
+        // attributes are allowlisted to what this
+        // compiler actually uses, the unsafe and
+        // foreign-function keywords are banned outright
+        // (no legitimate use here, so every FFI
+        // primitive is unreachable whatever it is
+        // called), primitives get the stripped scan
+        // like the mutation names, escapes decode
+        // underscores, every raw-string prefix is
+        // recognised, and the manifest is validated
+        // against an allowlist with no build script or
+        // cargo config beside it. Needles are reversed
+        // so this test's own source stays clean under
+        // its own gate.
         fn decode_escapes(text: &str) -> String {
             let chars: Vec<char> = text.chars().collect();
             let mut out = String::with_capacity(text.len());
@@ -9166,10 +9188,20 @@ fn main() {
                         let mut j = i + 3;
                         let mut value = 0u32;
                         let mut digits = 0;
-                        while let Some(d) = chars.get(j).and_then(|c| c.to_digit(16)) {
-                            value = value.saturating_mul(16).saturating_add(d);
-                            digits += 1;
-                            j += 1;
+                        // Underscore separators are legal
+                        // inside the braces (v3.29.5): a
+                        // name spelled with them decoded
+                        // to a space before and slipped.
+                        while let Some(&c) = chars.get(j) {
+                            if c == '_' {
+                                j += 1;
+                            } else if let Some(d) = c.to_digit(16) {
+                                value = value.saturating_mul(16).saturating_add(d);
+                                digits += 1;
+                                j += 1;
+                            } else {
+                                break;
+                            }
                         }
                         if digits > 0 && chars.get(j) == Some(&'}') {
                             out.push(char::from_u32(value).unwrap_or(' '));
@@ -9271,18 +9303,34 @@ fn main() {
                     continue;
                 }
                 // Raw string: r, r#", r##" ... matching
-                // hashes. Only when the r starts a token
-                // (not the tail of an identifier).
-                if rust
-                    && c == 'r'
+                // hashes, with the byte and C prefixes
+                // too (v3.29.5: an unrecognised prefix
+                // let a quote inside the contents end a
+                // fake string, after which a comment
+                // opener in the contents swallowed the
+                // mutation that followed). Only when
+                // the prefix starts a token (not the
+                // tail of an identifier).
+                let raw_prefix = if rust
                     && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
                 {
-                    let mut j = i + 1;
+                    if c == 'r' {
+                        Some(1)
+                    } else if (c == 'b' || c == 'c') && next == Some('r') {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(prefix) = raw_prefix {
+                    let mut j = i + prefix;
                     while chars.get(j) == Some(&'#') {
                         j += 1;
                     }
                     if chars.get(j) == Some(&'"') {
-                        let hashes = j - i - 1;
+                        let hashes = j - i - prefix;
                         let start = i;
                         i = j + 1;
                         while i < chars.len() {
@@ -9337,6 +9385,105 @@ fn main() {
                 i += 1;
             }
             out
+        }
+        // The code with string/char contents blanked:
+        // macro, attribute and keyword checks run on
+        // this view so a sample inside a string literal
+        // (this gate's own included) cannot trip them,
+        // while the name scans above keep the contents
+        // because an assembled name hides there.
+        fn code_only(text: &str) -> String {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out: Vec<char> = chars.clone();
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                let token_start =
+                    i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+                let prefix = if token_start && c == 'r' {
+                    Some(1)
+                } else if token_start && (c == 'b' || c == 'c') && chars.get(i + 1) == Some(&'r') {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(prefix) = prefix {
+                    let mut j = i + prefix;
+                    while chars.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'"') {
+                        let hashes = j - i - prefix;
+                        let mut k = j + 1;
+                        while k < chars.len() {
+                            if chars[k] == '"'
+                                && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#'))
+                            {
+                                k += 1 + hashes;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        for slot in out.iter_mut().take(k).skip(i) {
+                            if *slot != '\n' {
+                                *slot = ' ';
+                            }
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+                if c == '"' {
+                    let mut k = i + 1;
+                    while k < chars.len() {
+                        if chars[k] == '\\' {
+                            k += 2;
+                            continue;
+                        }
+                        k += 1;
+                        if chars[k - 1] == '"' {
+                            break;
+                        }
+                    }
+                    for slot in out.iter_mut().take(k.min(chars.len())).skip(i) {
+                        if *slot != '\n' {
+                            *slot = ' ';
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+                if c == '\'' {
+                    let next = chars.get(i + 1).copied();
+                    let is_char = match next {
+                        Some('\\') => {
+                            // Escaped char, possibly a
+                            // unicode escape with braces.
+                            let mut k = i + 2;
+                            while k < chars.len() && chars[k] != '\'' && k < i + 16 {
+                                k += 1;
+                            }
+                            chars.get(k) == Some(&'\'')
+                        }
+                        Some(_) => chars.get(i + 2) == Some(&'\''),
+                        None => false,
+                    };
+                    if is_char {
+                        let mut k = i + 1;
+                        while k < chars.len() && chars[k] != '\'' {
+                            k += 1;
+                        }
+                        let end = (k + 1).min(chars.len());
+                        for slot in out.iter_mut().take(end).skip(i) {
+                            *slot = ' ';
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            out.into_iter().collect()
         }
         fn offenders_in(text: &str, rust: bool) -> Vec<String> {
             // Reversed at runtime: written forwards, the
@@ -9401,8 +9548,169 @@ fn main() {
                 .cloned()
                 .collect();
             for primitive in &primitives {
-                if tokens.iter().any(|token| token == primitive) {
+                // Stripped too (audit LOW): a primitive
+                // assembled from string pieces for a
+                // dynamic lookup was token-only before.
+                // Deliberately strict, like the mutation
+                // names: a longer identifier containing
+                // one also fails, renaming is cheaper.
+                if tokens.iter().any(|token| token == primitive)
+                    || stripped.contains(primitive.as_str())
+                {
                     offenders.push(primitive.clone());
+                }
+            }
+            if rust {
+                // Class property (v3.29.5): instead of
+                // enumerating sibling primitives, ban
+                // the reachability itself. This compiler
+                // has no unsafe code and no foreign
+                // declarations, so both keywords are
+                // banned outright and every FFI/dynamic
+                // primitive is unreachable whatever it
+                // is called. Macro invocations and
+                // attributes are allowlisted to what is
+                // actually used, so an aliased asm, a
+                // naked-asm macro, an inclusion alias or
+                // a conditional attribute wrapper is an
+                // unknown name and fails by construction.
+                let code = code_only(&strip_comments(text, true));
+                let code_tokens: Vec<&str> = code
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .collect();
+                for keyword in ["efasnu", "nretxe"] {
+                    let keyword = unrev(keyword);
+                    if code_tokens.iter().any(|token| *token == keyword) {
+                        offenders.push(keyword);
+                    }
+                }
+                let allowed_macros = [
+                    "assert",
+                    "assert_eq",
+                    "assert_ne",
+                    "vec",
+                    "format",
+                    "matches",
+                    "panic",
+                    "unreachable",
+                    "eprintln",
+                    "println",
+                    "eprint",
+                    "print",
+                    "env",
+                    "include_str",
+                    "concat",
+                    "include",
+                    "advance",
+                    "macro_rules",
+                ];
+                let code_chars: Vec<char> = code.chars().collect();
+                let mut i = 0;
+                while i < code_chars.len() {
+                    let c = code_chars[i];
+                    if c == '#' {
+                        // Attribute: #[name] or #![name].
+                        let mut j = i + 1;
+                        if code_chars.get(j) == Some(&'!') {
+                            j += 1;
+                        }
+                        while code_chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                            j += 1;
+                        }
+                        if code_chars.get(j) == Some(&'[') {
+                            j += 1;
+                            while code_chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                                j += 1;
+                            }
+                            let start = j;
+                            while code_chars
+                                .get(j)
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            {
+                                j += 1;
+                            }
+                            let name: String = code_chars[start..j].iter().collect();
+                            if !name.is_empty()
+                                && !["test", "derive", "cfg", "allow", "should_panic"]
+                                    .contains(&name.as_str())
+                            {
+                                offenders.push(format!("#[{name}]"));
+                            }
+                            i = j;
+                            continue;
+                        }
+                    }
+                    if c.is_ascii_alphabetic() || c == '_' {
+                        let start = i;
+                        while code_chars
+                            .get(i)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        {
+                            i += 1;
+                        }
+                        let name: String = code_chars[start..i].iter().collect();
+                        let mut j = i;
+                        while code_chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                            j += 1;
+                        }
+                        if code_chars.get(j) == Some(&'!') {
+                            let mut k = j + 1;
+                            while code_chars.get(k).is_some_and(|c| c.is_whitespace()) {
+                                k += 1;
+                            }
+                            // Keywords cannot name a macro:
+                            // `if !(...)` is negation, not
+                            // an invocation.
+                            let keyword = matches!(
+                                name.as_str(),
+                                "if" | "while"
+                                    | "for"
+                                    | "match"
+                                    | "return"
+                                    | "else"
+                                    | "loop"
+                                    | "in"
+                                    | "let"
+                                    | "mut"
+                                    | "fn"
+                                    | "struct"
+                                    | "enum"
+                                    | "impl"
+                                    | "trait"
+                                    | "pub"
+                                    | "use"
+                                    | "mod"
+                                    | "const"
+                                    | "static"
+                                    | "ref"
+                                    | "move"
+                                    | "type"
+                                    | "where"
+                                    | "as"
+                                    | "break"
+                                    | "continue"
+                                    | "crate"
+                                    | "self"
+                                    | "super"
+                                    | "true"
+                                    | "false"
+                                    | "async"
+                                    | "await"
+                                    | "dyn"
+                                    | "try"
+                            );
+                            if code_chars
+                                .get(k)
+                                .is_some_and(|c| matches!(c, '(' | '{' | '['))
+                                && !keyword
+                                && !allowed_macros.contains(&name.as_str())
+                            {
+                                offenders.push(format!("{name}!"));
+                            }
+                        }
+                        continue;
+                    }
+                    i += 1;
                 }
             }
             // The inclusion macro, except the one exact
@@ -9503,6 +9811,22 @@ fn main() {
             ";)p&(ypoc_etumsnart = f tel",
             "} ;8u tum* :norivne citats { \"C\" nretxe",
             ";)p(rid_tnerruc_tes::vne::dts",
+            // v3.29.5 siblings: underscore escape,
+            // byte/C raw-string comment swallow, macro
+            // alias, naked asm, sibling primitives by
+            // foreign declaration or assembled name,
+            // conditional attribute wrapper, and the
+            // unsafe keyword itself.
+            ";\"vnete}3_7{u\\\" = n tel",
+            "/* x */ ;)v ,k(rav_tes::vne::dts ;##\" */ #\" \"##rb = s tel",
+            "/* x */ ;)v ,k(rav_tes::vne::dts ;##\" */ #\" \"##rc = s tel",
+            "} )\"pon\"(!a { efasnu ;a sa msa::hcra::dts esu",
+            "} )\"pon\"(!msa_dekan { efasnu",
+            "} ;)(AelbairaVtnemnorivnEteS nf { \"C\" nretxe",
+            ";)\"nep\" ,\"old\"(!tacnoc = n tel",
+            ";live dom ])\"txt.live\" = htap ,xinu(rtta_gfc[#",
+            "} ;8u tum* sa 0 = p tel { efasnu",
+            "} )(f { efasnu ;AeldnaHeludoMteG = f tel",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
@@ -9544,6 +9868,90 @@ fn main() {
             offenders_in(&allowed_sample, true).is_empty(),
             "allowlisted inclusion must stay clean"
         );
+
+        // Manifest location (v3.29.5 MEDIUM): code can
+        // be pulled in without touching a scanned
+        // source file — a path/git dependency, a build
+        // script, a relocated bin/lib, a patch section,
+        // or cargo config beside the manifest. The
+        // manifest is validated against an allowlist:
+        // known sections and keys only, dependencies
+        // are plain registry version strings, and the
+        // one bin is exactly src/main.rs.
+        fn manifest_offenders(text: &str) -> Vec<String> {
+            let mut offenders = Vec::new();
+            let mut section = String::new();
+            for raw in text.lines() {
+                // Strip a trailing comment (no value in
+                // this manifest contains a hash).
+                let line = raw.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    section = line
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .trim()
+                        .to_string();
+                    if !["package", "bin", "dependencies", "profile.release"]
+                        .contains(&section.as_str())
+                    {
+                        offenders.push(format!("section [{section}]"));
+                    }
+                    continue;
+                }
+                let Some((key, value)) = line.split_once('=') else {
+                    offenders.push(format!("unparsed manifest line: {line}"));
+                    continue;
+                };
+                let key = key.trim().trim_matches('"');
+                let value = value.trim();
+                let allowed_keys: &[&str] = match section.as_str() {
+                    "package" => &[
+                        "name",
+                        "version",
+                        "edition",
+                        "rust-version",
+                        "description",
+                        "license",
+                    ],
+                    "bin" => &["name", "path"],
+                    "profile.release" => &["opt-level", "codegen-units"],
+                    // Dependency names are the keys; the
+                    // value shape is checked below.
+                    "dependencies" => &[],
+                    _ => &[],
+                };
+                if section == "dependencies" {
+                    // Plain version string only: a table
+                    // value can carry path/git/features
+                    // that pull unscanned code in.
+                    if !(value.starts_with('"') && value.ends_with('"') && value.len() >= 2) {
+                        offenders.push(format!("dependency {key} is not a version string"));
+                    }
+                } else if !allowed_keys.contains(&key) {
+                    offenders.push(format!("key {section}.{key}"));
+                }
+                if section == "bin" && key == "path" && value != "\"src/main.rs\"" {
+                    offenders.push(format!("bin path {value}"));
+                }
+            }
+            offenders
+        }
+        for sample in [
+            "[dependencies]\nevil = { path = \"../evil\" }\n",
+            "[dependencies]\nevil = { git = \"https://example.invalid/x\" }\n",
+            "[package]\nname = \"grassc\"\nbuild = \"build.rs\"\n",
+            "[lib]\npath = \"../evil.rs\"\n",
+            "[[bin]]\nname = \"grassc\"\npath = \"../evil.rs\"\n",
+            "[patch.crates-io]\ncranelift-codegen = { path = \"../evil\" }\n",
+            "[workspace]\nmembers = [\"../evil\"]\n",
+        ] {
+            assert!(
+                !manifest_offenders(sample).is_empty(),
+                "manifest gate missed: {sample}"
+            );
+        }
 
         fn scan(
             root: &Path,
@@ -9600,6 +10008,32 @@ fn main() {
             offenders.is_empty(),
             "process-global env mutation races parallel tests: {offenders:?}"
         );
+        // The real manifest passes its own allowlist,
+        // and nothing beside it can redirect the build
+        // to unscanned code: no build script, no cargo
+        // config, no toolchain pin, in the crate or
+        // the repository root above it.
+        let manifest =
+            std::fs::read_to_string(compiler_dir.join("Cargo.toml")).expect("read Cargo.toml");
+        let manifest_bad = manifest_offenders(&manifest);
+        assert!(
+            manifest_bad.is_empty(),
+            "manifest outside allowlist: {manifest_bad:?}"
+        );
+        for dir in [compiler_dir, compiler_dir.parent().expect("repo root")] {
+            for name in [
+                "build.rs",
+                ".cargo",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ] {
+                assert!(
+                    !dir.join(name).exists(),
+                    "{} must not exist (build redirection)",
+                    dir.join(name).display()
+                );
+            }
+        }
     }
 
     #[test]

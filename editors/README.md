@@ -63,8 +63,8 @@ restricted configurations. It is **not published to
 the Marketplace**. Install locally by packaging a
 `.vsix` (`cd editors/vscode && npx @vscode/vsce
 package`, then `code --install-extension
-grass-3.29.4.vsix`) or by copying the folder to
-`~/.vscode/extensions/zyel.grass-3.29.4` and restarting
+grass-3.29.5.vsix`) or by copying the folder to
+`~/.vscode/extensions/zyel.grass-3.29.5` and restarting
 VS Code. Full scope and limits:
 `editors/vscode/README.md`.
 
