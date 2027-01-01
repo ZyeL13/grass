@@ -20,15 +20,18 @@ grass run hello.grass
 
 The npm package is a small, dependency-free wrapper. On first use it
 downloads the matching `grass` + `grassc` pair from the GitHub release
-for the same version and verifies the archive against the SHA256
-pinned inside this package (`pinned-hashes.json`, filled from the
-release before publish; the release `SHA256SUMS` is a cross-check,
-never the sole authority). The verified pair is cached under
+for the same version and verifies the archive and both binaries
+against the SHA256 hashes pinned inside this package
+(`pinned-hashes.json`, copied from the release before publish,
+with publish gated on a complete pin set; the release
+`SHA256SUMS` is a cross-check, never the sole authority). The
+verified pair is cached under
 `~/.cache/grass-lang/<version>/<target>` (or
 `$XDG_CACHE_HOME/grass-lang/...`; set `GRASS_NPM_CACHE_DIR` to choose
-another cache root) with a marker binding version, target, pinned
-archive hash, and both binary hashes — a planted, swapped, or
-symlinked cache entry is reinstalled, never executed. Later runs use
+another cache root) and runs from cache only when both binaries
+still hash to the pinned values — a planted, swapped,
+symlinked, or informed-plant cache entry (forged marker copying
+the public pins) is reinstalled, never executed. Later runs use
 the verified cache and do not download.
 
 Prebuilt targets are Linux x64, Linux arm64, and Android arm64

@@ -164,11 +164,15 @@ Grass grew by audit, and the records are part of the project:
   tag matches the CLI, compiler, VS Code, and npm version pins,
   then packages the matched `grass` + `grassc` pair (ELF
   architecture, loader, and version validated by the packager)
-  for Linux x64, Linux arm64, and Android arm64. The npm
-  wrapper verifies downloads against the archive hash pinned
-  inside the npm package, filled from the release `SHA256SUMS`
-  before the manual npm publish; the same-origin checksum file
-  alone is never trusted.
+  for Linux x64, Linux arm64, and Android arm64, and emits
+  `pinned-hashes.json` (archive + both binary hashes per
+  target). The npm wrapper verifies downloads and the
+  cached pair against those hashes pinned inside the npm
+  package, copied from the release before the manual npm
+  publish, which is gated on a complete pin set; the
+  same-origin checksum file alone is never trusted, and a
+  forged cache marker cannot authenticate planted
+  binaries.
 - **Phone verification**: claimed only from the phone's own
   output, scoped per version. CI green proves the pushed tree;
   it does not prove the phone build, and the docs never merge
@@ -199,6 +203,7 @@ grass/
     ├── build-termux.sh  build + install + run on the phone
     ├── build-wasm-runtime.sh  regenerate the embedded runtime
     ├── package-release.py  deterministic release archive
+    ├── make-pinned-hashes.py  archive+binary pin set
     └── test.sh          cargo test + go test + proof harness
 ```
 

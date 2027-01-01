@@ -21,15 +21,17 @@ grass version
 On first use the wrapper downloads
 `grass-v<version>-<target>.zip` plus `SHA256SUMS` from the
 matching GitHub release and refuses the archive unless its
-SHA256 equals the hash pinned inside the npm package itself
-(the same-origin `SHA256SUMS` is only a cross-check). The
-verified pair is cached under
-`~/.cache/grass-lang/<version>/<target>` (`$XDG_CACHE_HOME` and
-`GRASS_NPM_CACHE_DIR` are honoured) with a marker binding the
-version, target, pinned archive hash, and both binary hashes;
-a planted, swapped, or symlinked cache entry is reinstalled,
-never executed. Later runs use the verified cache and do not
-download. Prebuilt targets are Linux x64, Linux arm64, and
+SHA256, and both extracted binaries' SHA256, equal the
+hashes pinned inside the npm package itself (the
+same-origin `SHA256SUMS` is only a cross-check, and publish
+is gated on a complete pin set). The verified pair is
+cached under `~/.cache/grass-lang/<version>/<target>`
+(`$XDG_CACHE_HOME` and `GRASS_NPM_CACHE_DIR` are honoured);
+a cached pair runs only when both binaries still hash to
+the pinned values, so a planted, swapped, symlinked, or
+informed-plant cache entry (forged marker copying the
+public pins) is reinstalled, never executed. Later runs
+use the verified cache and do not download. Prebuilt targets are Linux x64, Linux arm64, and
 Android arm64 (Termux, where Node comes from `pkg install nodejs`).
 
 The wrapper does not remove the C compiler: Grass links each

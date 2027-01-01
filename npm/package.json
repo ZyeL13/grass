@@ -16,6 +16,7 @@
   "files": [
     "bin/grass.js",
     "lib/run.js",
+    "scripts/check-pins.js",
     "pinned-hashes.json",
     "README.md",
     "LICENSE"
@@ -44,7 +45,9 @@
     "url": "git+https://github.com/ZyeL13/grass.git"
   },
   "scripts": {
+    "check-pins": "node scripts/check-pins.js",
+    "prepublishOnly": "node scripts/check-pins.js && node --test test/run.test.js",
     "test": "node --test test/run.test.js"
   },
-  "version": "1.3.1"
+  "version": "1.3.2"
 }

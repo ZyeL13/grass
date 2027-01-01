@@ -310,9 +310,15 @@ expect banner v1.3.0, Rust 342, Go 87, harness 618/618
 `rss`). v1.3.1 (BUILD-REPORT §109) closes the release/FFI/
 env-gate audit findings; the npm wrapper now requires the
 archive hash pinned in the package and a bound cache marker.
-Phone v1.3.1 NOT VERIFIED (429 tests + 618-program harness;
-expect banner v1.3.1, Rust 342, Go 87, harness 618/618
-`rss`). v3.18.1 fixes the v3.18
+Phone v1.3.1 GREEN scoped (screenshot 2027-01-02: Rust
+342, Go 87, harness 618/618 `rss`, fallback 2/3, 32 KiB
+and hardlink OUT-OF-CLAIM visible). v1.3.2 (BUILD-REPORT
+§110) pins both binary hashes in the npm package (an
+informed cache plant is refused), gates npm publish on a
+complete pin set, and closes the env-gate attribute/
+alias/glob/raw-ident siblings. Phone v1.3.2 NOT VERIFIED
+(429 tests + 618-program harness; expect banner v1.3.2,
+Rust 342, Go 87, harness 618/618 `rss`). v3.18.1 fixes the v3.18
 audit MEDIUM + LOWs (empty-CC cache normalization,
 driver environment hashed, bounded cache lock,
 stale README count; BUILD-REPORT §79). Phone

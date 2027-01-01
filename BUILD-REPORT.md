@@ -7109,3 +7109,70 @@ banner v1.3.1, Rust 342, Go 87, harness 618/618 rss. Live
 release/npm publish still unproven: maintainer order is tag
 v1.3.1, fill npm/pinned-hashes.json from the release
 SHA256SUMS, commit, then npm publish.
+
+## 110. v1.3.2 — audit fix round: informed cache plant, empty pins, env gate
+
+Closes the remaining MEDIUMs from the v1.3.1 audit
+(A-M1-R, A-M2-R, env-gate attribute `::` residual +
+alias/glob/raw-ident siblings), comprehensive by
+mechanism class. Phone v1.3.1 GREEN scoped (screenshot
+2027-01-02: Rust 342, Go 87, harness 618/618 rss,
+fallback 2/3, 32 KiB and hardlink OUT-OF-CLAIM visible).
+
+Informed cache plant (A-M1-R): the v1.3.1 cache check
+compared both binaries against hashes recorded in a
+marker inside the cache directory itself, so a plant
+that knew the public archive pin could forge a
+self-consistent marker and execute. The pin set now
+carries, per target, the archive hash and both binary
+hashes; a cached pair runs only when both binaries hash
+to the pinned values (the marker is consistency
+metadata, never the authority), and a freshly extracted
+pair is refused when its binaries do not hash to the
+pins. The archive-only pin shape is no longer a pin.
+
+Empty pins ungated (A-M2-R): nothing stopped publishing
+the wrapper with `pins: {}`, a package that refuses
+every download at runtime. `prepublishOnly` now runs
+`npm/scripts/check-pins.js`, which refuses unless the
+current version pins exactly the three targets, each
+with exactly archive/grass/grassc hashes, no hash
+repeated. The gate is publish-time only: before the tag
+workflow runs, empty pins are the honest repository
+state and the wrapper already refuses without a pin.
+The release workflow generates `pinned-hashes.json`
+(archive + both binary hashes per target, via
+`scripts/make-pinned-hashes.py`) and publishes it as a
+release asset; maintainer order is tag, copy that file
+over `npm/pinned-hashes.json`, commit, then npm publish.
+
+Env gate residual: the attribute check read one segment,
+so a leading-`::` path read as an empty name and
+passed; the alias check read a 16-token window after
+`use`, so long use trees, glob imports, imports binding
+an allowlisted name, and renames *to* an allowlisted
+name slipped; raw identifiers spelled the same names
+past every check. The gate now normalises raw
+identifiers, parses the whole attribute path (only one
+bare allowlisted segment passes) and the derive list
+(a proc-macro invocation: only the built-in derives
+actually used, each one bare segment), parses each
+whole `use` statement (any segment or alias target that
+is an allowlisted macro/attribute or asm/inclusion name
+fails; globs other than `super::*` and a local-enum
+variant glob fail; the one exact exception is
+`use std::env;`), and refuses local macro definitions
+other than the lexer's `advance`, so an allowlisted
+name cannot be shadowed locally either. Ordinary
+imports, non-macro renames, the two real globs, the
+built-in derive list, and a raw-identifier spelling of
+a genuine attribute stay clean; every new spelling is
+a gate sample.
+
+Counts: 429 tests (342 Rust + 87 Go), harness 618/618 VA +
+forced RSS; npm tests 10/10. Phone v1.3.2 NOT VERIFIED:
+expect banner v1.3.2, Rust 342, Go 87, harness 618/618
+rss. Live release/npm publish still unproven: maintainer
+order is tag v1.3.2, copy the release pinned-hashes.json
+over npm/pinned-hashes.json, commit, then npm publish
+(prepublish gate verifies the pins are complete).

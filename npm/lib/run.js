@@ -58,19 +58,101 @@ function installDir(options = {}) {
   return path.join(options.cacheDir || cacheRoot(options.env), version, target);
 }
 
-// The archive hash pinned in this npm package for a
-// version/target, or null. Pins are filled from the
-// published release after the tag workflow runs and
-// before `npm publish`, so a published wrapper always
-// carries one; the same-origin SHA256SUMS fetched with
-// the archive is then only a cross-check, never the
-// sole authority (audit A-M2). options.pinnedHashes is
-// the test seam.
-function pinnedHash(version, target, options = {}) {
+// The hashes pinned in this npm package for a
+// version/target, or null: the release archive and both
+// binaries inside it. Pins are filled from the published
+// release after the tag workflow runs and before
+// `npm publish` (the prepublish gate refuses an empty or
+// incomplete pin set, audit A-M2-R), so a published
+// wrapper always carries them; the same-origin
+// SHA256SUMS fetched with the archive is then only a
+// cross-check, never the sole authority (audit A-M2).
+// Pinning the binaries as well as the archive is what
+// binds the cache (audit A-M1-R): the archive hash alone
+// cannot authenticate extracted files, and a marker
+// inside the cache directory can be rewritten by anyone
+// who can plant files there, pin included.
+// options.pinnedHashes is the test seam.
+const PIN_TARGETS = ['linux-x64', 'linux-arm64', 'android-arm64'];
+const PIN_FIELDS = ['archive', 'grass', 'grassc'];
+
+function isHash(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+function pinnedEntry(version, target, options = {}) {
   const pins = options.pinnedHashes || pinnedHashes.pins || {};
   const byTarget = pins[version];
   const pin = byTarget && byTarget[target];
-  return typeof pin === 'string' && /^[0-9a-f]{64}$/.test(pin) ? pin : null;
+  if (!pin || typeof pin !== 'object' || Array.isArray(pin)) return null;
+  if (Object.keys(pin).sort().join(',') !== [...PIN_FIELDS].sort().join(',')) {
+    return null;
+  }
+  if (!PIN_FIELDS.every((field) => isHash(pin[field]))) return null;
+  return { archive: pin.archive, grass: pin.grass, grassc: pin.grassc };
+}
+
+// Publish-time completeness check for the whole pin set
+// (audit A-M2-R): the current version must pin every
+// target, every entry must carry exactly the archive and
+// both binary hashes, and no hash may repeat (a repeated
+// hash is a copy-paste pin, not three targets' bytes).
+// Returns a list of problems; empty means publishable.
+// This runs from `prepublishOnly`, not from the test
+// suite: before the tag workflow runs, an empty pin set
+// is the honest state of the repository, and the wrapper
+// already refuses to download without a pin.
+function validatePinnedHashes(pins, version = VERSION) {
+  const problems = [];
+  if (!pins || typeof pins !== 'object' || Array.isArray(pins)) {
+    return ['pinned-hashes.json: "pins" must be an object'];
+  }
+  const seen = new Map();
+  for (const [pinVersion, byTarget] of Object.entries(pins)) {
+    if (!/^\d+\.\d+\.\d+$/.test(pinVersion)) {
+      problems.push(`pinned-hashes.json: bad version key ${JSON.stringify(pinVersion)}`);
+      continue;
+    }
+    if (!byTarget || typeof byTarget !== 'object' || Array.isArray(byTarget)) {
+      problems.push(`pinned-hashes.json: pins[${pinVersion}] must be an object`);
+      continue;
+    }
+    for (const target of Object.keys(byTarget)) {
+      if (!PIN_TARGETS.includes(target)) {
+        problems.push(`pinned-hashes.json: pins[${pinVersion}] has unknown target ${target}`);
+      }
+    }
+    for (const target of PIN_TARGETS) {
+      const entry = pinnedEntry(pinVersion, target, { pinnedHashes: pins });
+      if (!entry) {
+        if (pinVersion === version || target in byTarget) {
+          problems.push(
+            `pinned-hashes.json: pins[${pinVersion}][${target}] must pin ` +
+              'exactly archive, grass, and grassc SHA256 hashes',
+          );
+        }
+        continue;
+      }
+      for (const field of PIN_FIELDS) {
+        const hash = entry[field];
+        if (seen.has(hash)) {
+          problems.push(
+            `pinned-hashes.json: hash for ${pinVersion}/${target}/${field} ` +
+              `repeats ${seen.get(hash)}`,
+          );
+        } else {
+          seen.set(hash, `${pinVersion}/${target}/${field}`);
+        }
+      }
+    }
+  }
+  if (!(version in pins)) {
+    problems.push(
+      `pinned-hashes.json: no pins for current version ${version}; ` +
+        'fill them from the published release pinned-hashes.json before npm publish',
+    );
+  }
+  return problems;
 }
 
 function sha256File(file) {
@@ -78,18 +160,22 @@ function sha256File(file) {
 }
 
 // A cache entry is trusted only when it is bound end to
-// end (audit A-M1): the directory, both binaries and the
-// marker are regular files, never symlinks; the marker
-// names this exact version/target/asset and the archive
-// hash pinned in this package; and both binaries still
-// hash to the values recorded when the verified archive
-// was installed. A planted pair, a swapped binary, or a
-// symlinked entry fails every check and is reinstalled
-// from the pinned archive instead of executed.
+// end to the pins in this package (audit A-M1/A-M1-R):
+// the directory, both binaries and the marker are
+// regular files, never symlinks, and both binaries hash
+// to the binary hashes pinned in this package. The
+// marker must also name this exact version/target/asset
+// and the pinned hashes, but it is consistency metadata,
+// never the authority: an informed plant that copies the
+// public pin into a forged marker and records its own
+// binaries' hashes there still fails, because the
+// binaries do not hash to the pinned values. A planted
+// pair, a swapped binary, or a symlinked entry is
+// reinstalled from the pinned archive instead of run.
 function cachedInstall(dir, expected = {}) {
   const version = expected.version || VERSION;
   const target = expected.target || targetFor();
-  const pin = pinnedHash(version, target, expected);
+  const pin = pinnedEntry(version, target, expected);
   if (!pin) return null;
   const grass = path.join(dir, 'grass');
   const grassc = path.join(dir, 'grassc');
@@ -106,20 +192,20 @@ function cachedInstall(dir, expected = {}) {
       record.version !== version ||
       record.target !== target ||
       record.asset !== assetName(version, target) ||
-      record.archiveSha256 !== pin ||
-      !/^[0-9a-f]{64}$/.test(record.grassSha256 || '') ||
-      !/^[0-9a-f]{64}$/.test(record.grasscSha256 || '')
+      record.archiveSha256 !== pin.archive ||
+      record.grassSha256 !== pin.grass ||
+      record.grasscSha256 !== pin.grassc
     ) {
       return null;
     }
     for (const [file, hash] of [
-      [grass, record.grassSha256],
-      [grassc, record.grasscSha256],
+      [grass, pin.grass],
+      [grassc, pin.grassc],
     ]) {
       fs.accessSync(file, fs.constants.X_OK);
       if (sha256File(file) !== hash) return null;
     }
-    return { dir, grass, grassc, sha256: pin, cached: true };
+    return { dir, grass, grassc, sha256: pin.archive, cached: true };
   } catch {
     return null;
   }
@@ -392,10 +478,10 @@ async function ensureInstalled(options = {}) {
   const version = options.version || VERSION;
   const target = options.target || targetFor(options.platform, options.arch);
   const dir = installDir({ ...options, version, target });
-  const pin = pinnedHash(version, target, options);
+  const pin = pinnedEntry(version, target, options);
   if (!pin) {
     throw new Error(
-      `no pinned archive hash for grass ${version} (${target}) in this ` +
+      `no pinned archive/binary hashes for grass ${version} (${target}) in this ` +
         'grass-lang package; refusing to trust a same-origin checksum. ' +
         'Build from source instead: https://github.com/ZyeL13/grass#getting-started',
     );
@@ -419,9 +505,9 @@ async function ensureInstalled(options = {}) {
 
   const expected = parseChecksums(checksumText, asset);
   const actual = crypto.createHash('sha256').update(archive).digest('hex');
-  if (actual !== pin || expected !== pin) {
+  if (actual !== pin.archive || expected !== pin.archive) {
     throw new Error(
-      `checksum mismatch for ${asset}: pinned ${pin}, SHA256SUMS says ` +
+      `checksum mismatch for ${asset}: pinned ${pin.archive}, SHA256SUMS says ` +
         `${expected}, archive hashes to ${actual}; refusing to install`,
     );
   }
@@ -439,13 +525,27 @@ async function ensureInstalled(options = {}) {
   const temp = fs.mkdtempSync(path.join(parent, '.grass-install-'));
   try {
     extractZip(archive, temp);
+    // The extracted pair must hash to the pinned binary
+    // hashes, not merely come out of a pinned archive: a
+    // pin set whose archive and binary hashes disagree
+    // (maintainer copy error) refuses instead of caching
+    // a pair the cache check would reject forever.
+    const grassSha256 = sha256File(path.join(temp, 'grass'));
+    const grasscSha256 = sha256File(path.join(temp, 'grassc'));
+    if (grassSha256 !== pin.grass || grasscSha256 !== pin.grassc) {
+      throw new Error(
+        `binary hash mismatch for ${asset}: pinned grass ${pin.grass} / ` +
+          `grassc ${pin.grassc}, archive contains ${grassSha256} / ` +
+          `${grasscSha256}; refusing to install`,
+      );
+    }
     const record = {
       version,
       target,
       asset,
-      archiveSha256: pin,
-      grassSha256: sha256File(path.join(temp, 'grass')),
-      grasscSha256: sha256File(path.join(temp, 'grassc')),
+      archiveSha256: pin.archive,
+      grassSha256,
+      grasscSha256,
     };
     fs.writeFileSync(
       path.join(temp, '.grass-release.json'),
@@ -521,8 +621,9 @@ module.exports = {
   installDir,
   main,
   parseChecksums,
-  pinnedHash,
+  pinnedEntry,
   releaseBaseUrl,
   runChild,
   targetFor,
+  validatePinnedHashes,
 };

@@ -71,12 +71,14 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v1.3.1**. The public release line restarted at
+Current version: **v1.3.2**. The public release line restarted at
 v1.0.0 (§105); v1.1.0 replaced the WASM bump allocator with a
 free-list allocator + arena watermarks (§106), v1.2.0 added
 the math builtins (§107), v1.3.0 added the WASM FFI (§108),
-and v1.3.1 closes the release/FFI/env-gate audit findings
-(§109). Repo:
+v1.3.1 closes the release/FFI/env-gate audit findings
+(§109), and v1.3.2 closes the remaining cache-plant,
+empty-pin, and env-gate attribute/alias/glob/raw-ident
+findings (§110). Repo:
 https://github.com/ZyeL13/grass — run it with `npx grass-lang`,
 clone it and `./scripts/build-termux.sh` (phone), or
 `./scripts/test.sh` (tests).
@@ -1191,12 +1193,16 @@ grass run hello.grass
 The npm package (`npm/`, published as `grass-lang`) is a small
 dependency-free wrapper, not a second implementation. On first use
 it downloads the matching `grass` + `grassc` pair from the GitHub
-release for the same version, verifies the archive against the
-hash pinned inside the npm package itself (`pinned-hashes.json`,
-filled from the release before publish; the release
-`SHA256SUMS` is a cross-check, never the sole authority), and
-caches the verified pair under
-`~/.cache/grass-lang/<version>/<target>`; later runs are offline.
+release for the same version, verifies the archive and both
+binaries against the hashes pinned inside the npm package
+itself (`pinned-hashes.json`, copied from the release before
+publish, with publish gated on a complete pin set; the
+release `SHA256SUMS` is a cross-check, never the sole
+authority), and caches the verified pair under
+`~/.cache/grass-lang/<version>/<target>`; later runs are
+offline, and a cached pair is run only when both binaries
+still hash to the pinned values, so a forged cache marker
+cannot authenticate planted binaries.
 Prebuilt targets: Linux x64, Linux arm64, Android arm64 (Termux).
 Compiling a program still links through the system C compiler, so
 `cc` must exist (Termux: `pkg install clang`; HTTP programs also
@@ -1969,8 +1975,17 @@ is bounded by the evidence:
   packager ELF validation, WASM FFI inbound bounds and bool
   normalisation, env-gate qualified/alias/unicode/dotted-key
   siblings, LSP capability depth-2, docs counts. Phone
-  v1.3.1 NOT VERIFIED (expect banner v1.3.1, Rust 342,
-  Go 87, harness 618/618 `rss`).
+  v1.3.1 GREEN scoped (screenshot 2027-01-02: Rust 342,
+  Go 87, harness 618/618 `rss`, fallback 2/3, 32 KiB and
+  hardlink OUT-OF-CLAIM visible). v1.3.2 closes the
+  v1.3.1 audit's remaining MEDIUMs (BUILD-REPORT §110):
+  binary hashes pinned in the npm package so an informed
+  cache plant is refused, a prepublish gate refusing
+  empty/incomplete pins, and the env gate parsing whole
+  attribute paths, derive lists, and `use` statements
+  (glob/alias/raw-ident siblings). Phone v1.3.2 NOT
+  VERIFIED (expect banner v1.3.2, Rust 342, Go 87,
+  harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -2161,6 +2176,7 @@ grass/
 └── scripts/
     ├── build-termux.sh  build + install + run on the phone
     ├── package-release.py  deterministic release archive (grass + grassc)
+    ├── make-pinned-hashes.py  archive+binary pin set for the npm wrapper
     └── test.sh          cargo test + go test + proof harness
 ```
 

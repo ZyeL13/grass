@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.3.1";
+const VERSION: &str = "1.3.2";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v1.3.1, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v1.3.2, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9574,7 +9574,54 @@ fn main() {
                 // naked-asm macro, an inclusion alias or
                 // a conditional attribute wrapper is an
                 // unknown name and fails by construction.
-                let code = code_only(&strip_comments(text, true));
+                //
+                // v1.3.2 (audit MEDIUM residual): the
+                // attribute check read one segment, so a
+                // leading-`::` path had an empty first
+                // segment and passed; the alias check
+                // read a 16-token window after `use`, so
+                // a long use tree, a glob import, an
+                // import binding an allowlisted name, or
+                // a rename *to* an allowlisted name all
+                // slipped; and raw identifiers spelled
+                // the same names past every check. The
+                // gate now normalises raw identifiers,
+                // parses the whole attribute path (and
+                // the derive list, which is a proc-macro
+                // invocation), and parses each whole
+                // `use` statement: any segment or bound
+                // name that is an allowlisted macro or
+                // attribute, an asm/inclusion name, or a
+                // glob other than `super::*` / a local
+                // enum glob fails at the declaration.
+                let code = {
+                    // Raw identifiers are spelling, not
+                    // a different name: normalise them
+                    // so every check below sees the
+                    // name the compiler sees. String
+                    // contents are already blanked, so
+                    // a remaining `r#` before an
+                    // identifier start is a raw ident.
+                    let raw: Vec<char> = code_only(&strip_comments(text, true)).chars().collect();
+                    let mut out = String::with_capacity(raw.len());
+                    let mut at = 0;
+                    while at < raw.len() {
+                        let raw_ident = raw[at] == 'r'
+                            && raw.get(at + 1) == Some(&'#')
+                            && raw
+                                .get(at + 2)
+                                .is_some_and(|c| c.is_alphabetic() || *c == '_')
+                            && (at == 0
+                                || !(raw[at - 1].is_ascii_alphanumeric() || raw[at - 1] == '_'));
+                        if raw_ident {
+                            at += 2;
+                        } else {
+                            out.push(raw[at]);
+                            at += 1;
+                        }
+                    }
+                    out
+                };
                 let code_tokens: Vec<&str> = code
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .collect();
@@ -9604,45 +9651,111 @@ fn main() {
                     "advance",
                     "macro_rules",
                 ];
-                // Alias declarations (audit MEDIUM/LOW):
-                // importing or renaming an asm-family or
-                // inclusion macro, or renaming any
-                // allowlisted macro, is banned at the
-                // declaration, not only at an invocation
-                // this file may never contain (the alias
-                // can be re-exported). The bare primitive
-                // name in a use path is the reachable
-                // form; ordinary imports and renames of
-                // non-macro items stay clean.
+                let allowed_attrs = ["test", "derive", "cfg", "allow", "should_panic"];
+                // Use declarations (audit MEDIUM): an
+                // import can shadow every allowlist below
+                // — bind a foreign macro/attribute under
+                // an allowlisted name, rename anything
+                // to one, glob-import a module that
+                // exports one, or hide the binding deep
+                // in a long use tree. Each whole `use`
+                // statement is parsed (to its semicolon,
+                // brace depth tracked) and refused when
+                // any path segment or alias target is an
+                // allowlisted macro/attribute name or an
+                // asm/inclusion name, or when it globs
+                // anything but `super::*` or an enum
+                // defined in this file (the two globs
+                // this compiler actually writes; a glob
+                // of a scanned local module would still
+                // re-export whatever it binds). The one
+                // exact exception is `use std::env;`,
+                // the environment module itself. A
+                // module merely named like a macro in a
+                // path is refused too: renaming it is
+                // cheaper than a hole here.
                 {
                     let asm_family: Vec<String> = ["msa", "msa_labolg", "msa_dekan", "edulcni"]
                         .iter()
                         .map(|s| unrev(s))
                         .collect();
-                    let tokens: Vec<&str> = code_tokens
-                        .iter()
-                        .copied()
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    for (at, token) in tokens.iter().enumerate() {
-                        if *token != "use" {
+                    let reserved = |name: &str| {
+                        allowed_macros.contains(&name)
+                            || allowed_attrs.contains(&name)
+                            || asm_family.iter().any(|n| n == name)
+                    };
+                    // Enums defined in this file, for the
+                    // variant glob.
+                    let mut local_enums: Vec<String> = Vec::new();
+                    {
+                        let toks: Vec<&str> = code_tokens
+                            .iter()
+                            .copied()
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        for pair in toks.windows(2) {
+                            if pair[0] == "enum" {
+                                local_enums.push(pair[1].to_string());
+                            }
+                        }
+                    }
+                    let chars: Vec<char> = code.chars().collect();
+                    let mut at = 0;
+                    while at < chars.len() {
+                        if !(chars[at].is_alphabetic() || chars[at] == '_') {
+                            at += 1;
                             continue;
                         }
-                        let window = &tokens[at + 1..(at + 17).min(tokens.len())];
-                        for (w, segment) in window.iter().enumerate() {
-                            if asm_family.iter().any(|name| name == segment) {
+                        let start = at;
+                        while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '_')
+                        {
+                            at += 1;
+                        }
+                        let word: String = chars[start..at].iter().collect();
+                        if word != "use" {
+                            continue;
+                        }
+                        // Statement: to the semicolon at
+                        // brace depth zero.
+                        let mut end = at;
+                        let mut depth = 0usize;
+                        while end < chars.len() {
+                            match chars[end] {
+                                '{' => depth += 1,
+                                '}' => depth = depth.saturating_sub(1),
+                                ';' if depth == 0 => break,
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                        let statement: String = chars[at..end].iter().collect();
+                        let compact: String =
+                            statement.chars().filter(|c| !c.is_whitespace()).collect();
+                        if compact == "std::env" {
+                            continue;
+                        }
+                        if compact.contains('*') {
+                            let enum_glob = compact
+                                .strip_suffix("::*")
+                                .is_some_and(|name| local_enums.iter().any(|e| e == name));
+                            if compact != "super::*" && !enum_glob {
+                                offenders.push(format!("use {compact}"));
+                            }
+                            continue;
+                        }
+                        let segments: Vec<&str> = statement
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        for segment in &segments {
+                            // Alias targets are bound names;
+                            // every other segment is a path
+                            // segment. Both are refused
+                            // when reserved: the source of
+                            // a rename is a segment, the
+                            // name it binds is the target.
+                            if reserved(segment) {
                                 offenders.push(format!("use::{segment}"));
-                            }
-                            if *segment == "as" && w > 0 {
-                                let source = window[w - 1];
-                                if allowed_macros.contains(&source)
-                                    || asm_family.iter().any(|name| name == source)
-                                {
-                                    offenders.push(format!("use::{source} as"));
-                                }
-                            }
-                            if matches!(*segment, "fn" | "struct" | "impl" | "mod") {
-                                break;
                             }
                         }
                     }
@@ -9662,36 +9775,106 @@ fn main() {
                         }
                         if code_chars.get(j) == Some(&'[') {
                             j += 1;
-                            while code_chars.get(j).is_some_and(|c| c.is_whitespace()) {
-                                j += 1;
-                            }
-                            let start = j;
-                            while code_chars
-                                .get(j)
-                                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
-                            {
-                                j += 1;
-                            }
-                            let name: String = code_chars[start..j].iter().collect();
-                            // Exact name only (audit
-                            // attribute `::` bypass): a
-                            // path-qualified attribute whose
-                            // first segment is allowlisted
-                            // is a different attribute, and
-                            // a unicode name is never the
+                            // Whole attribute path (audit
+                            // attribute `::` residual): an
+                            // optional leading `::`, then
+                            // segments joined by `::`. Only
+                            // one bare allowlisted segment
+                            // passes; a leading-`::` path
+                            // previously read as an empty
+                            // name and slipped, and a
+                            // unicode name is never the
                             // allowlisted ASCII one.
-                            let mut m = j;
-                            while code_chars.get(m).is_some_and(|c| c.is_whitespace()) {
-                                m += 1;
+                            let skip_ws = |mut at: usize| {
+                                while code_chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                                    at += 1;
+                                }
+                                at
+                            };
+                            j = skip_ws(j);
+                            let leading = code_chars.get(j) == Some(&':')
+                                && code_chars.get(j + 1) == Some(&':');
+                            if leading {
+                                j += 2;
                             }
-                            let qualified = code_chars.get(m) == Some(&':')
-                                && code_chars.get(m + 1) == Some(&':');
-                            if !name.is_empty()
-                                && (qualified
-                                    || !["test", "derive", "cfg", "allow", "should_panic"]
-                                        .contains(&name.as_str()))
+                            let mut segments: Vec<String> = Vec::new();
+                            loop {
+                                j = skip_ws(j);
+                                let start = j;
+                                while code_chars
+                                    .get(j)
+                                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+                                {
+                                    j += 1;
+                                }
+                                if start == j {
+                                    break;
+                                }
+                                segments.push(code_chars[start..j].iter().collect());
+                                let m = skip_ws(j);
+                                if code_chars.get(m) == Some(&':')
+                                    && code_chars.get(m + 1) == Some(&':')
+                                {
+                                    j = m + 2;
+                                } else {
+                                    j = m;
+                                    break;
+                                }
+                            }
+                            let name = segments.join("::");
+                            if leading
+                                || segments.len() != 1
+                                || !allowed_attrs.contains(&segments[0].as_str())
                             {
                                 offenders.push(format!("#[{name}]"));
+                            } else if segments[0] == "derive" && code_chars.get(j) == Some(&'(') {
+                                // The derive list is a
+                                // proc-macro invocation:
+                                // only the built-in derives
+                                // this compiler uses, each
+                                // one bare segment.
+                                let mut depth = 0usize;
+                                let mut m = j;
+                                let inner_start = j + 1;
+                                while m < code_chars.len() {
+                                    match code_chars[m] {
+                                        '(' => depth += 1,
+                                        ')' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    m += 1;
+                                }
+                                let inner: String = code_chars
+                                    [inner_start..m.min(code_chars.len())]
+                                    .iter()
+                                    .collect();
+                                for item in inner.split(',') {
+                                    let item = item.trim();
+                                    if item.is_empty() {
+                                        continue;
+                                    }
+                                    let parts: Vec<&str> =
+                                        item.split("::").map(|p| p.trim()).collect();
+                                    if parts.len() != 1
+                                        || ![
+                                            "Debug",
+                                            "Clone",
+                                            "Copy",
+                                            "PartialEq",
+                                            "Eq",
+                                            "Hash",
+                                            "Default",
+                                        ]
+                                        .contains(&parts[0])
+                                    {
+                                        offenders.push(format!("#[derive({item})]"));
+                                    }
+                                }
                             }
                             i = j;
                             continue;
@@ -9770,6 +9953,24 @@ fn main() {
                             }
                             let qualified =
                                 b >= 2 && code_chars[b - 1] == ':' && code_chars[b - 2] == ':';
+                            if name == "macro_rules" {
+                                // A local macro definition
+                                // can shadow an allowlisted
+                                // name; the one macro this
+                                // compiler defines is the
+                                // lexer's `advance`.
+                                let mut m = k;
+                                while code_chars
+                                    .get(m)
+                                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+                                {
+                                    m += 1;
+                                }
+                                let defined: String = code_chars[k..m].iter().collect();
+                                if defined != "advance" {
+                                    offenders.push(format!("macro_rules! {defined}"));
+                                }
+                            }
                             if code_chars
                                 .get(k)
                                 .is_some_and(|c| matches!(c, '(' | '{' | '['))
@@ -9913,6 +10114,33 @@ fn main() {
             ";g sa msa_labolg::hcra::eroc esu",
             ";f sa tamrof::dts esu",
             ";s sa rts_edulcni::dts esu bup",
+            // v1.3.2 residual: leading-`::` attribute
+            // paths, derive proc-macros, imports binding
+            // or renaming to allowlisted names, glob
+            // imports, long use trees, raw identifiers,
+            // and local macro shadowing.
+            "}{ )(f nf ]rtta::live::[#",
+            "}{ )(f nf ]tset::[#",
+            "}{ )(f nf ]tset::live[#",
+            ";S tcurts ])livE(evired[#",
+            ";S tcurts ])gubeD::live(evired[#",
+            ";S tcurts ])livE ,gubeD(evired[#",
+            ";tamrof::live esu",
+            ";tset::live esu",
+            ";tamrof sa gniht::live esu",
+            ";tset sa gniht::live esu",
+            ";tamrof#r sa gniht::live esu",
+            ";*::hcra::dts esu",
+            ";*::hcra::dts esu bup",
+            ";*::live esu",
+            ";}a sa msa::hcra ,teShsaH::snoitcelloc ,paMhsaH::snoitcelloc{::dts esu",
+            ";}}a sa msa{::hcra ,teSeerTB::snoitcelloc ,paMeerTB::snoitcelloc ,teShsaH::snoitcelloc ,paMhsaH::snoitcelloc{::dts esu",
+            ";)\"pon\"(!msa#r",
+            ";tamrof#r::live esu",
+            "} }{ >= )( { tamrof !selur_orcam",
+            "} }{ >= )( { edulcni !selur_orcam",
+            ";live dom ]\"sr.live\" = htap#r[#",
+            ";*::livE esu ;livE sa negedoc_tfilenarc esu",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
@@ -9930,6 +10158,21 @@ fn main() {
             true
         )
         .is_empty());
+        // The two globs this compiler writes, the
+        // built-in derive list, a raw-identifier
+        // attribute spelling of a genuine attribute,
+        // and the one local macro definition stay
+        // clean (v1.3.2).
+        assert!(offenders_in(
+            "use super::*; enum Verdict { A } use Verdict::*; #[derive(Debug, Clone)] struct S; #[allow(dead_code)] fn f() {}",
+            true
+        )
+        .is_empty());
+        let raw_clean: String = "}{ )(t nf ]tset#r[#".chars().rev().collect();
+        assert!(
+            offenders_in(&raw_clean, true).is_empty(),
+            "raw genuine attribute tripped the gate: {raw_clean}"
+        );
         assert!(offenders_in("#include <stdio.h>\n", false).is_empty());
         // C token-pasting assembling a banned name is
         // caught by the stripped scan now that C is no

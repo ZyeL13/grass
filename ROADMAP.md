@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.3.1; garis rilis publik
+dengan status jujur per versi terakhir (v1.3.2; garis rilis publik
 restart dari v3.29.5 development, §105), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
@@ -1132,11 +1132,22 @@ release test/build/publish terpisah tanpa clobber, packager
 validasi ELF, FFI inbound bounds + bool normalisation,
 env-gate qualified/alias/unicode/dotted-key, LSP depth-2,
 docs counts. 429 tes (342 Rust + 87 Go), harness 618/618.
-HP v1.3.1 belum terverifikasi (expect banner v1.3.1, Rust
-342, Go 87, harness 618/618 rss). Detail: §109.
+HP v1.3.1 GREEN scoped (screenshot 2027-01-02: Rust 342,
+Go 87, harness 618/618 rss, fallback 2/3, OUT-OF-CLAIM
+terlihat). Detail: §109.
 
-**Yang belum:** verifikasi HP v1.3.1; tag + GitHub release +
-isi pinned-hashes + npm publish (manual, belum dilakukan);
+**v1.3.2 — audit fix round:** pin hash kedua binary di
+paket npm (informed cache plant ditolak; marker bukan
+otoritas), gate prepublish menolak pin kosong/tidak
+lengkap, workflow release menghasilkan pinned-hashes.json,
+env-gate parse attribute path utuh + derive list + use
+statement utuh (glob/alias/raw-ident siblings). 429 tes
+(342 Rust + 87 Go), harness 618/618, npm 10/10. HP v1.3.2
+belum terverifikasi (expect banner v1.3.2, Rust 342, Go
+87, harness 618/618 rss). Detail: §110.
+
+**Yang belum:** verifikasi HP v1.3.2; tag + GitHub release +
+copy pinned-hashes + npm publish (manual, belum dilakukan);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 
