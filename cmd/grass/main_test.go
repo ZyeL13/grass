@@ -562,8 +562,8 @@ func TestVersionIsCurrent(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildGrass(t, dir)
 	code, stdout, _ := runGrass(t, bin, nil, "version")
-	if code != 0 || !strings.Contains(stdout, "grass 1.3.0") {
-		t.Fatalf("code=%d stdout=%q, want grass 1.3.0", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "grass 1.3.1") {
+		t.Fatalf("code=%d stdout=%q, want grass 1.3.1", code, stdout)
 	}
 	npmRaw, err := os.ReadFile(filepath.Join("..", "..", "npm", "package.json"))
 	if err != nil {
@@ -573,6 +573,7 @@ func TestVersionIsCurrent(t *testing.T) {
 		Name    string            `json:"name"`
 		Version string            `json:"version"`
 		Bin     map[string]string `json:"bin"`
+		Files   []string          `json:"files"`
 	}
 	if err := json.Unmarshal(npmRaw, &npmPkg); err != nil {
 		t.Fatalf("parse npm/package.json: %v", err)
@@ -580,6 +581,38 @@ func TestVersionIsCurrent(t *testing.T) {
 	if npmPkg.Name != "grass-lang" || npmPkg.Version != version ||
 		npmPkg.Bin["grass"] != "bin/grass.js" {
 		t.Fatalf("npm package = %+v, want grass-lang %s with grass bin", npmPkg, version)
+	}
+	// The pinned archive hashes ship inside the package
+	// (audit A-M2): without the file in `files`, the
+	// published wrapper would carry no pin and refuse.
+	pinned := false
+	for _, file := range npmPkg.Files {
+		if file == "pinned-hashes.json" {
+			pinned = true
+		}
+	}
+	if !pinned {
+		t.Fatalf("npm files %v missing pinned-hashes.json", npmPkg.Files)
+	}
+	// Release workflow trust split (audit B1/B2/B3): a
+	// test gate before build, no clobbering published
+	// assets, and the write job executes no repo code.
+	workflowRaw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release workflow: %v", err)
+	}
+	workflow := string(workflowRaw)
+	for _, want := range []string{"needs: test", "needs: build", "--verify-tag", "refusing to clobber"} {
+		if !strings.Contains(workflow, want) {
+			t.Fatalf("release workflow missing %q", want)
+		}
+	}
+	if strings.Contains(workflow, "--clobber") {
+		t.Fatalf("release workflow still clobbers published assets")
+	}
+	publish := workflow[strings.Index(workflow, "publish:"):]
+	if strings.Contains(publish, "actions/checkout") {
+		t.Fatalf("publish job checks out repository code")
 	}
 	for _, rel := range []string{
 		filepath.Join("..", "..", "npm", "lib", "run.js"),
@@ -661,7 +694,7 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 				strings.Contains(stdout, "\x1b"), stdout)
 		}
 		for _, want := range []string{
-			"grass.\n", "Native toolchain v1.3.0\n", rule + "\n",
+			"grass.\n", "Native toolchain v1.3.1\n", rule + "\n",
 			"Memory safe. Developer sane.\n", "Touch grass.\n",
 			"grass run <file.grass>", "grass version",
 		} {
@@ -674,8 +707,8 @@ func TestHelpAndVersionPlainShape(t *testing.T) {
 			t.Fatalf("version code=%d:\n%q", code, stdout)
 		}
 		lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-		if len(lines) != 4 || lines[0] != "grass 1.3.0" ||
-			lines[1] != "grassc 1.3.0" ||
+		if len(lines) != 4 || lines[0] != "grass 1.3.1" ||
+			lines[1] != "grassc 1.3.1" ||
 			!strings.HasPrefix(lines[2], "platform  ") ||
 			lines[3] != "compiler  "+grassc {
 			t.Fatalf("version shape changed:\n%q", stdout)

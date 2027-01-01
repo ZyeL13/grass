@@ -2978,7 +2978,31 @@ static int ffi_utf8_ok(const unsigned char *data, size_t len) {
     return 1;
 }
 
+/* Inbound (ptr, len) is host-supplied and untrusted
+ * (audit D2): validate it against the current memory
+ * size in 64-bit before any read, so an out-of-range or
+ * wrapping pair records a last-error and traps cleanly
+ * instead of reading past the buffer or trapping with no
+ * reason. A zero-length buffer at exactly the end of
+ * memory is in bounds. */
+static int ffi_bounds_ok(const char *bytes, uint32_t len) {
+#ifdef __wasm__
+    uint64_t mem_bytes =
+        (uint64_t)__builtin_wasm_memory_size(0) * 65536u;
+    uint64_t ptr = (uint64_t)(uintptr_t)bytes;
+    return ptr <= mem_bytes && (uint64_t)len <= mem_bytes - ptr;
+#else
+    (void)bytes;
+    (void)len;
+    return 1;
+#endif
+}
+
 EXPORT char *gr_ffi_string(const char *bytes, uint32_t len) {
+    if (!ffi_bounds_ok(bytes, len)) {
+        ffi_set_error("grass ffi: string argument is outside module memory");
+        return NULL;
+    }
     if (len > 16u * 1024u * 1024u) {
         ffi_set_error("grass ffi: string argument over 16 MiB");
         return NULL;
@@ -2991,6 +3015,10 @@ EXPORT char *gr_ffi_string(const char *bytes, uint32_t len) {
 }
 
 EXPORT struct json *gr_ffi_json(const char *bytes, uint32_t len) {
+    if (!ffi_bounds_ok(bytes, len)) {
+        ffi_set_error("grass ffi: json argument is outside module memory");
+        return NULL;
+    }
     if (len > 16u * 1024u * 1024u) {
         ffi_set_error("grass ffi: json argument over 16 MiB");
         return NULL;

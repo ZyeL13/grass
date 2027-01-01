@@ -10,6 +10,7 @@ const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
 
 const packageJson = require('../package.json');
+const pinnedHashes = require('../pinned-hashes.json');
 
 const VERSION = packageJson.version;
 const REPOSITORY = 'ZyeL13/grass';
@@ -57,27 +58,86 @@ function installDir(options = {}) {
   return path.join(options.cacheDir || cacheRoot(options.env), version, target);
 }
 
-function isExecutableFile(file) {
+// The archive hash pinned in this npm package for a
+// version/target, or null. Pins are filled from the
+// published release after the tag workflow runs and
+// before `npm publish`, so a published wrapper always
+// carries one; the same-origin SHA256SUMS fetched with
+// the archive is then only a cross-check, never the
+// sole authority (audit A-M2). options.pinnedHashes is
+// the test seam.
+function pinnedHash(version, target, options = {}) {
+  const pins = options.pinnedHashes || pinnedHashes.pins || {};
+  const byTarget = pins[version];
+  const pin = byTarget && byTarget[target];
+  return typeof pin === 'string' && /^[0-9a-f]{64}$/.test(pin) ? pin : null;
+}
+
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+// A cache entry is trusted only when it is bound end to
+// end (audit A-M1): the directory, both binaries and the
+// marker are regular files, never symlinks; the marker
+// names this exact version/target/asset and the archive
+// hash pinned in this package; and both binaries still
+// hash to the values recorded when the verified archive
+// was installed. A planted pair, a swapped binary, or a
+// symlinked entry fails every check and is reinstalled
+// from the pinned archive instead of executed.
+function cachedInstall(dir, expected = {}) {
+  const version = expected.version || VERSION;
+  const target = expected.target || targetFor();
+  const pin = pinnedHash(version, target, expected);
+  if (!pin) return null;
+  const grass = path.join(dir, 'grass');
+  const grassc = path.join(dir, 'grassc');
+  const marker = path.join(dir, '.grass-release.json');
   try {
-    const stat = fs.statSync(file);
-    fs.accessSync(file, fs.constants.X_OK);
-    return stat.isFile();
+    if (!fs.lstatSync(dir).isDirectory()) return null;
+    for (const file of [grass, grassc, marker]) {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    }
+    if (fs.lstatSync(marker).size > 4096) return null;
+    const record = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    if (
+      record.version !== version ||
+      record.target !== target ||
+      record.asset !== assetName(version, target) ||
+      record.archiveSha256 !== pin ||
+      !/^[0-9a-f]{64}$/.test(record.grassSha256 || '') ||
+      !/^[0-9a-f]{64}$/.test(record.grasscSha256 || '')
+    ) {
+      return null;
+    }
+    for (const [file, hash] of [
+      [grass, record.grassSha256],
+      [grassc, record.grasscSha256],
+    ]) {
+      fs.accessSync(file, fs.constants.X_OK);
+      if (sha256File(file) !== hash) return null;
+    }
+    return { dir, grass, grassc, sha256: pin, cached: true };
   } catch {
-    return false;
+    return null;
   }
 }
 
-function cachedInstall(dir) {
-  const grass = path.join(dir, 'grass');
-  const grassc = path.join(dir, 'grassc');
-  const marker = path.join(dir, '.grass-release-sha256');
+// Remove a rejected cache entry without ever following
+// a symlink into whatever it points at.
+function removeCacheEntry(dir) {
+  let stat;
   try {
-    const sha256 = fs.readFileSync(marker, 'utf8').trim();
-    if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
-    if (!isExecutableFile(grass) || !isExecutableFile(grassc)) return null;
-    return { dir, grass, grassc, sha256, cached: true };
+    stat = fs.lstatSync(dir);
   } catch {
-    return null;
+    return;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    fs.unlinkSync(dir);
+  } else {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -332,7 +392,15 @@ async function ensureInstalled(options = {}) {
   const version = options.version || VERSION;
   const target = options.target || targetFor(options.platform, options.arch);
   const dir = installDir({ ...options, version, target });
-  const cached = cachedInstall(dir);
+  const pin = pinnedHash(version, target, options);
+  if (!pin) {
+    throw new Error(
+      `no pinned archive hash for grass ${version} (${target}) in this ` +
+        'grass-lang package; refusing to trust a same-origin checksum. ' +
+        'Build from source instead: https://github.com/ZyeL13/grass#getting-started',
+    );
+  }
+  const cached = cachedInstall(dir, { ...options, version, target });
   if (cached) return cached;
 
   const asset = assetName(version, target);
@@ -351,39 +419,55 @@ async function ensureInstalled(options = {}) {
 
   const expected = parseChecksums(checksumText, asset);
   const actual = crypto.createHash('sha256').update(archive).digest('hex');
-  if (actual !== expected) {
+  if (actual !== pin || expected !== pin) {
     throw new Error(
-      `checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install`,
+      `checksum mismatch for ${asset}: pinned ${pin}, SHA256SUMS says ` +
+        `${expected}, archive hashes to ${actual}; refusing to install`,
     );
   }
 
   const parent = path.dirname(dir);
+  // A symlinked version directory would redirect the
+  // install (and later execution) outside the cache;
+  // replace the link itself, never its target.
+  try {
+    if (fs.lstatSync(parent).isSymbolicLink()) fs.unlinkSync(parent);
+  } catch {
+    // Absent is the normal first-run case.
+  }
   fs.mkdirSync(parent, { recursive: true, mode: 0o755 });
   const temp = fs.mkdtempSync(path.join(parent, '.grass-install-'));
   try {
     extractZip(archive, temp);
-    fs.writeFileSync(path.join(temp, '.grass-release-sha256'), `${actual}\n`, {
-      mode: 0o644,
-    });
+    const record = {
+      version,
+      target,
+      asset,
+      archiveSha256: pin,
+      grassSha256: sha256File(path.join(temp, 'grass')),
+      grasscSha256: sha256File(path.join(temp, 'grassc')),
+    };
+    fs.writeFileSync(
+      path.join(temp, '.grass-release.json'),
+      `${JSON.stringify(record, null, 2)}\n`,
+      { mode: 0o644 },
+    );
 
-    const installed = cachedInstall(temp);
+    const bound = { ...options, version, target };
+    const installed = cachedInstall(temp, bound);
     if (!installed) throw new Error('release archive did not produce an executable pair');
 
-    const raced = cachedInstall(dir);
+    const raced = cachedInstall(dir, bound);
     if (raced) return raced;
-    if (fs.existsSync(dir)) {
-      const trash = `${dir}.invalid-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-      fs.renameSync(dir, trash);
-      fs.rmSync(trash, { recursive: true, force: true });
-    }
+    removeCacheEntry(dir);
     try {
       fs.renameSync(temp, dir);
     } catch (error) {
-      const winner = cachedInstall(dir);
+      const winner = cachedInstall(dir, bound);
       if (!winner) throw error;
       return winner;
     }
-    return { ...cachedInstall(dir), cached: false };
+    return { ...cachedInstall(dir, bound), cached: false };
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -437,6 +521,7 @@ module.exports = {
   installDir,
   main,
   parseChecksums,
+  pinnedHash,
   releaseBaseUrl,
   runChild,
   targetFor,

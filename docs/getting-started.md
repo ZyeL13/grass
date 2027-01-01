@@ -19,12 +19,17 @@ grass version
 ```
 
 On first use the wrapper downloads
-`grass-v1.0.0-<target>.zip` plus `SHA256SUMS` from the matching
-GitHub release, refuses the archive if the checksum does not
-match, and caches the verified pair under
-`~/.cache/grass-lang/1.0.0/<target>` (`$XDG_CACHE_HOME` and
-`GRASS_NPM_CACHE_DIR` are honoured). Later runs use the cache and
-do not download. Prebuilt targets are Linux x64, Linux arm64, and
+`grass-v<version>-<target>.zip` plus `SHA256SUMS` from the
+matching GitHub release and refuses the archive unless its
+SHA256 equals the hash pinned inside the npm package itself
+(the same-origin `SHA256SUMS` is only a cross-check). The
+verified pair is cached under
+`~/.cache/grass-lang/<version>/<target>` (`$XDG_CACHE_HOME` and
+`GRASS_NPM_CACHE_DIR` are honoured) with a marker binding the
+version, target, pinned archive hash, and both binary hashes;
+a planted, swapped, or symlinked cache entry is reinstalled,
+never executed. Later runs use the verified cache and do not
+download. Prebuilt targets are Linux x64, Linux arm64, and
 Android arm64 (Termux, where Node comes from `pkg install nodejs`).
 
 The wrapper does not remove the C compiler: Grass links each
@@ -185,7 +190,7 @@ reruns.
 ./scripts/test.sh --verbose  # full per-test output
 ```
 
-425 automated tests (338 Rust + 87 Go) plus the 618-program
+429 automated tests (342 Rust + 87 Go) plus the 618-program
 proof harness. The script builds the release `grassc` first so
 no Go test silently skips, fails the gate on any SKIP line or
 ignored test, heartbeats every 30s, bounds every stage, and

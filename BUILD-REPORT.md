@@ -7036,3 +7036,76 @@ Example: examples/wasm-ffi.grass + wasm-ffi-host.mjs
 Counts: 429 tests (342 Rust + 87 Go), harness 618/618 VA +
 forced RSS. Phone v1.3.0 NOT VERIFIED: expect banner v1.3.0,
 Rust 342, Go 87, harness 618/618 rss.
+
+## 109. v1.3.1 — audit fix round: release trust, FFI bounds, env gate
+
+Closes every MEDIUM+LOW from the v1.3.0-span audit
+(release+WASM FFI) and the v3.29.5 span audit (env-gate
+carry-over, notebook depth-2, docs contradictions),
+comprehensive by mechanism class.
+
+Release/npm (A-M1/A-M2/B1/B2/B3/B5): the npm wrapper now
+requires the archive SHA256 pinned inside the package
+(`npm/pinned-hashes.json`, filled from the published release
+SHA256SUMS after the tag workflow and before `npm publish`;
+no pin means no download is trusted, so the same-origin
+checksum file is only a cross-check). The cache marker is a
+JSON record binding version/target/asset/pinned archive hash
+and both binary hashes; directory, binaries, and marker must
+be regular non-symlink files and both binaries must still
+hash to the record, so a planted, swapped, or symlinked cache
+entry is reinstalled from the pinned archive, never executed,
+and removal never follows a symlink. The release workflow is
+three jobs: a test gate (lints, npm tests, test.sh), a
+read-only build job, and a publish job with the only write
+token that checks out no repository code, verifies
+SHA256SUMS, and refuses to clobber an existing release
+(`--verify-tag`, no `--clobber`). CI also runs the npm tests.
+The packager refuses any-executable inputs: regular
+non-symlink ELF64-LE for the target machine, Go build-info
+magic in grass, the target PT_INTERP in grassc, distinct
+files, exact version string in both, no overwriting an
+existing asset, atomic rename.
+
+WASM FFI (D2 + bool LOW): inbound string/json (ptr, len) is
+validated against current module memory in 64-bit before any
+read; out-of-range, wrapping, or huge-length pairs record
+"grass ffi: ... argument is outside module memory" in the
+last-error buffer and trap. Bool arguments are normalised
+(any nonzero i32 is canonical true inside Grass) and bool
+returns are canonical 0/1. Runtime blob regenerated.
+
+Env gate carry-over: macro invocations and attributes are
+exact bare names — path-qualified `evil::format!` and
+`#[cfg::evil]` fail, unicode macro/attribute names are
+scanned and never allowlisted, alias declarations of
+asm-family/inclusion/allowlisted macros (`use std::arch::asm
+as a;`, `use std::format as f;`) fail at the declaration,
+and the manifest validator rejects dotted keys
+(`evil.path = "../evil"` inside [dependencies] was a path
+dependency with a string value), escaped values, duplicate
+sections/keys, non-crate dependency names, and version
+strings that are not version requirements. Ordinary imports,
+non-macro renames, and the real manifest stay clean; every
+new spelling is a gate sample.
+
+LSP notebook depth-2: known subfields of known capability
+objects carry their declared shapes one level deeper
+(notebook synchronization dynamicRegistration/
+executionSummarySupport, text synchronization, hover,
+completion, publishDiagnostics, rename, workspaceEdit,
+window, general markdown/regularExpressions/
+staleRequestSupport); unknown subfields remain extensions.
+
+Docs contradictions: automated-test counts corrected to
+429 (342 Rust + 87 Go) in README/docs (were 425/338),
+getting-started no longer pins the v1.0.0 asset/cache path,
+and the pin/cache/workflow/FFI contracts above are stated in
+README, docs, ROADMAP, TERMUX, and npm/README.
+
+Counts: 429 tests (342 Rust + 87 Go), harness 618/618 VA +
+forced RSS; npm tests 8/8. Phone v1.3.1 NOT VERIFIED: expect
+banner v1.3.1, Rust 342, Go 87, harness 618/618 rss. Live
+release/npm publish still unproven: maintainer order is tag
+v1.3.1, fill npm/pinned-hashes.json from the release
+SHA256SUMS, commit, then npm publish.

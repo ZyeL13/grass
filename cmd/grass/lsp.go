@@ -697,54 +697,64 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 	caps := obj["capabilities"].(map[string]any)
 	type capField struct {
 		name string
-		kind byte // 'o' object, 'b' bool, 'a' string array
+		kind byte // 'o' object, 'b' bool, 'a' string array, 's' string
+		// Known subfields of an object field, checked
+		// one level deeper (audit LOW notebook
+		// depth-2: synchronization.dynamicRegistration
+		// as a string was accepted). Unknown subfields
+		// remain extensions and pass at every level.
+		children []capField
 	}
+	dynamic := []capField{{"dynamicRegistration", 'b', nil}}
 	capGroups := []struct {
 		group  string
 		fields []capField
 	}{
 		{"workspace", []capField{
-			{"applyEdit", 'b'}, {"workspaceEdit", 'o'},
-			{"didChangeConfiguration", 'o'}, {"didChangeWatchedFiles", 'o'},
-			{"symbol", 'o'}, {"executeCommand", 'o'},
-			{"workspaceFolders", 'b'}, {"configuration", 'b'},
-			{"semanticTokens", 'o'}, {"codeLens", 'o'},
-			{"fileOperations", 'o'}, {"inlineValue", 'o'},
-			{"inlayHint", 'o'}, {"diagnostics", 'o'},
-			{"textDocumentContent", 'o'},
+			{"applyEdit", 'b', nil}, {"workspaceEdit", 'o', []capField{{"documentChanges", 'b', nil}, {"resourceOperations", 'a', nil}, {"failureHandling", 's', nil}, {"normalizesLineEndings", 'b', nil}, {"changeAnnotationSupport", 'o', nil}}},
+			{"didChangeConfiguration", 'o', dynamic}, {"didChangeWatchedFiles", 'o', []capField{{"dynamicRegistration", 'b', nil}, {"relativePatternSupport", 'b', nil}}},
+			{"symbol", 'o', nil}, {"executeCommand", 'o', nil},
+			{"workspaceFolders", 'b', nil}, {"configuration", 'b', nil},
+			{"semanticTokens", 'o', nil}, {"codeLens", 'o', nil},
+			{"fileOperations", 'o', nil}, {"inlineValue", 'o', nil},
+			{"inlayHint", 'o', nil}, {"diagnostics", 'o', nil},
+			{"textDocumentContent", 'o', nil},
 		}},
 		{"textDocument", []capField{
-			{"synchronization", 'o'}, {"completion", 'o'},
-			{"hover", 'o'}, {"signatureHelp", 'o'},
-			{"references", 'o'}, {"documentHighlight", 'o'},
-			{"documentSymbol", 'o'}, {"formatting", 'o'},
-			{"rangeFormatting", 'o'}, {"onTypeFormatting", 'o'},
-			{"declaration", 'o'}, {"definition", 'o'},
-			{"typeDefinition", 'o'}, {"implementation", 'o'},
-			{"codeAction", 'o'}, {"codeLens", 'o'},
-			{"documentLink", 'o'}, {"colorProvider", 'o'},
-			{"rename", 'o'}, {"publishDiagnostics", 'o'},
-			{"foldingRange", 'o'}, {"selectionRange", 'o'},
-			{"prepareCallHierarchy", 'o'}, {"semanticTokens", 'o'},
-			{"linkedEditingRange", 'o'}, {"willSaveWaitUntil", 'o'},
-			{"moniker", 'o'}, {"typeHierarchy", 'o'},
-			{"inlineValue", 'o'}, {"inlayHint", 'o'},
-			{"diagnostic", 'o'}, {"inlineCompletion", 'o'},
+			{"synchronization", 'o', []capField{{"dynamicRegistration", 'b', nil}, {"willSave", 'b', nil}, {"willSaveWaitUntil", 'b', nil}, {"didSave", 'b', nil}}}, {"completion", 'o', []capField{{"dynamicRegistration", 'b', nil}, {"contextSupport", 'b', nil}, {"completionItem", 'o', nil}, {"completionItemKind", 'o', nil}}},
+			{"hover", 'o', []capField{{"dynamicRegistration", 'b', nil}, {"contentFormat", 'a', nil}}}, {"signatureHelp", 'o', nil},
+			{"references", 'o', nil}, {"documentHighlight", 'o', nil},
+			{"documentSymbol", 'o', nil}, {"formatting", 'o', nil},
+			{"rangeFormatting", 'o', nil}, {"onTypeFormatting", 'o', nil},
+			{"declaration", 'o', nil}, {"definition", 'o', nil},
+			{"typeDefinition", 'o', nil}, {"implementation", 'o', nil},
+			{"codeAction", 'o', nil}, {"codeLens", 'o', nil},
+			{"documentLink", 'o', nil}, {"colorProvider", 'o', nil},
+			{"rename", 'o', []capField{{"dynamicRegistration", 'b', nil}, {"prepareSupport", 'b', nil}, {"honorsChangeAnnotations", 'b', nil}}}, {"publishDiagnostics", 'o', []capField{{"relatedInformation", 'b', nil}, {"versionSupport", 'b', nil}, {"tagSupport", 'o', nil}, {"codeDescriptionSupport", 'b', nil}, {"dataSupport", 'b', nil}}},
+			{"foldingRange", 'o', nil}, {"selectionRange", 'o', nil},
+			{"prepareCallHierarchy", 'o', nil}, {"semanticTokens", 'o', nil},
+			{"linkedEditingRange", 'o', nil}, {"willSaveWaitUntil", 'o', nil},
+			{"moniker", 'o', nil}, {"typeHierarchy", 'o', nil},
+			{"inlineValue", 'o', nil}, {"inlayHint", 'o', nil},
+			{"diagnostic", 'o', nil}, {"inlineCompletion", 'o', nil},
 		}},
 		// Notebook documents are a known group too
 		// (audit LOW): it was absent here, so a
 		// mistyped notebookDocument capability was
 		// accepted as an extension.
 		{"notebookDocument", []capField{
-			{"synchronization", 'o'},
+			{"synchronization", 'o', []capField{
+				{"dynamicRegistration", 'b', nil},
+				{"executionSummarySupport", 'b', nil},
+			}},
 		}},
 		{"window", []capField{
-			{"workDoneProgress", 'b'}, {"showMessage", 'o'},
-			{"showDocument", 'o'},
+			{"workDoneProgress", 'b', nil}, {"showMessage", 'o', []capField{{"messageActionItem", 'o', nil}}},
+			{"showDocument", 'o', []capField{{"support", 'b', nil}}},
 		}},
 		{"general", []capField{
-			{"staleRequestSupport", 'o'}, {"regularExpressions", 'o'},
-			{"markdown", 'o'}, {"positionEncodings", 'a'},
+			{"staleRequestSupport", 'o', []capField{{"cancel", 'b', nil}, {"retryOnContentModified", 'a', nil}}}, {"regularExpressions", 'o', []capField{{"engine", 's', nil}, {"version", 's', nil}}},
+			{"markdown", 'o', []capField{{"parser", 's', nil}, {"version", 's', nil}, {"allowedTags", 'a', nil}}}, {"positionEncodings", 'a', nil},
 		}},
 	}
 	for _, group := range capGroups {
@@ -769,6 +779,8 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 				_, ok = fv.(map[string]any)
 			case 'b':
 				_, ok = fv.(bool)
+			case 's':
+				_, ok = fv.(string)
 			case 'a':
 				if arr, isArr := fv.([]any); isArr {
 					ok = true
@@ -783,6 +795,38 @@ func (s *lspServer) handleInitialize(id json.RawMessage, params json.RawMessage)
 				s.sendError(id, lspErrInvalidParams,
 					"invalid params: initialize params.capabilities."+group.group+"."+field.name+" has the wrong type")
 				return
+			}
+			if field.kind == 'o' && len(field.children) > 0 {
+				childObj := fv.(map[string]any)
+				for _, child := range field.children {
+					cv, present := childObj[child.name]
+					if !present {
+						continue
+					}
+					childOK := false
+					switch child.kind {
+					case 'o':
+						_, childOK = cv.(map[string]any)
+					case 'b':
+						_, childOK = cv.(bool)
+					case 's':
+						_, childOK = cv.(string)
+					case 'a':
+						if arr, isArr := cv.([]any); isArr {
+							childOK = true
+							for _, item := range arr {
+								if _, isStr := item.(string); !isStr {
+									childOK = false
+								}
+							}
+						}
+					}
+					if !childOK {
+						s.sendError(id, lspErrInvalidParams,
+							"invalid params: initialize params.capabilities."+group.group+"."+field.name+"."+child.name+" has the wrong type")
+						return
+					}
+				}
 			}
 		}
 	}

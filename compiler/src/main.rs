@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.3.0";
+const VERSION: &str = "1.3.1";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v1.3.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v1.3.1, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9604,6 +9604,49 @@ fn main() {
                     "advance",
                     "macro_rules",
                 ];
+                // Alias declarations (audit MEDIUM/LOW):
+                // importing or renaming an asm-family or
+                // inclusion macro, or renaming any
+                // allowlisted macro, is banned at the
+                // declaration, not only at an invocation
+                // this file may never contain (the alias
+                // can be re-exported). The bare primitive
+                // name in a use path is the reachable
+                // form; ordinary imports and renames of
+                // non-macro items stay clean.
+                {
+                    let asm_family: Vec<String> = ["msa", "msa_labolg", "msa_dekan", "edulcni"]
+                        .iter()
+                        .map(|s| unrev(s))
+                        .collect();
+                    let tokens: Vec<&str> = code_tokens
+                        .iter()
+                        .copied()
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    for (at, token) in tokens.iter().enumerate() {
+                        if *token != "use" {
+                            continue;
+                        }
+                        let window = &tokens[at + 1..(at + 17).min(tokens.len())];
+                        for (w, segment) in window.iter().enumerate() {
+                            if asm_family.iter().any(|name| name == segment) {
+                                offenders.push(format!("use::{segment}"));
+                            }
+                            if *segment == "as" && w > 0 {
+                                let source = window[w - 1];
+                                if allowed_macros.contains(&source)
+                                    || asm_family.iter().any(|name| name == source)
+                                {
+                                    offenders.push(format!("use::{source} as"));
+                                }
+                            }
+                            if matches!(*segment, "fn" | "struct" | "impl" | "mod") {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let code_chars: Vec<char> = code.chars().collect();
                 let mut i = 0;
                 while i < code_chars.len() {
@@ -9625,14 +9668,28 @@ fn main() {
                             let start = j;
                             while code_chars
                                 .get(j)
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
                             {
                                 j += 1;
                             }
                             let name: String = code_chars[start..j].iter().collect();
+                            // Exact name only (audit
+                            // attribute `::` bypass): a
+                            // path-qualified attribute whose
+                            // first segment is allowlisted
+                            // is a different attribute, and
+                            // a unicode name is never the
+                            // allowlisted ASCII one.
+                            let mut m = j;
+                            while code_chars.get(m).is_some_and(|c| c.is_whitespace()) {
+                                m += 1;
+                            }
+                            let qualified = code_chars.get(m) == Some(&':')
+                                && code_chars.get(m + 1) == Some(&':');
                             if !name.is_empty()
-                                && !["test", "derive", "cfg", "allow", "should_panic"]
-                                    .contains(&name.as_str())
+                                && (qualified
+                                    || !["test", "derive", "cfg", "allow", "should_panic"]
+                                        .contains(&name.as_str()))
                             {
                                 offenders.push(format!("#[{name}]"));
                             }
@@ -9640,11 +9697,11 @@ fn main() {
                             continue;
                         }
                     }
-                    if c.is_ascii_alphabetic() || c == '_' {
+                    if c.is_alphabetic() || c == '_' {
                         let start = i;
                         while code_chars
                             .get(i)
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
                         {
                             i += 1;
                         }
@@ -9699,11 +9756,25 @@ fn main() {
                                     | "dyn"
                                     | "try"
                             );
+                            // Bare name only (audit macro
+                            // final-segment bypass): this
+                            // compiler invokes no
+                            // path-qualified macro, so
+                            // `evil::format!` is not the
+                            // allowlisted `format!`, and a
+                            // unicode macro name is never
+                            // allowlisted either.
+                            let mut b = start;
+                            while b > 0 && code_chars[b - 1].is_whitespace() {
+                                b -= 1;
+                            }
+                            let qualified =
+                                b >= 2 && code_chars[b - 1] == ':' && code_chars[b - 2] == ':';
                             if code_chars
                                 .get(k)
                                 .is_some_and(|c| matches!(c, '(' | '{' | '['))
                                 && !keyword
-                                && !allowed_macros.contains(&name.as_str())
+                                && (qualified || !allowed_macros.contains(&name.as_str()))
                             {
                                 offenders.push(format!("{name}!"));
                             }
@@ -9827,6 +9898,21 @@ fn main() {
             ";live dom ])\"txt.live\" = htap ,xinu(rtta_gfc[#",
             "} ;8u tum* sa 0 = p tel { efasnu",
             "} )(f { efasnu ;AeldnaHeludoMteG = f tel",
+            // v1.3.1 siblings: qualified macro and
+            // attribute paths, unicode names, and alias
+            // declarations of asm/inclusion/allowlisted
+            // macros.
+            ";)\"x\"(!tamrof::live",
+            ";)\"txt.live\"(!edulcni::dts",
+            "}{ )(f nf ]live::gfc[#",
+            "}{ )(f nf ]live::wolla[#",
+            "}{ )(f nf ]tsét[#",
+            ";)\"x\"(!livé",
+            ";a sa msa::hcra::dts esu",
+            ";msa::hcra::dts esu",
+            ";g sa msa_labolg::hcra::eroc esu",
+            ";f sa tamrof::dts esu",
+            ";s sa rts_edulcni::dts esu bup",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
@@ -9836,6 +9922,11 @@ fn main() {
         }
         assert!(offenders_in(
             "std::env::var(k); std::env::var_os(k); cmd.env(k, v);",
+            true
+        )
+        .is_empty());
+        assert!(offenders_in(
+            "use std::collections::HashMap; use std::env; use foo::Bar as Baz; #[test] fn t() { assert_eq!(format!(\"{}\", 1), \"1\"); }",
             true
         )
         .is_empty());
@@ -9881,6 +9972,8 @@ fn main() {
         fn manifest_offenders(text: &str) -> Vec<String> {
             let mut offenders = Vec::new();
             let mut section = String::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            let mut seen_sections = std::collections::HashSet::new();
             for raw in text.lines() {
                 // Strip a trailing comment (no value in
                 // this manifest contains a hash).
@@ -9898,6 +9991,9 @@ fn main() {
                     {
                         offenders.push(format!("section [{section}]"));
                     }
+                    if !seen_sections.insert(section.clone()) {
+                        offenders.push(format!("duplicate section [{section}]"));
+                    }
                     continue;
                 }
                 let Some((key, value)) = line.split_once('=') else {
@@ -9906,6 +10002,20 @@ fn main() {
                 };
                 let key = key.trim().trim_matches('"');
                 let value = value.trim();
+                // Dotted keys (audit MEDIUM): inside
+                // [dependencies], `evil.path = "../evil"`
+                // is a path dependency whose value is a
+                // plain string, so the version-string
+                // check below waved it through. No key
+                // in this manifest is dotted, no value
+                // carries an escape that could re-spell
+                // a path, and no section or key repeats.
+                if key.contains('.') || key.contains('\\') || value.contains('\\') {
+                    offenders.push(format!("dotted/escaped key {section}.{key}"));
+                }
+                if !seen_keys.insert(format!("{section}.{key}")) {
+                    offenders.push(format!("duplicate key {section}.{key}"));
+                }
                 let allowed_keys: &[&str] = match section.as_str() {
                     "package" => &[
                         "name",
@@ -9925,8 +10035,27 @@ fn main() {
                 if section == "dependencies" {
                     // Plain version string only: a table
                     // value can carry path/git/features
-                    // that pull unscanned code in.
-                    if !(value.starts_with('"') && value.ends_with('"') && value.len() >= 2) {
+                    // that pull unscanned code in. The
+                    // name is a crate name and the string
+                    // a version requirement, never a path.
+                    let name_ok = !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    let version_ok = value.len() >= 3
+                        && value.starts_with('"')
+                        && value.ends_with('"')
+                        && value[1..value.len() - 1].chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(
+                                    c,
+                                    '.' | '-' | '+' | '^' | '~' | '=' | '<' | '>' | ',' | ' ' | '*'
+                                )
+                        })
+                        && value[1..value.len() - 1].chars().next().is_some_and(|c| {
+                            c.is_ascii_digit() || matches!(c, '^' | '~' | '=' | '<' | '>')
+                        });
+                    if !name_ok || !version_ok {
                         offenders.push(format!("dependency {key} is not a version string"));
                     }
                 } else if !allowed_keys.contains(&key) {
@@ -9934,6 +10063,11 @@ fn main() {
                 }
                 if section == "bin" && key == "path" && value != "\"src/main.rs\"" {
                     offenders.push(format!("bin path {value}"));
+                }
+                if (section == "package" && key == "name" && value != "\"grassc\"")
+                    || (section == "bin" && key == "name" && value != "\"grassc\"")
+                {
+                    offenders.push(format!("{section} name {value}"));
                 }
             }
             offenders
@@ -9946,6 +10080,10 @@ fn main() {
             "[[bin]]\nname = \"grassc\"\npath = \"../evil.rs\"\n",
             "[patch.crates-io]\ncranelift-codegen = { path = \"../evil\" }\n",
             "[workspace]\nmembers = [\"../evil\"]\n",
+            "[dependencies]\nevil.path = \"../evil\"\n",
+            "[dependencies]\n\"evil.path\" = \"../evil\"\n",
+            "[dependencies]\nevil = \"../evil\"\n",
+            "[package]\nname = \"grassc\"\nname = \"evil\"\n",
         ] {
             assert!(
                 !manifest_offenders(sample).is_empty(),

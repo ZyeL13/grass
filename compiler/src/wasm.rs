@@ -2905,6 +2905,12 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
                 IrType::Bool => {
                     local_get(&mut code, arg);
                     arg += 1;
+                    // Normalise any nonzero i32 to the
+                    // canonical Grass bool 1 (audit LOW):
+                    // the host may pass 2 or -1, Grass code
+                    // and print_bool only ever see 0/1.
+                    code.push(0x45); // i32.eqz
+                    code.push(0x45); // i32.eqz
                     code.push(0xad); // i64.extend_i32_u
                 }
                 IrType::Str | IrType::Json => {
@@ -2952,6 +2958,8 @@ pub fn emit(display: &str, module: &HirModule) -> Result<Vec<u8>, Vec<Diagnostic
             IrType::Bool => {
                 local_get(&mut code, word_local);
                 code.push(0xa7); // i32.wrap_i64
+                code.push(0x45); // i32.eqz
+                code.push(0x45); // i32.eqz (canonical 0/1 out)
             }
             IrType::Str | IrType::Json => {
                 local_get(&mut code, word_local);
@@ -3958,7 +3966,7 @@ fn main() {
         // string/json crossing, invalid bytes trap with a
         // readable last error, repeated calls bounded by
         // arena reset.
-        let source = "pub fn calculate_damage(base, armor) => base - armor\npub fn greet(name) => concat(\"hello, \", name)\npub fn scale(x) => x * 2.5\npub fn bump(doc) => json_set(doc, \"count\", json_from_int(json_as_int(json_get(doc, \"count\")) + 1))\nfn main() { print(calculate_damage(100, 20)) }\n";
+        let source = "pub fn calculate_damage(base, armor) => base - armor\npub fn greet(name) => concat(\"hello, \", name)\npub fn scale(x) => x * 2.5\npub fn bump(doc) => json_set(doc, \"count\", json_from_int(json_as_int(json_get(doc, \"count\")) + 1))\npub fn flag(b) => if b { 1 } else { 0 }\npub fn negate(b) => if b { false } else { true }\nfn main() { print(calculate_damage(100, 20)) print(flag(true)) print(negate(false)) }\n";
         let bytes = compile_wasm(source).expect("ffi compiles");
         let (_s, _i, exports) = structure(&bytes);
         for name in [
@@ -3993,6 +4001,7 @@ let e;
 const read = (ptr, len) => new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, len));
 const { instance } = await WebAssembly.instantiate(bytes, { env: {
   print_int: () => {},
+  print_bool: () => {},
   fatal: (ptr, len) => { throw new Error(read(ptr, len)); },
   format_float: () => { throw new Error("no float format expected"); },
   parse_float: (ptr, len) => Number(read(ptr, len)),
@@ -4000,7 +4009,7 @@ const { instance } = await WebAssembly.instantiate(bytes, { env: {
 e = instance.exports;
 if (e.grass_abi_version() !== 1) throw new Error("abi");
 const manifest = JSON.parse(read(e.grass_abi_manifest_ptr(), e.grass_abi_manifest_len()));
-if (manifest.abi !== 1 || manifest.exports.length !== 4) throw new Error("manifest " + JSON.stringify(manifest));
+if (manifest.abi !== 1 || manifest.exports.length !== 6) throw new Error("manifest " + JSON.stringify(manifest));
 e.grass_init();
 const write = (text) => {
   const data = new TextEncoder().encode(text);
@@ -4027,6 +4036,22 @@ trapped = false;
 try { e.bump(...write("{nope")); } catch { trapped = true; }
 if (!trapped) throw new Error("invalid json accepted");
 if (!read(e.grass_last_error_ptr(), e.grass_last_error_len()).includes("invalid json")) throw new Error("json last error");
+// Inbound ptr/len bounds (audit D2): out-of-memory,
+// wrapping, and huge-length pairs trap with a recorded
+// reason, never read past the buffer.
+for (const [p, l] of [[e.memory.buffer.byteLength + 100, 4], [0xffffffff, 4], [bad, 0xffffffff], [e.memory.buffer.byteLength, 1]]) {
+  trapped = false;
+  try { e.greet(p, l); } catch { trapped = true; }
+  if (!trapped) throw new Error(`oob accepted ${p}/${l}`);
+  if (!read(e.grass_last_error_ptr(), e.grass_last_error_len()).includes("outside module memory")) throw new Error("oob last error");
+}
+trapped = false;
+try { e.bump(0xffffffff, 8); } catch { trapped = true; }
+if (!trapped) throw new Error("oob json accepted");
+// Bool normalisation (audit LOW): any nonzero i32 is
+// canonical true inside, and 0/1 on the way out.
+if (e.flag(2) !== 1n || e.flag(-1) !== 1n || e.flag(0) !== 0n) throw new Error("bool in");
+if (e.negate(2) !== 0 || e.negate(0) !== 1) throw new Error("bool out");
 // Bounded repeated calls with arena reset per call.
 const warm = e.memory.buffer.byteLength;
 for (let i = 0; i < 20000; i++) {

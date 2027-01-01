@@ -71,11 +71,12 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v1.3.0**. The public release line restarted at
+Current version: **v1.3.1**. The public release line restarted at
 v1.0.0 (§105); v1.1.0 replaced the WASM bump allocator with a
 free-list allocator + arena watermarks (§106), v1.2.0 added
-the math builtins (§107), and v1.3.0 adds the WASM FFI
-(§108). Repo:
+the math builtins (§107), v1.3.0 added the WASM FFI (§108),
+and v1.3.1 closes the release/FFI/env-gate audit findings
+(§109). Repo:
 https://github.com/ZyeL13/grass — run it with `npx grass-lang`,
 clone it and `./scripts/build-termux.sh` (phone), or
 `./scripts/test.sh` (tests).
@@ -1191,7 +1192,10 @@ The npm package (`npm/`, published as `grass-lang`) is a small
 dependency-free wrapper, not a second implementation. On first use
 it downloads the matching `grass` + `grassc` pair from the GitHub
 release for the same version, verifies the archive against the
-release `SHA256SUMS`, and caches the verified pair under
+hash pinned inside the npm package itself (`pinned-hashes.json`,
+filled from the release before publish; the release
+`SHA256SUMS` is a cross-check, never the sole authority), and
+caches the verified pair under
 `~/.cache/grass-lang/<version>/<target>`; later runs are offline.
 Prebuilt targets: Linux x64, Linux arm64, Android arm64 (Termux).
 Compiling a program still links through the system C compiler, so
@@ -1551,9 +1555,13 @@ and stays valid until a reset reclaims it, copy out anything
 kept longer. `grass_init()` initialises the heap before the
 first call (exported calls also initialise it), so hosts can
 `grass_alloc` argument buffers first; mark/reset around each
-call bounds repeated-call memory. Errors: invalid UTF-8 or
-JSON argument bytes never reach Grass code, the call traps
-and the reason is readable via `grass_last_error_ptr/len`;
+call bounds repeated-call memory. Inbound `(ptr, len)` pairs
+are bounds-checked against module memory in 64-bit before any
+read, and bool arguments are normalised (any nonzero i32 is
+true; returns are canonical 0/1). Errors: out-of-bounds,
+invalid UTF-8, or invalid JSON argument bytes never reach
+Grass code, the call traps and the reason is readable via
+`grass_last_error_ptr/len`;
 Grass fatals inside a call keep the `env.fatal` contract.
 See `examples/wasm-ffi.grass` + `examples/wasm-ffi-host.mjs`.
 
@@ -1607,7 +1615,7 @@ unwritable build leaves any existing output byte-identical
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **425 automated tests** (338 Rust + 87 Go) plus a
+- **429 automated tests** (342 Rust + 87 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1954,6 +1962,14 @@ is bounded by the evidence:
   (BUILD-REPORT §108): pub fn exports, ABI version +
   manifest, string/json buffers, last-error. Phone
   v1.3.0 NOT VERIFIED (expect banner v1.3.0, Rust 342,
+  Go 87, harness 618/618 `rss`). v1.3.1 closes the
+  v1.3.0-span + v3.29.5 audit findings (BUILD-REPORT §109):
+  pinned npm archive hashes and a bound cache marker,
+  release test/build/publish trust split with no clobber,
+  packager ELF validation, WASM FFI inbound bounds and bool
+  normalisation, env-gate qualified/alias/unicode/dotted-key
+  siblings, LSP capability depth-2, docs counts. Phone
+  v1.3.1 NOT VERIFIED (expect banner v1.3.1, Rust 342,
   Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
@@ -2155,7 +2171,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-425 automated tests (338 Rust + 87 Go) plus the 618-program proof
+429 automated tests (342 Rust + 87 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

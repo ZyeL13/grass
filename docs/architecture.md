@@ -133,7 +133,7 @@ in one sentence and can be checked exhaustively to a bound.
 
 Grass grew by audit, and the records are part of the project:
 
-- **Test suite**: 425 automated tests (338 Rust + 87 Go) via
+- **Test suite**: 429 automated tests (342 Rust + 87 Go) via
   `./scripts/test.sh`, which fails the gate on any SKIP line or
   ignored test, bounds every stage, and refuses a second
   concurrent run. Lint gates run in CI before the suite: cargo
@@ -158,12 +158,17 @@ Grass grew by audit, and the records are part of the project:
   [BUILD-REPORT.md](https://github.com/ZyeL13/grass/blob/main/BUILD-REPORT.md). A fix that only closes
   the reported trigger is not accepted as a fix.
 - **Release archives**: a `vX.Y.Z` tag runs the release
-  workflow, which refuses to build unless the tag matches the
-  CLI, compiler, VS Code, and npm version pins, then packages the
-  matched `grass` + `grassc` pair for Linux x64, Linux arm64, and
-  Android arm64 with a `SHA256SUMS` the npm wrapper verifies
-  before caching anything. npm is published manually after the
-  GitHub release exists.
+  workflow — test gate, then a read-only build job, then a
+  publish job that checks out no repository code and never
+  clobbers an existing release. It refuses to build unless the
+  tag matches the CLI, compiler, VS Code, and npm version pins,
+  then packages the matched `grass` + `grassc` pair (ELF
+  architecture, loader, and version validated by the packager)
+  for Linux x64, Linux arm64, and Android arm64. The npm
+  wrapper verifies downloads against the archive hash pinned
+  inside the npm package, filled from the release `SHA256SUMS`
+  before the manual npm publish; the same-origin checksum file
+  alone is never trusted.
 - **Phone verification**: claimed only from the phone's own
   output, scoped per version. CI green proves the pushed tree;
   it does not prove the phone build, and the docs never merge

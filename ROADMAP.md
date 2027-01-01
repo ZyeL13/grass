@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.3.0; garis rilis publik
+dengan status jujur per versi terakhir (v1.3.1; garis rilis publik
 restart dari v3.29.5 development, §105), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
@@ -1126,8 +1126,17 @@ crossing ((ptr,len) buffer, copy-in, arena-owned copy-out),
 belum terverifikasi (expect banner v1.3.0, Rust 342, Go 87,
 harness 618/618 rss). Detail: §108.
 
-**Yang belum:** verifikasi HP v1.3.0; tag + GitHub release +
-npm publish (manual, belum dilakukan);
+**v1.3.1 — audit fix round:** pin hash arsip di paket npm +
+marker cache terikat (planted/symlink ditolak), workflow
+release test/build/publish terpisah tanpa clobber, packager
+validasi ELF, FFI inbound bounds + bool normalisation,
+env-gate qualified/alias/unicode/dotted-key, LSP depth-2,
+docs counts. 429 tes (342 Rust + 87 Go), harness 618/618.
+HP v1.3.1 belum terverifikasi (expect banner v1.3.1, Rust
+342, Go 87, harness 618/618 rss). Detail: §109.
+
+**Yang belum:** verifikasi HP v1.3.1; tag + GitHub release +
+isi pinned-hashes + npm publish (manual, belum dilakukan);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).
 

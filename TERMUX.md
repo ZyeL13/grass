@@ -307,6 +307,11 @@ v1.3.0 (BUILD-REPORT §108) adds the WASM FFI: pub fn exports,
 ABI version + manifest, string/json buffers, last-error.
 Phone v1.3.0 NOT VERIFIED (429 tests + 618-program harness;
 expect banner v1.3.0, Rust 342, Go 87, harness 618/618
+`rss`). v1.3.1 (BUILD-REPORT §109) closes the release/FFI/
+env-gate audit findings; the npm wrapper now requires the
+archive hash pinned in the package and a bound cache marker.
+Phone v1.3.1 NOT VERIFIED (429 tests + 618-program harness;
+expect banner v1.3.1, Rust 342, Go 87, harness 618/618
 `rss`). v3.18.1 fixes the v3.18
 audit MEDIUM + LOWs (empty-CC cache normalization,
 driver environment hashed, bounded cache lock,

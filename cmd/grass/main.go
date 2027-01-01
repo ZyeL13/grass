@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "1.3.0"
+const version = "1.3.1"
 
 // diagnostic is one error as grassc reports it in JSON.
 type diagnostic struct {

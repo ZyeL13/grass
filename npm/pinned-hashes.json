@@ -1,0 +1,1 @@
+{"comment":"SHA256 of each release archive, filled from the published release SHA256SUMS after the tag workflow runs and before npm publish. The wrapper refuses to download or run a cached pair whose archive hash is not pinned here, so the same-origin SHA256SUMS is never the sole authority.","pins":{}}
