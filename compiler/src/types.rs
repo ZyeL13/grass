@@ -2272,6 +2272,11 @@ impl Checker {
                         (&[Ty::Float, Ty::Float], Ty::Float)
                     }
                     SysOp::MathPi | SysOp::MathE => (&[], Ty::Float),
+                    // RNG (v1.4): seed/range are int, next is
+                    // a full-range int, float is [0, 1).
+                    SysOp::RngSeed | SysOp::RngRange => (&[Ty::Int], Ty::Int),
+                    SysOp::RngNext => (&[], Ty::Int),
+                    SysOp::RngFloat => (&[], Ty::Float),
                     SysOp::Abs | SysOp::Min | SysOp::Max => {
                         unreachable!("abs/min/max handled above")
                     }

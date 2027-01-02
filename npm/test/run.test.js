@@ -84,7 +84,7 @@ function pairPins(archive = pairZip()) {
 }
 
 test('targets and asset names are the release contract', () => {
-  assert.equal(VERSION, '1.3.2');
+  assert.equal(VERSION, '1.4.0');
   assert.equal(targetFor('linux', 'x64'), 'linux-x64');
   assert.equal(targetFor('linux', 'arm64'), 'linux-arm64');
   assert.equal(targetFor('android', 'arm64'), 'android-arm64');
@@ -95,8 +95,8 @@ test('targets and asset names are the release contract', () => {
 
 test('checksum parsing is exact', () => {
   const sha = 'a'.repeat(64);
-  assert.equal(parseChecksums(`${sha}  grass-v1.3.2-linux-x64.zip\n`, 'grass-v1.3.2-linux-x64.zip'), sha);
-  assert.throws(() => parseChecksums(`${sha}  other.zip\n`, 'grass-v1.3.2-linux-x64.zip'), /no entry/);
+  assert.equal(parseChecksums(`${sha}  grass-v1.4.0-linux-x64.zip\n`, 'grass-v1.4.0-linux-x64.zip'), sha);
+  assert.throws(() => parseChecksums(`${sha}  other.zip\n`, 'grass-v1.4.0-linux-x64.zip'), /no entry/);
   assert.throws(() => parseChecksums('not a checksum\n', 'x.zip'), /malformed/);
 });
 
@@ -121,9 +121,9 @@ test('ensureInstalled verifies, caches, and then stays offline', async () => {
   const downloadBuffer = async (url) => {
     downloads += 1;
     if (url.endsWith('/SHA256SUMS')) {
-      return Buffer.from(`${sha}  grass-v1.3.2-linux-x64.zip\n`);
+      return Buffer.from(`${sha}  grass-v1.4.0-linux-x64.zip\n`);
     }
-    assert.ok(url.endsWith('/grass-v1.3.2-linux-x64.zip'));
+    assert.ok(url.endsWith('/grass-v1.4.0-linux-x64.zip'));
     return archive;
   };
 
@@ -164,7 +164,7 @@ test('ensureInstalled refuses a checksum mismatch', async () => {
       baseUrl: 'https://example.invalid/releases/v1.3.2',
       downloadBuffer: async (url) =>
         url.endsWith('/SHA256SUMS')
-          ? Buffer.from(`${'0'.repeat(64)}  grass-v1.3.2-linux-x64.zip\n`)
+          ? Buffer.from(`${'0'.repeat(64)}  grass-v1.4.0-linux-x64.zip\n`)
           : archive,
     }),
     /checksum mismatch/,
@@ -198,7 +198,7 @@ test('planted or symlinked cache entries are reinstalled, never run', async () =
       ? Buffer.from(`${sha}  ${assetName(VERSION, 'linux-x64')}\n`)
       : archive;
 
-  for (const plant of ['planted', 'symlink', 'swapped', 'informed']) {
+  for (const plant of ['planted', 'symlink', 'swapped', 'informed', 'sparse']) {
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grass-npm-cache-'));
     const dir = path.join(cacheDir, VERSION, 'linux-x64');
     fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -211,6 +211,12 @@ test('planted or symlinked cache entries are reinstalled, never run', async () =
       fs.mkdirSync(dir, { recursive: true });
       const body = '#!/bin/sh\necho planted\n';
       fs.writeFileSync(path.join(dir, 'grass'), body, { mode: 0o755 });
+      if (plant === 'sparse') {
+        // Sparse-cache DoS (audit LOW): a huge sparse
+        // binary must be refused by size, not read whole
+        // into memory by the hash check.
+        fs.truncateSync(path.join(dir, 'grass'), 512 * 1024 * 1024);
+      }
       fs.writeFileSync(path.join(dir, 'grassc'), body, { mode: 0o755 });
       const hash = sha256(body);
       // Self-consistent marker, but not bound to the pin
@@ -324,6 +330,9 @@ test('publish gate refuses empty or incomplete pins (audit A-M2-R)', () => {
     fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'),
   );
   assert.match(pkg.scripts.prepublishOnly, /check-pins\.js/);
+  // Publishing a prebuilt tarball skips prepublishOnly,
+  // so tarball creation itself is gated too.
+  assert.match(pkg.scripts.prepack, /check-pins\.js/);
   assert.ok(pkg.files.includes('scripts/check-pins.js'));
   assert.ok(pkg.files.includes('pinned-hashes.json'));
 });

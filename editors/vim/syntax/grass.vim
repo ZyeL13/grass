@@ -23,7 +23,7 @@ syntax keyword grassBuiltin replace path_join file_exists mkdir remove_file
 syntax keyword grassBuiltin append_file read_stdin format_ms is_error
 syntax keyword grassBuiltin error_message with_context expect_ok to_float
 syntax keyword grassBuiltin float_to_int float_to_string
-syntax keyword grassBuiltin pow sqrt log exp floor ceil round abs min max sin cos tan atan2 PI E
+syntax keyword grassBuiltin pow sqrt log exp floor ceil round abs min max sin cos tan atan2 PI E rng_seed rng_next rng_range rng_float
 
 syntax match grassNumber "\v<\d+(\.\d+)?([eE][+-]?\d+)?>"
 syntax region grassString start=+"+ skip=+\\.+ end=+"+ oneline

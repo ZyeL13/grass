@@ -155,8 +155,66 @@ function validatePinnedHashes(pins, version = VERSION) {
   return problems;
 }
 
-function sha256File(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+// Hash through an open descriptor with a size cap
+// (audit LOW sparse-cache DoS): a planted sparse file
+// of unbounded size must be refused by its stat, not
+// read into memory first. O_NOFOLLOW keeps the hashed
+// bytes the file that was stat'ed, not a symlink swap.
+function sha256File(file, maxBytes = MAX_BINARY_BYTES) {
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(file, flags);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new Error(`refusing to hash oversized file: ${file}`);
+    }
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.alloc(1024 * 1024);
+    let total = 0;
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > maxBytes) {
+        throw new Error(`refusing to hash oversized file: ${file}`);
+      }
+      hash.update(buffer.subarray(0, read));
+    }
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Bounded marker read through a descriptor, same
+// reasoning as sha256File: stat-then-readFileSync lets
+// a swapped-in huge file be read whole.
+function readBoundedFile(file, maxBytes) {
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(file, flags);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new Error(`refusing to read oversized file: ${file}`);
+    }
+    const chunks = [];
+    let total = 0;
+    const buffer = Buffer.alloc(8192);
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > maxBytes) {
+        throw new Error(`refusing to read oversized file: ${file}`);
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, read)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 // A cache entry is trusted only when it is bound end to
@@ -186,8 +244,7 @@ function cachedInstall(dir, expected = {}) {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink()) return null;
     }
-    if (fs.lstatSync(marker).size > 4096) return null;
-    const record = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    const record = JSON.parse(readBoundedFile(marker, 4096));
     if (
       record.version !== version ||
       record.target !== target ||
@@ -605,7 +662,25 @@ function runChild(installed, args, options = {}) {
 }
 
 async function main(args = process.argv.slice(2), options = {}) {
-  const installed = await ensureInstalled(options);
+  let installed = await ensureInstalled(options);
+  // TOCTOU narrowing (audit LOW): re-verify the pair
+  // against the pins immediately before spawning, so a
+  // swap between install-check and exec is caught and
+  // reinstalled rather than run. The residual window
+  // between this check and execve is same-user only:
+  // anyone who can write the cache and win that race
+  // already runs code as this user.
+  const bound = {
+    ...options,
+    version: options.version || VERSION,
+    target: options.target || targetFor(options.platform, options.arch),
+  };
+  if (!cachedInstall(installed.dir, bound)) {
+    installed = await ensureInstalled(options);
+    if (!cachedInstall(installed.dir, bound)) {
+      throw new Error('installed Grass pair failed pin verification; refusing to run');
+    }
+  }
   return runChild(installed, args, options);
 }
 

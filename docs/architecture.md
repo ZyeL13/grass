@@ -133,7 +133,7 @@ in one sentence and can be checked exhaustively to a bound.
 
 Grass grew by audit, and the records are part of the project:
 
-- **Test suite**: 429 automated tests (342 Rust + 87 Go) via
+- **Test suite**: 431 automated tests (344 Rust + 87 Go) via
   `./scripts/test.sh`, which fails the gate on any SKIP line or
   ignored test, bounds every stage, and refuses a second
   concurrent run. Lint gates run in CI before the suite: cargo

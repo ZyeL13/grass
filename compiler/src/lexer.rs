@@ -186,6 +186,13 @@ pub enum TokenKind {
     Atan2,
     MathPi,
     MathE,
+    /// RNG builtins (v1.4, section 112): explicit-seed
+    /// deterministic splitmix64. Keywords like the other
+    /// builtins, so they can never be shadowed.
+    RngSeed,
+    RngNext,
+    RngRange,
+    RngFloat,
     /// An identifier such as `main` or `count`. Only `main` is
     /// accepted as a function name by the parser, but the lexer does
     /// not decide that.
@@ -697,6 +704,10 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "atan2" => TokenKind::Atan2,
                     "PI" => TokenKind::MathPi,
                     "E" => TokenKind::MathE,
+                    "rng_seed" => TokenKind::RngSeed,
+                    "rng_next" => TokenKind::RngNext,
+                    "rng_range" => TokenKind::RngRange,
+                    "rng_float" => TokenKind::RngFloat,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token {

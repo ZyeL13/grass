@@ -40,6 +40,7 @@ grass run examples/fib.grass
 | `examples/clone.grass` | `clone` deep copy preserving sharing; functional `json_del` | `1`, `9`, `8`, `7`, … |
 | `examples/dialog.grass` | The retired dialog surface, inert since v2.0.0 | `[5]`, `[5]` |
 | `examples/floats.grass` | f64 literals, explicit conversion, IEEE edges | `[1.5, 2.25, 0.75]`, `1.5`, `0.30000000000000004`, … |
+| `examples/rng.grass` | Deterministic RNG (v1.4): explicit seed, save/restore, 10,000-tick economy/combat replay | `0`, `-4767286540954276203`, … |
 | `examples/math.grass` | Math builtins (v1.2): pow/sqrt/log/exp, floor/ceil/round, abs/min/max, trig, PI/E, NaN/-inf edges | `8.0`, `4.0`, `2.302585092994046`, … |
 | `examples/json.grass` | Parse, accessors, construction, functional `json_set`/`json_push` | `object`, `zyel`, `31`, … |
 

@@ -1255,6 +1255,55 @@ EXPORT char *gr_trim(const char *text) {
     return str_new(data + lo, hi - lo);
 }
 
+/* ---- deterministic RNG (v1.4, section 112) ----
+ * Splitmix64 with an explicit seed: the same seed and the
+ * same sequence of draws produce the same values on every
+ * target, native and WASM, because every step is defined
+ * 64-bit unsigned arithmetic. The state starts at 0 (also
+ * deterministic, never clock-seeded); rng_seed(seed) sets
+ * it and returns the previous state, so a caller can save
+ * and restore around a replay. rng_range uses rejection
+ * sampling, so every value in [0, bound) is equiprobable;
+ * a non-positive bound is a clean fatal. rng_float takes
+ * the top 53 bits scaled by 2^-53: [0, 1), exact on both
+ * targets. This is a simulation RNG, not a cryptographic
+ * one: the sequence is predictable from the seed by
+ * design. */
+static uint64_t rng_state = 0;
+
+static uint64_t rng_draw(void) {
+    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+EXPORT word gr_rng_seed(word seed) {
+    word previous = (word)rng_state;
+    rng_state = (uint64_t)seed;
+    return previous;
+}
+
+EXPORT word gr_rng_next(void) { return (word)rng_draw(); }
+
+EXPORT word gr_rng_range(word bound) {
+    if (bound <= 0)
+        fatal_cstr("grass: rng_range bound must be positive\n");
+    uint64_t n = (uint64_t)bound;
+    uint64_t threshold = (uint64_t)(-n) % n;
+    for (;;) {
+        uint64_t draw = rng_draw();
+        if (draw >= threshold) return (word)(draw % n);
+    }
+}
+
+EXPORT word gr_rng_float(void) {
+    double value = (double)(rng_draw() >> 11) * (1.0 / 9007199254740992.0);
+    word bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 EXPORT char *gr_to_string(word value) {
     struct buf b = {0};
     buf_put_int(&b, value);

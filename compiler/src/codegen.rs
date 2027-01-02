@@ -2364,6 +2364,10 @@ pub fn emit_object(ir: &IrModule, obj_path: &Path) -> Result<Vec<&'static Runtim
                 vec![types::I64, pointer_ty, pointer_ty],
             ),
             (SysOp::Exec, "grass_exec", vec![pointer_ty, pointer_ty]),
+            (SysOp::RngSeed, "grass_rng_seed", vec![types::I64]),
+            (SysOp::RngNext, "grass_rng_next", vec![]),
+            (SysOp::RngRange, "grass_rng_range", vec![types::I64]),
+            (SysOp::RngFloat, "grass_rng_float", vec![]),
         ] {
             let id = declare_libc(&mut module, symbol, &params, &[types::I64])?;
             ids.insert(op, id);

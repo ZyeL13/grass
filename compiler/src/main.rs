@@ -33,11 +33,11 @@ use std::process::ExitCode;
 
 use diag::{emit, Diagnostic};
 
-const VERSION: &str = "1.3.2";
+const VERSION: &str = "1.4.0";
 
 fn usage() -> String {
     format!(
-        "grassc {VERSION} — Grass compiler core (v1.3.2, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
+        "grassc {VERSION} — Grass compiler core (v1.4.0, WASM full parity + VSCode LSP client + visibility modules + C runtime object cache + doc generator + namespace modules + VSCode extension + watch + REPL + wasm32 target + maps + JSON + HTTP + usable pack + error ergonomics + JSON construction + local imports + pinned packages + floats + assert + exec + clone/json_del + diagnose + reference counting)\n\
          \n\
          Usage:\n\
          \x20 grassc compile <input.grass> -o <output> [--diagnostics-json] [--target native|wasm32]\n\
@@ -9592,8 +9592,7 @@ fn main() {
                 // `use` statement: any segment or bound
                 // name that is an allowlisted macro or
                 // attribute, an asm/inclusion name, or a
-                // glob other than `super::*` / a local
-                // enum glob fails at the declaration.
+                // glob other than `super::*` fails at the declaration.
                 let code = {
                     // Raw identifiers are spelling, not
                     // a different name: normalise them
@@ -9664,10 +9663,9 @@ fn main() {
                 // any path segment or alias target is an
                 // allowlisted macro/attribute name or an
                 // asm/inclusion name, or when it globs
-                // anything but `super::*` or an enum
-                // defined in this file (the two globs
-                // this compiler actually writes; a glob
-                // of a scanned local module would still
+                // anything but `super::*` (the one glob
+                // this compiler writes; a glob of a
+                // scanned local module would still
                 // re-export whatever it binds). The one
                 // exact exception is `use std::env;`,
                 // the environment module itself. A
@@ -9684,21 +9682,16 @@ fn main() {
                             || allowed_attrs.contains(&name)
                             || asm_family.iter().any(|n| n == name)
                     };
-                    // Enums defined in this file, for the
-                    // variant glob.
-                    let mut local_enums: Vec<String> = Vec::new();
-                    {
-                        let toks: Vec<&str> = code_tokens
-                            .iter()
-                            .copied()
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        for pair in toks.windows(2) {
-                            if pair[0] == "enum" {
-                                local_enums.push(pair[1].to_string());
-                            }
-                        }
-                    }
+                    // No enum-glob exception (v1.3.3
+                    // MEDIUM ENV-GATE-DECOY-ENUM-GLOB):
+                    // collecting `enum Name` token pairs
+                    // cannot prove the globbed name is
+                    // that enum in that scope — a decoy
+                    // enum in a function or nested module
+                    // laundered `use evil as Evil; use
+                    // Evil::*;`. Variant imports are
+                    // written explicitly instead, so the
+                    // only glob left is `super::*`.
                     let chars: Vec<char> = code.chars().collect();
                     let mut at = 0;
                     while at < chars.len() {
@@ -9735,10 +9728,7 @@ fn main() {
                             continue;
                         }
                         if compact.contains('*') {
-                            let enum_glob = compact
-                                .strip_suffix("::*")
-                                .is_some_and(|name| local_enums.iter().any(|e| e == name));
-                            if compact != "super::*" && !enum_glob {
+                            if compact != "super::*" {
                                 offenders.push(format!("use {compact}"));
                             }
                             continue;
@@ -10141,6 +10131,10 @@ fn main() {
             "} }{ >= )( { edulcni !selur_orcam",
             ";live dom ]\"sr.live\" = htap#r[#",
             ";*::livE esu ;livE sa negedoc_tfilenarc esu",
+            ";*::tcidreV esu } A { tcidreV mune",
+            ";*::livE esu ;livE sa live esu } } A { livE mune { )(f nf",
+            ";*::livE esu ;livE sa live esu } } A { livE mune { renni dom",
+            ";*::livE esu ;livE sa live esu",
         ] {
             let sample: String = sample.chars().rev().collect();
             assert!(
@@ -10158,13 +10152,13 @@ fn main() {
             true
         )
         .is_empty());
-        // The two globs this compiler writes, the
+        // The one glob this compiler writes, the
         // built-in derive list, a raw-identifier
         // attribute spelling of a genuine attribute,
         // and the one local macro definition stay
         // clean (v1.3.2).
         assert!(offenders_in(
-            "use super::*; enum Verdict { A } use Verdict::*; #[derive(Debug, Clone)] struct S; #[allow(dead_code)] fn f() {}",
+            "use super::*; enum Verdict { A } use Verdict::A; #[derive(Debug, Clone)] struct S; #[allow(dead_code)] fn f() {}",
             true
         )
         .is_empty());
@@ -10766,7 +10760,7 @@ fn main() {
 
     #[test]
     fn audit242_fallback_verdict_logic() {
-        use FallbackVerdict::*;
+        use FallbackVerdict::{Asserted, AssertedAfterFlake, Fail, OutOfClaim};
         let ok5 = [true; 5];
         let flaky = [true, true, false, true, true];
         // 512 KiB: strict, never out-of-claim, no forgiveness.
@@ -12863,6 +12857,39 @@ fn main() {
         let diags = compile_file(&input, &dir.join("out"), false).expect_err("mix must fail");
         assert!(
             diags[0].message.contains("min(...)"),
+            "{:?}",
+            diags[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v14_rng_deterministic_replay_native() {
+        // v1.4 RNG: explicit-seed splitmix64 golden values,
+        // save/restore via rng_seed's previous-state return,
+        // and replay from initial state + action sequence:
+        // 10000 economy/combat ticks, twice, identical and
+        // golden. The wasm twin asserts the identical
+        // output (cross-target golden parity).
+        let (stdout, code) = compile_and_run("v14-rng", "fn simulate(seed, ticks, actions) {\n saved := rng_seed(seed)\n gold := 100\n hp := 1000\n kills := 0\n i := 0\n while i < ticks {\n  act := actions[i % len(actions)]\n  if act == 0 { gold = gold + rng_range(10) } else { if act == 1 { hp = hp - rng_range(7) if hp <= 0 { kills = kills + 1 hp = 1000 } } else { gold = gold - 3 hp = hp + rng_range(5) } }\n  i = i + 1\n }\n restored := rng_seed(saved)\n return [gold, hp, kills, restored]\n}\nfn main() {\n print(rng_seed(42))\n print(rng_next()) print(rng_next()) print(rng_next())\n print(rng_seed(42))\n i := 0 while i < 5 { print(rng_range(100)) i = i + 1 }\n print(rng_seed(42)) print(rng_float())\n a := simulate(1234, 10000, [0, 1, 1, 2, 0, 1])\n b := simulate(1234, 10000, [0, 1, 1, 2, 0, 1])\n print(a) print(b)\n print(assert(a[0] == b[0] && a[1] == b[1] && a[2] == b[2], \"replay diverged\"))\n}\n");
+        assert_eq!((stdout.as_str(), code), ("0\n-4767286540954276203\n2949826092126892291\n5139283748462763858\n-2691343689449507735\n13\n91\n58\n64\n50\n1663341875487337619\n0.7415648787718233\n[10257, 529, 11, 6269817706955864354]\n[10257, 529, 11, 6269817706955864354]\ntrue\n", 0));
+        // Non-positive bound is a clean fatal, not a hang
+        // or a modulo-by-zero trap.
+        let (stdout, stderr, code) =
+            compile_and_run_capture("v14-rng-bound", "fn main() { print(rng_range(0)) }\n");
+        assert_eq!(stdout, "");
+        assert_eq!(code, 1);
+        assert!(
+            stderr.contains("rng_range bound must be positive"),
+            "stderr: {stderr:?}"
+        );
+        // Float seed is a compile error naming the type.
+        let dir = test_dir("v14-rng-type");
+        let input = write_source(&dir, "bad.grass", "fn main() { print(rng_seed(1.5)) }\n");
+        let diags =
+            compile_file(&input, &dir.join("out"), false).expect_err("float seed must fail");
+        assert!(
+            diags[0].message.contains("rng_seed(...)"),
             "{:?}",
             diags[0].message
         );

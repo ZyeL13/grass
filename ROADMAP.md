@@ -1,7 +1,7 @@
 # Grass Roadmap — Arsitektur Pipeline Compiler (grassc)
 
 Dokumen ini adalah peta jalan, bukan spek statis. Setiap tahap dicatat
-dengan status jujur per versi terakhir (v1.3.2; garis rilis publik
+dengan status jujur per versi terakhir (v1.4.0; garis rilis publik
 restart dari v3.29.5 development, §105), supaya jelas mana yang
 sudah ada, mana yang separuh, dan mana yang belum disentuh sama sekali.
 
@@ -1146,7 +1146,24 @@ statement utuh (glob/alias/raw-ident siblings). 429 tes
 belum terverifikasi (expect banner v1.3.2, Rust 342, Go
 87, harness 618/618 rss). Detail: §110.
 
-**Yang belum:** verifikasi HP v1.3.2; tag + GitHub release +
+**v1.3.3 — audit fix round:** env-gate tidak lagi percaya
+decoy local enum untuk glob (cuma `super::*`; variant
+import eksplisit), prepack pin-gate, hash cache size-capped
+via descriptor, re-verify pair sebelum spawn. 429 tes
+(342 Rust + 87 Go), harness 618/618, npm 10/10. HP v1.3.3
+belum terverifikasi (expect banner v1.3.3, Rust 342, Go
+87, harness 618/618 rss). Detail: §111.
+
+**v1.4.0 — deterministic RNG:** `rng_seed`/`rng_next`/
+`rng_range`/`rng_float`, splitmix64 seed eksplisit,
+save/restore state, kontrak deterministic native/WASM,
+golden test + replay initial state + actions 10.000 tick
+economy/combat. 431 tes (344 Rust + 87 Go), harness
+618/618, npm 10/10. HP v1.4.0 belum terverifikasi (expect
+banner v1.4.0, Rust 344, Go 87, harness 618/618 rss).
+Detail: §112.
+
+**Yang belum:** verifikasi HP v1.4.0; tag + GitHub release +
 copy pinned-hashes + npm publish (manual, belum dilakukan);
 optimasi elisi retain/release (belum perlu);
 hapus elemen array JSON (belum diputuskan).

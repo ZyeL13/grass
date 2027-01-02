@@ -192,7 +192,7 @@ reruns.
 ./scripts/test.sh --verbose  # full per-test output
 ```
 
-429 automated tests (342 Rust + 87 Go) plus the 618-program
+431 automated tests (344 Rust + 87 Go) plus the 618-program
 proof harness. The script builds the release `grassc` first so
 no Go test silently skips, fails the gate on any SKIP line or
 ignored test, heartbeats every 30s, bounds every stage, and

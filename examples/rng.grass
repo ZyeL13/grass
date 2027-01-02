@@ -1,0 +1,38 @@
+# Deterministic RNG (v1.4): explicit seed, same sequence
+# on native and WASM. Replay = initial state + actions.
+fn simulate(seed, ticks, actions) {
+    saved := rng_seed(seed)
+    gold := 100
+    hp := 1000
+    kills := 0
+    i := 0
+    while i < ticks {
+        act := actions[i % len(actions)]
+        if act == 0 {
+            gold = gold + rng_range(10)
+        } else {
+            if act == 1 {
+                hp = hp - rng_range(7)
+                if hp <= 0 {
+                    kills = kills + 1
+                    hp = 1000
+                }
+            } else {
+                gold = gold - 3
+                hp = hp + rng_range(5)
+            }
+        }
+        i = i + 1
+    }
+    restored := rng_seed(saved)
+    return [gold, hp, kills]
+}
+
+fn main() {
+    print(rng_seed(42))
+    print(rng_next())
+    print(rng_range(100))
+    print(rng_float())
+    print(simulate(1234, 10000, [0, 1, 1, 2, 0, 1]))
+    print(simulate(1234, 10000, [0, 1, 1, 2, 0, 1]))
+}

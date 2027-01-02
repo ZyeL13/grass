@@ -7176,3 +7176,81 @@ rss. Live release/npm publish still unproven: maintainer
 order is tag v1.3.2, copy the release pinned-hashes.json
 over npm/pinned-hashes.json, commit, then npm publish
 (prepublish gate verifies the pins are complete).
+
+## 111. v1.3.3 — audit fix round: decoy-enum glob, publish/sparse/TOCTOU LOWs
+
+The v1.3.2 audit (PASS WITH WARNINGS, phone NOT
+VERIFIED) left one MEDIUM and three LOWs.
+
+Decoy-enum glob (ENV-GATE-DECOY-ENUM-GLOB): the env
+gate allowed `use Name::*;` when any `enum Name`
+token pair appeared in the file, but a token pair
+cannot prove the globbed name is that enum in that
+scope. A decoy enum inside a function or nested
+module laundered `use evil as Evil; use Evil::*;`,
+glob-importing a module under an enum's name. The
+exception is deleted, not refined: the only glob
+the gate allows is `super::*`, and the compiler's
+one variant glob is written as an explicit variant
+import. Decoy shapes are gate samples.
+
+Publish-gate bypass (LOW): `prepublishOnly` does
+not run when publishing a prebuilt tarball, so
+tarball creation is gated too (`prepack` runs the
+same pin check). `--ignore-scripts` remains a
+maintainer-only bypass, stated rather than solved.
+
+Sparse cache DoS (LOW): cache binaries were hashed
+with an unbounded whole-file read, so a planted
+sparse file could force an unbounded read. Hashing
+and marker reads now go through an open descriptor
+(O_NOFOLLOW where available) with a size cap checked
+on the descriptor before and during the read.
+
+TOCTOU (LOW): the pair is re-verified against the
+pinned binary hashes immediately before spawning; a
+swap between install-check and exec is caught and
+reinstalled rather than run. The residual window
+between that check and execve is same-user only.
+
+Counts: 429 tests (342 Rust + 87 Go), harness
+618/618 VA + forced RSS; npm tests 10/10. Phone
+v1.3.3 NOT VERIFIED: expect banner v1.3.3, Rust 342,
+Go 87, harness 618/618 rss.
+
+## 112. v1.4.0 — deterministic RNG, replay contract
+
+Grass gains a standard RNG with an explicit seed:
+`rng_seed(seed)`, `rng_next()`, `rng_range(bound)`,
+`rng_float()`. The generator is splitmix64 over
+defined 64-bit unsigned arithmetic, implemented
+identically in the native sys runtime and the WASM
+runtime (blob regenerated), so the same seed and the
+same sequence of draws produce the same values on
+both targets, bit for bit. `rng_range` uses
+rejection sampling (equiprobable in `[0, bound)`;
+non-positive bound is a clean fatal naming the
+builtin), and `rng_float` is the top 53 bits scaled
+by 2^-53, exact on both targets.
+
+Deterministic execution contract: the state starts
+at 0 — deterministic, never clock-seeded — and
+`rng_seed` returns the previous state, so a caller
+can save, replay, and restore. Replay is initial
+state plus a sequence of actions: the golden test
+runs a 10,000-tick economy/combat simulation (gold,
+hp, kills; actions `[0, 1, 1, 2, 0, 1]` repeated)
+twice from seed 1234 and pins the identical result
+`[10257, 529, 11, ...]` on native and in Node WASM,
+alongside the seed-42 golden sequence. Host-dependent
+builtins (`now_ms`, `env`, files, HTTP, `exec`) are
+outside the contract. This is a simulation RNG, not
+a cryptographic one: predictable from the seed by
+design. Keywords 97 -> 101, gated in editors/LSP.
+`examples/rng.grass` shows seed, draws, save/restore,
+and the replay.
+
+Counts: 431 tests (344 Rust + 87 Go), harness
+618/618 VA + forced RSS; npm tests 10/10. Phone
+v1.4.0 NOT VERIFIED: expect banner v1.4.0, Rust 344,
+Go 87, harness 618/618 rss.

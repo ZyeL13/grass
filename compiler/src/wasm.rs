@@ -713,6 +713,10 @@ fn sys_root(op: SysOp) -> &'static str {
         SysOp::FormatMs => "gr_format_ms",
         SysOp::FloatToString => "gr_float_to_string",
         SysOp::Exec => "gr_host_exec",
+        SysOp::RngSeed => "gr_rng_seed",
+        SysOp::RngNext => "gr_rng_next",
+        SysOp::RngRange => "gr_rng_range",
+        SysOp::RngFloat => "gr_rng_float",
         SysOp::StrEq => "gr_str_eq",
         // Handled without the runtime by the caller.
         SysOp::ExitCode
@@ -1796,6 +1800,10 @@ impl<'e, 'a> FnCtx<'e, 'a> {
                     SysOp::FormatMs => (b"W", b'S'),
                     SysOp::FloatToString => (b"W", b'S'),
                     SysOp::Exec => (b"PP", b'C'),
+                    SysOp::RngSeed => (b"W", b'S'),
+                    SysOp::RngNext => (b"", b'S'),
+                    SysOp::RngRange => (b"W", b'S'),
+                    SysOp::RngFloat => (b"", b'S'),
                     SysOp::StrEq => (b"PP", b'S'),
                     _ => unreachable!("non-runtime sys builtin above"),
                 };
@@ -3956,6 +3964,19 @@ fn main() {
         if let Some((stdout, stderr, code)) = run_in_node(&dir, "math", &bytes) {
             assert_eq!(code, 0, "stderr: {stderr}");
             assert_eq!(stdout, "8.0\n4.0\n2.302585092994046\n7.38905609893065\n3.0\n4.0\n-3.0\n3.0\n10\n1.5\n10\n2.5\n0.0\n1.0\n0.0\n0.7853981633974483\n3.141592653589793\n2.718281828459045\nnan\n-inf\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasm_rng_golden_parity_with_native() {
+        // v1.4: identical golden output to the native RNG
+        // test, including the 10000-tick replay.
+        let dir = test_dir("rng");
+        let bytes = compile_wasm("fn simulate(seed, ticks, actions) {\n saved := rng_seed(seed)\n gold := 100\n hp := 1000\n kills := 0\n i := 0\n while i < ticks {\n  act := actions[i % len(actions)]\n  if act == 0 { gold = gold + rng_range(10) } else { if act == 1 { hp = hp - rng_range(7) if hp <= 0 { kills = kills + 1 hp = 1000 } } else { gold = gold - 3 hp = hp + rng_range(5) } }\n  i = i + 1\n }\n restored := rng_seed(saved)\n return [gold, hp, kills, restored]\n}\nfn main() {\n print(rng_seed(42))\n print(rng_next()) print(rng_next()) print(rng_next())\n print(rng_seed(42))\n i := 0 while i < 5 { print(rng_range(100)) i = i + 1 }\n print(rng_seed(42)) print(rng_float())\n a := simulate(1234, 10000, [0, 1, 1, 2, 0, 1])\n b := simulate(1234, 10000, [0, 1, 1, 2, 0, 1])\n print(a) print(b)\n print(assert(a[0] == b[0] && a[1] == b[1] && a[2] == b[2], \"replay diverged\"))\n}\n").expect("rng compiles");
+        if let Some((stdout, stderr, code)) = run_in_node(&dir, "rng", &bytes) {
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, "0\n-4767286540954276203\n2949826092126892291\n5139283748462763858\n-2691343689449507735\n13\n91\n58\n64\n50\n1663341875487337619\n0.7415648787718233\n[10257, 529, 11, 6269817706955864354]\n[10257, 529, 11, 6269817706955864354]\ntrue\n");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

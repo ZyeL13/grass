@@ -316,9 +316,15 @@ and hardlink OUT-OF-CLAIM visible). v1.3.2 (BUILD-REPORT
 §110) pins both binary hashes in the npm package (an
 informed cache plant is refused), gates npm publish on a
 complete pin set, and closes the env-gate attribute/
-alias/glob/raw-ident siblings. Phone v1.3.2 NOT VERIFIED
-(429 tests + 618-program harness; expect banner v1.3.2,
-Rust 342, Go 87, harness 618/618 `rss`). v3.18.1 fixes the v3.18
+alias/glob/raw-ident siblings. Phone v1.3.2 NOT VERIFIED.
+v1.3.3 (BUILD-REPORT §111) closes the decoy-enum glob
+MEDIUM and the publish-gate/sparse-cache/TOCTOU LOWs.
+Phone v1.3.3 NOT VERIFIED.
+v1.4.0 (BUILD-REPORT §112) adds the explicit-seed
+deterministic RNG with native/WASM golden replay. Phone
+v1.4.0 NOT VERIFIED (431 tests + 618-program harness;
+expect banner v1.4.0, Rust 344, Go 87, harness 618/618
+`rss`). v3.18.1 fixes the v3.18
 audit MEDIUM + LOWs (empty-CC cache normalization,
 driver environment hashed, bounded cache lock,
 stale README count; BUILD-REPORT §79). Phone

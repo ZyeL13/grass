@@ -71,14 +71,18 @@ JSON value you take apart explicitly. (Needs the system OpenSSL at
 link time; on Termux: `pkg install openssl ca-certificates`. See
 `examples/http.grass`.)
 
-Current version: **v1.3.2**. The public release line restarted at
+Current version: **v1.4.0**. The public release line restarted at
 v1.0.0 (§105); v1.1.0 replaced the WASM bump allocator with a
 free-list allocator + arena watermarks (§106), v1.2.0 added
 the math builtins (§107), v1.3.0 added the WASM FFI (§108),
 v1.3.1 closes the release/FFI/env-gate audit findings
 (§109), and v1.3.2 closes the remaining cache-plant,
 empty-pin, and env-gate attribute/alias/glob/raw-ident
-findings (§110). Repo:
+findings (§110), and v1.3.3 closes the decoy-enum glob
+MEDIUM plus the publish-gate/sparse-cache/TOCTOU LOWs
+(§111), and v1.4.0 adds the explicit-seed deterministic
+RNG with a native/WASM golden replay contract (§112).
+Repo:
 https://github.com/ZyeL13/grass — run it with `npx grass-lang`,
 clone it and `./scripts/build-termux.sh` (phone), or
 `./scripts/test.sh` (tests).
@@ -864,7 +868,7 @@ there.
   that exist in Termux) lives in `editors/` with
   install steps. Keyword lists mirror the lexer, and
   a Go test fails if either file's keyword list
-  differs from the 97 lexer keywords in either
+  differs from the 101 lexer keywords in either
   direction (missing or stale). Since v3.23.0 the
   same directory holds a declarative VS Code
   extension (`editors/vscode/`: TextMate grammar,
@@ -1621,7 +1625,7 @@ unwritable build leaves any existing output byte-identical
 Grass is young and says so. What exists is tested; what is claimed
 is bounded by the evidence:
 
-- **429 automated tests** (342 Rust + 87 Go) plus a
+- **431 automated tests** (344 Rust + 87 Go) plus a
   **618-program proof harness** (`harness/`): an independent
   oracle interpreter checks exhaustive enumeration to a stated
   bound (476 generated programs, depth ≤3, sentinel-observed,
@@ -1984,8 +1988,20 @@ is bounded by the evidence:
   empty/incomplete pins, and the env gate parsing whole
   attribute paths, derive lists, and `use` statements
   (glob/alias/raw-ident siblings). Phone v1.3.2 NOT
-  VERIFIED (expect banner v1.3.2, Rust 342, Go 87,
-  harness 618/618 `rss`).
+  VERIFIED. v1.3.3 closes the v1.3.2 audit MEDIUM + LOWs
+  (BUILD-REPORT §111): the env gate no longer trusts a
+  decoy local enum to allow a glob (only `super::*`
+  globs; variant imports are explicit), tarball creation
+  is pin-gated like publish, cache hashing is size-capped
+  through a descriptor, and the pair is re-verified
+  against the pins immediately before spawning. Phone
+  v1.3.3 NOT VERIFIED. v1.4.0 adds the deterministic RNG
+  (BUILD-REPORT §112): `rng_seed`/`rng_next`/`rng_range`/
+  `rng_float`, splitmix64, explicit seed, previous-state
+  save/restore, golden native/WASM parity including a
+  10,000-tick economy/combat replay from initial state +
+  actions. Phone v1.4.0 NOT VERIFIED (expect banner
+  v1.4.0, Rust 344, Go 87, harness 618/618 `rss`).
 - **CP0 foundation freeze:** the v3.5.0 surface is the
   frozen baseline for the usability roadmap CP0–CP8
   (error ergonomics, JSON construction, modules,
@@ -2187,7 +2203,7 @@ grass/
 ./scripts/test.sh --verbose  # full per-test output (or GRASS_TEST_VERBOSE=1)
 ```
 
-429 automated tests (342 Rust + 87 Go) plus the 618-program proof
+431 automated tests (344 Rust + 87 Go) plus the 618-program proof
 harness. The script builds the release `grassc` first so no Go
 test silently skips, fails the gate on any SKIP line or ignored
 test in either mode, heartbeats every 30s, bounds every stage and

@@ -56,7 +56,7 @@
                     "name": "support.function.builtin.grass"
                 },
                 {
-                    "match": "\\b(pow|sqrt|log|exp|floor|ceil|round|abs|min|max|sin|cos|tan|atan2|PI|E)\\b",
+                    "match": "\\b(pow|sqrt|log|exp|floor|ceil|round|abs|min|max|sin|cos|tan|atan2|PI|E|rng_seed|rng_next|rng_range|rng_float)\\b",
                     "name": "support.function.builtin.grass"
                 },
                 {

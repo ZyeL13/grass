@@ -404,6 +404,11 @@ pub enum SysOp {
     Atan2,
     MathPi,
     MathE,
+    /// RNG (v1.4, section 112): explicit-seed splitmix64.
+    RngSeed,
+    RngNext,
+    RngRange,
+    RngFloat,
     /// Internal (v3.3): lowering target of string `==` / `!=`.
     /// Not a user-visible builtin name; the lexer never produces it.
     StrEq,
@@ -459,12 +464,22 @@ impl SysOp {
             SysOp::Atan2 => "atan2",
             SysOp::MathPi => "PI",
             SysOp::MathE => "E",
+            SysOp::RngSeed => "rng_seed",
+            SysOp::RngNext => "rng_next",
+            SysOp::RngRange => "rng_range",
+            SysOp::RngFloat => "rng_float",
             SysOp::StrEq => "str_eq",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            SysOp::Args | SysOp::NowMs | SysOp::ReadStdin | SysOp::MathPi | SysOp::MathE => 0,
+            SysOp::Args
+            | SysOp::NowMs
+            | SysOp::ReadStdin
+            | SysOp::MathPi
+            | SysOp::MathE
+            | SysOp::RngNext
+            | SysOp::RngFloat => 0,
             SysOp::Substring | SysOp::Replace => 3,
             SysOp::Assert
             | SysOp::Exec
@@ -863,6 +878,10 @@ fn describe_token(t: &Token) -> String {
         TokenKind::Atan2 => "'atan2'".to_string(),
         TokenKind::MathPi => "'PI'".to_string(),
         TokenKind::MathE => "'E'".to_string(),
+        TokenKind::RngSeed => "'rng_seed'".to_string(),
+        TokenKind::RngNext => "'rng_next'".to_string(),
+        TokenKind::RngRange => "'rng_range'".to_string(),
+        TokenKind::RngFloat => "'rng_float'".to_string(),
         TokenKind::Ident(s) => format!("identifier '{}'", s),
         TokenKind::Number(s) => format!("number '{}'", s),
         TokenKind::Float(s) => format!("float '{}'", s),
@@ -2290,6 +2309,10 @@ impl<'a> Parser<'a> {
             | TokenKind::Cos
             | TokenKind::Tan
             | TokenKind::Atan2
+            | TokenKind::RngSeed
+            | TokenKind::RngNext
+            | TokenKind::RngRange
+            | TokenKind::RngFloat
             => {
                 let op = match tok.kind {
                     TokenKind::Args => SysOp::Args,
@@ -2336,6 +2359,10 @@ impl<'a> Parser<'a> {
                     TokenKind::Cos => SysOp::Cos,
                     TokenKind::Tan => SysOp::Tan,
                     TokenKind::Atan2 => SysOp::Atan2,
+                    TokenKind::RngSeed => SysOp::RngSeed,
+                    TokenKind::RngNext => SysOp::RngNext,
+                    TokenKind::RngRange => SysOp::RngRange,
+                    TokenKind::RngFloat => SysOp::RngFloat,
 
                     _ => SysOp::ListDir,
                 };

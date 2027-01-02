@@ -281,10 +281,10 @@ func TestLSPSessionDiagnosticsHoverCompletion(t *testing.T) {
 	if !sort.IsSorted(sort.StringSlice(labels)) {
 		t.Fatalf("completion not sorted: %v", labels)
 	}
-	// 97 keywords + declared helper/main/y/double? No:
+	// 101 keywords + declared helper/main/y/double? No:
 	// double lives in the import, not this document, so
 	// symbols are helper, main, y.
-	if len(labels) != 97+3 || all["isIncomplete"] != false {
+	if len(labels) != 101+3 || all["isIncomplete"] != false {
 		t.Fatalf("full completion count %d incomplete %v, want 100/false: %v",
 			len(labels), all["isIncomplete"], labels)
 	}

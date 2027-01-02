@@ -1,7 +1,7 @@
 # Builtin reference
 
 Builtins are keywords: they can never be shadowed by a variable
-or function of the same name. There are 97 lexer keywords in
+or function of the same name. There are 101 lexer keywords in
 total, control-flow words included; `as` and `pub` are
 contextual and stay ordinary identifiers everywhere else.
 
@@ -52,6 +52,26 @@ Math precision contract: `sqrt`/`floor`/`ceil`/`round`/`abs`/
 native and host `Math.*` on WASM: within a few ulp of the true
 value, not guaranteed bit-identical across targets. NaN and
 Infinity follow IEEE/libm, never a clean exit.
+
+| `rng_seed(seed)` | int → int | Seed the deterministic RNG; returns the previous state (save/restore). |
+| `rng_next()` | → int | Next draw, full i64 range. |
+| `rng_range(bound)` | int → int | Draw in `[0, bound)`, equiprobable (rejection sampling). Non-positive bound is a clean exit. |
+| `rng_float()` | → float | Draw in `[0, 1)`, top 53 bits scaled by 2^-53. |
+
+Deterministic execution contract (v1.4): the RNG is
+splitmix64 over defined 64-bit unsigned arithmetic, so the
+same seed and the same sequence of draws produce the same
+values on native and WASM, bit for bit. The state starts at
+0 — deterministic, never clock-seeded — and `rng_seed`
+returns the previous state, so a simulation can save,
+replay from an initial state plus a sequence of actions,
+and restore. Golden tests pin the seed-42 sequence and a
+10,000-tick economy/combat replay identically on both
+targets. This is a simulation RNG, not a cryptographic
+one: the sequence is predictable from the seed by design.
+Host-dependent builtins (`now_ms`, `env`, files, HTTP,
+`exec`) are outside the contract; a deterministic program
+seeds explicitly and keeps them out of the replayed path.
 
 Integers and floats never mix implicitly; these conversions are
 the explicit crossing. Integer overflow wraps; integer division
